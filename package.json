@@ -76,7 +76,7 @@
     "prepublishOnly": "yarn clean && yarn build && yarn test"
   },
   "dependencies": {
-    "@apidevtools/json-schema-ref-parser": "^16.0.2",
+    "@apidevtools/json-schema-ref-parser": "^16.1.1",
     "openapi-spec": "^1.0.0",
     "yaml": "^2.9.0"
   },
