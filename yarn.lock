@@ -5,14 +5,14 @@ __metadata:
   version: 9
   cacheKey: 10c0
 
-"@apidevtools/json-schema-ref-parser@npm:^16.0.2":
-  version: 16.0.8
-  resolution: "@apidevtools/json-schema-ref-parser@npm:16.0.8"
+"@apidevtools/json-schema-ref-parser@npm:^16.1.1":
+  version: 16.1.1
+  resolution: "@apidevtools/json-schema-ref-parser@npm:16.1.1"
   dependencies:
-    js-yaml: "npm:^5.4.2"
+    js-yaml: "npm:^5.5.0"
   peerDependencies:
     "@types/json-schema": ^7.0.15
-  checksum: 10c0/7cce0d593bb437d96fa534e1c180f1496d7cc626f5485475c6009158502d9eee738ed84dc7cbaafdd3196bd6f7a4cd24d188c6c4d2722f6ee7cbe4aaf10f8223
+  checksum: 10c0/a49307c9b7764853caaa668d1e1ddff64bbdbe89d5ec2b16ab76e357c64688bb3e56ab9c7dd0de6b7fbc1ea5d82954913159f10e1fbec14ebb54fce1233153f0
   languageName: node
   linkType: hard
 
@@ -1806,6 +1806,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"argparse@npm:^3.0.3":
+  version: 3.0.4
+  resolution: "argparse@npm:3.0.4"
+  checksum: 10c0/845346e39e677b46f8558cece7c8dad1f7045f8b86af33356d8565b26a16940bf770a14a51d6da40ce76554a141e0e95b514d055d1da17a2f1b42df7d523fa0f
+  languageName: node
+  linkType: hard
+
 "async-function@npm:^1.0.0":
   version: 1.0.0
   resolution: "async-function@npm:1.0.0"
@@ -3394,6 +3401,17 @@ __metadata:
   languageName: node
   linkType: hard
 
+"js-yaml@npm:^5.5.0":
+  version: 5.5.0
+  resolution: "js-yaml@npm:5.5.0"
+  dependencies:
+    argparse: "npm:^3.0.3"
+  bin:
+    js-yaml: bin/js-yaml.mjs
+  checksum: 10c0/311619f44dd788657e9b81d4b5c60ff367441f364045e3796bc604a41f25819852748fb173ae82f2553d53cb609d7fdb79e0a74148892cb2c085eebe91839b53
+  languageName: node
+  linkType: hard
+
 "jsesc@npm:^3.0.2":
   version: 3.1.0
   resolution: "jsesc@npm:3.1.0"
@@ -3499,7 +3517,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "mcp-from-openapi@workspace:."
   dependencies:
-    "@apidevtools/json-schema-ref-parser": "npm:^16.0.2"
+    "@apidevtools/json-schema-ref-parser": "npm:^16.1.1"
     "@modelcontextprotocol/sdk": "npm:^1.30.0"
     "@swc/core": "npm:~1.16.1"
     "@swc/helpers": "npm:^0.5.18"
