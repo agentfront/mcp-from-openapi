@@ -5,14 +5,14 @@ __metadata:
   version: 9
   cacheKey: 10c0
 
-"@apidevtools/json-schema-ref-parser@npm:^16.1.1":
-  version: 16.1.1
-  resolution: "@apidevtools/json-schema-ref-parser@npm:16.1.1"
+"@apidevtools/json-schema-ref-parser@npm:^16.1.4":
+  version: 16.1.4
+  resolution: "@apidevtools/json-schema-ref-parser@npm:16.1.4"
   dependencies:
-    js-yaml: "npm:^5.5.0"
+    js-yaml: "npm:^5.6.0"
   peerDependencies:
     "@types/json-schema": ^7.0.15
-  checksum: 10c0/a49307c9b7764853caaa668d1e1ddff64bbdbe89d5ec2b16ab76e357c64688bb3e56ab9c7dd0de6b7fbc1ea5d82954913159f10e1fbec14ebb54fce1233153f0
+  checksum: 10c0/e8e9be9ea942b754cdba75c4b151eaf910bd50463d4cd2a33918f254d9e8948cdae10013acb3ba1a1e140a41ade9a7e9fed3319e59500d6499f40264996ccce3
   languageName: node
   linkType: hard
 
@@ -3401,14 +3401,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"js-yaml@npm:^5.5.0":
-  version: 5.5.0
-  resolution: "js-yaml@npm:5.5.0"
+"js-yaml@npm:^5.6.0":
+  version: 5.6.0
+  resolution: "js-yaml@npm:5.6.0"
   dependencies:
     argparse: "npm:^3.0.3"
   bin:
     js-yaml: bin/js-yaml.mjs
-  checksum: 10c0/311619f44dd788657e9b81d4b5c60ff367441f364045e3796bc604a41f25819852748fb173ae82f2553d53cb609d7fdb79e0a74148892cb2c085eebe91839b53
+  checksum: 10c0/ce17a1209c69bdba8725dda4e9a2067eba89461dda23ed24cdfec7dab968b39e5fe1610c5d3cf2ab28588a2c93744ca270bbeb6f50dc618f076e5bd10c94e7fd
   languageName: node
   linkType: hard
 
@@ -3517,7 +3517,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "mcp-from-openapi@workspace:."
   dependencies:
-    "@apidevtools/json-schema-ref-parser": "npm:^16.1.1"
+    "@apidevtools/json-schema-ref-parser": "npm:^16.1.4"
     "@modelcontextprotocol/sdk": "npm:^1.30.0"
     "@swc/core": "npm:~1.16.30"
     "@swc/helpers": "npm:^0.5.18"
