@@ -966,6 +966,71 @@ buildHttpRequest(tool, { id: "group/project" }).url; // before: '.../projects/gr
 buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url; // '.../projects/group%2Fproject'
 ```
 
+### A list in a multipart body is one part per item
+
+A list in a `multipart/form-data` body whose field has no Encoding Object was sent as one part holding the JSON text of the list, and files in it were lost (`[{},{}]`). It is now one part per item, all with the name of the field, as OpenAPI says (3.0.4 and 3.1.1: "Array properties are handled by applying the same name to multiple parts", 3.2.0: "one encoded value per array item, each with the same `name`"). See [Request Builder](./request-builder.md#multipart-parts).
+
+```typescript
+// a multipart body with the fields `tags`, `files` and `addresses`, and no `encoding`
+buildHttpRequest(tool, { tags: ["a", "b"] });
+// before: tags = '["a","b"]'            after: tags = 'a', tags = 'b'
+buildHttpRequest(tool, { files: [new File(["x"], "x.png", { type: "image/png" })] });
+// before: files = '[{}]'                after: files = the file x.png (image/png)
+buildHttpRequest(tool, { addresses: [{ city: "Paris" }] });
+// before: addresses = '[{"city":"Paris"}]'   after: addresses = '{"city":"Paris"}' with Content-Type: application/json
+```
+
+What to check:
+
+- **A server that accepts only the JSON text of the whole list** does not follow its own document. To send it as before, pass `JSON.stringify(list)` as the value: a string is one part. The document should say `type: string` for such a field.
+- **An empty list has no part**; before, it was a part with the text `[]`.
+- **A list with an object or a list in it makes the body a `Blob`** instead of a `FormData`, with its boundary in `request.headers['content-type']`, because `FormData` cannot write the `Content-Type` of such a part.
+
+A field with an Encoding Object and a document converted from Swagger 2.0 (whose array fields always get an Encoding Object) are sent as before.
+
+### An object in a multipart body is a JSON part
+
+The part of an object in a `multipart/form-data` body whose field has no Encoding Object had no `Content-Type`, so a server read it as text. It now has `Content-Type: application/json`, the default OpenAPI gives an object (the Encoding Object's `contentType` table in 3.0.4, 3.1.1 and 3.2.0). The text of the part is the same.
+
+```typescript
+// a multipart body with the fields `meta` and `file`, and no `encoding`
+buildHttpRequest(tool, { meta: { title: "Q3" }, file });
+// before: a FormData, meta = '{"title":"Q3"}' without a Content-Type
+// after:  a Blob the builder wrote, meta = '{"title":"Q3"}' with Content-Type: application/json,
+//         and headers['content-type'] = 'multipart/form-data; boundary=mcp-from-openapi-<random>'
+```
+
+What to check: the body is a `Blob` instead of a `FormData`, as for every part with a `Content-Type`, so send `request.headers['content-type']`. For a server that takes only a text part, pass `JSON.stringify(meta)` as the value, and write `type: string` in the document.
+
+### The brackets of a query name are percent-encoded
+
+The name of a query pair is percent-encoded in full. The brackets of a `deepObject` parameter, and of a name the document writes with brackets, were sent raw; OpenAPI says they "MUST be percent-encoded to comply with RFC3986" (Appendix E.5 of 3.0.4 and 3.1.1, E.6 of 3.2.0), and some servers and proxies refuse a raw one. `allowReserved: true` is about values and does not change this. A form body always had them encoded.
+
+```typescript
+buildHttpRequest(tool, { filter: { status: "active" }, ids: [1, 2] }).url; // `ids` is named `ids[]` in the document
+// before: 'https://api.example.com/items?filter[status]=active&ids[]=1&ids[]=2'
+// after:  'https://api.example.com/items?filter%5Bstatus%5D=active&ids%5B%5D=1&ids%5B%5D=2'
+```
+
+What to check: a server decodes both to the same name, and `request.query` still has the decoded names. Tests, mocks, caches and request signatures that compare the URL as text need the encoded form.
+
+### The comma that joins a list in a query is raw
+
+A list in a query with `style: form` and `explode: false` is one value, joined with commas. The commas were percent-encoded with the rest of the value, so a server that splits before it decodes read one item, and nothing could tell them from a comma inside an item. They are now raw, as the style tables have them (`color=blue,black,brown`; OpenAPI 3.2.0 4.12.4: a delimiter "MUST NOT be percent-encoded"), and a comma inside an item is `%2C`. The same holds for an object (`o=a,1,b,2`), for `collectionFormat: csv` of a Swagger 2.0 query parameter, and for a list in a form-urlencoded whole query (`in: querystring`).
+
+```typescript
+buildHttpRequest(tool, { ids: ["a", "b"] }).url;
+// before: 'https://api.example.com/items?ids=a%2Cb'
+// after:  'https://api.example.com/items?ids=a,b'
+buildHttpRequest(tool, { ids: ["a,b", "c"] }).url;
+// before: 'https://api.example.com/items?ids=a%2Cb%2Cc'
+// after:  'https://api.example.com/items?ids=a%2Cb,c'
+```
+
+With `allowReserved: true` the joining comma was raw already, and a comma inside an item now is `%2C`. `spaceDelimited` and `pipeDelimited` keep `%20` and `%7C`, because a space and a `|` are not allowed in a query. Paths, headers, cookies and bodies are sent as before.
+
+What to check: a server that decodes the value and then splits it reads the same as before. Tests, mocks, caches and request signatures that compare the URL as text need the new form.
+
 ### 3.2 fields honoured in a document that declares 3.1
 
 Generation follows features, not the declared version, apart from which operations exist. A document declaring 3.0 or 3.1 that uses a 3.2 field now gets it read:
@@ -1545,11 +1610,12 @@ What the library does not do yet. These exist today and apply as stated; each is
 - A whole request body of `application/octet-stream` whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
 - In a document declaring OpenAPI 3.0, a tuple `items` (a list of schemas, the JSON Schema draft-04 form that 3.0 does not allow) and `additionalItems` are left as written in the tool's schema, with no diagnostic and no `validate()` warning, so the tool's JSON Schema 2020-12 schema is invalid there (Ajv's 2020 dialect refuses it: `items must be object,boolean`); the same happens in a 3.1 document that uses the draft-04 form instead of `prefixItems`. Only a Swagger 2.0 document is converted: its tuple `items` becomes `items: {}` and `additionalItems` is dropped (`SWAGGER_NOT_CONVERTED`).
 - Keywords beside a `$ref` inside a document the entry document references (another file or URL) are merged into the target by `$RefParser`, where a keyword beside the `$ref` replaces the target's. In the entry document they are read as the declared version says (see [`$ref` beside other keywords](#ref-beside-other-keywords)).
-- The delimiter of a non-exploded array is percent-encoded: `style: form` with `explode: false` is sent as `ids=1%2C2%2C3`, `pipeDelimited` as `ids=1%7C2%7C3` and `spaceDelimited` as `ids=1%202%203` in a query (`+` in a form). OpenAPI 3.2.1 says the delimiters are not percent-encoded; servers generally accept both. `allowReserved: true` keeps the comma raw (`ids=1,2,3`) but not `|`.
-- A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), as is `form` with `explode: false`: the specification gives no delimiter form for them.
+- In a form body the comma that joins a non-exploded array or object is percent-encoded (`ids=1%2C2%2C3`), where a query string has it raw (`ids=1,2,3`); a server that decodes the form reads the same text. `allowReserved: true` keeps it raw, but then a comma inside an item too.
+- A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), not joined with the delimiter of its style, as the specification's style table has it (`o=a%201%20b%202`, `o=a%7C1%7Cb%7C2`).
 - The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a form field, a `deepObject` or a query parameter is a `RequestBuildError`.
 - Only the `encoding` map of the media type is read. The OpenAPI 3.2 `prefixEncoding` and `itemEncoding`, and an Encoding Object's own nested `encoding` (for a multipart part that is itself multipart), are not.
-- Several files in one multipart field are sent as a single part of JSON text (`[{},{}]`) when the field has no Encoding Object: give it one with a `contentType` (each file is then its own part). With `explode` or another style, an array of files is a `RequestBuildError`.
+- Several files in one multipart field are a `RequestBuildError` when its Encoding Object has `style`, `explode` or `allowReserved`, which are for texts. Without an Encoding Object, or with one that has none of the three, each file is its own part.
+- One default media type of a multipart part is not written: `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes it.
 - An Encoding Object `headers` entry is sent in a multipart part only when its `schema` fixes one value (`const`, or an `enum` of one member): a Header Object has no value of its own and the input has no place for one.
 - A document with no retrieval URI (`fromJSON` or `fromYAML` without `documentUri`) resolves a relative external `$ref` against an absolute `$self` when it has one, and otherwise against the process working directory. With a retrieval URI (`fromURL`, `fromFile`, `documentUri`) it resolves against that, whatever `$self` says.
 - A local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded (`#/components/schemas/My%20Pet` finds nothing), and a pointer that leads nowhere becomes `{}` without an error. Only a reference that names the document by its URI is decoded and checked (rule `missing-target`).
