@@ -251,7 +251,7 @@ describe('buildHttpRequest', () => {
     });
 
     it('percent-encodes path values', () => {
-      expect(buildHttpRequest(pathTool({}), { p: 'a/b c' }).url).toContain('/t/a%2Fb%20c');
+      expect(buildHttpRequest(pathTool({}), { p: 'a?b c' }).url).toContain('/t/a%3Fb%20c');
     });
   });
 
@@ -1337,11 +1337,11 @@ describe('parameters defined with content (OpenAPI "Fixed Fields for use with co
 
   describe('in the path', () => {
     it('percent-encodes the serialized value', () => {
-      expect(buildHttpRequest(contentTool('path', 'application/json'), { p: { a: '1/2' } }).url).toBe(
-        'https://example.com/t/%7B%22a%22%3A%221%2F2%22%7D',
+      expect(buildHttpRequest(contentTool('path', 'application/json'), { p: { a: '1:2' } }).url).toBe(
+        'https://example.com/t/%7B%22a%22%3A%221%3A2%22%7D',
       );
-      expect(buildHttpRequest(contentTool('path', 'text/plain'), { p: '../x y' }).url).toBe(
-        'https://example.com/t/..%2Fx%20y',
+      expect(buildHttpRequest(contentTool('path', 'text/plain'), { p: '..x y' }).url).toBe(
+        'https://example.com/t/..x%20y',
       );
       expect(buildHttpRequest(contentTool('path', 'application/x-www-form-urlencoded'), { p: { a: 'b c' } }).url).toBe(
         'https://example.com/t/a%3Db%2Bc',
@@ -3523,10 +3523,12 @@ describe('allowReserved keeps only what cannot change the query string or the UR
     });
   });
 
-  it('keeps a path value percent-encoded whatever allowReserved says: / ? # and % never reach the path raw', () => {
+  it('keeps a path value percent-encoded whatever allowReserved says: ? # and % never reach the path raw, / is refused', () => {
     const tool = makeTool([{ inputKey: 'id', type: 'path', key: 'id', required: true, allowReserved: true }], { path: '/files/{id}' });
 
-    expect(buildHttpRequest(tool, { id: 'a/b?c#d%e%41' }).url).toBe('https://api.example.com/files/a%2Fb%3Fc%23d%25e%2541');
+    expect(buildHttpRequest(tool, { id: 'a:b?c#d%e%41' }).url).toBe('https://api.example.com/files/a%3Ab%3Fc%23d%25e%2541');
+    expect(() => buildHttpRequest(tool, { id: 'a/b' })).toThrow(/cannot contain '\/'/);
+    expect(buildHttpRequest(tool, { id: 'a/b' }, { allowPathSlashes: true }).url).toBe('https://api.example.com/files/a%2Fb');
   });
 
   it('cannot add a pair named like a query credential: x&api_key=attacker (it used to send two api_key pairs)', () => {
