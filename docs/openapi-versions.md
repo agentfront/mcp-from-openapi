@@ -953,8 +953,18 @@ buildHttpRequest(tool, { p: "[x]" }).url; // before: '...?p=[x]'                
 What to check:
 
 - **A value that relied on the raw characters** (`allowReserved: true` and an input such as `a&b=c`, meant as two pairs) is now one value. Pass separate parameters, or an array or object with the style that says what you mean.
-- **`allowReserved` has no effect on a path parameter** (`/`, `?`, `#` and `%` are always encoded), a header, a cookie, a parameter defined with `content` or a non-form whole query.
+- **`allowReserved` has no effect on a path parameter** (`?`, `#` and `%` are always encoded, `/` is refused or sent as `%2F`, see [below](#a-path-value-cannot-contain-a-slash)), a header, a cookie, a parameter defined with `content` or a non-form whole query.
 - **A form field with `allowReserved` in its Encoding Object** follows the same rules, now that Encoding Objects are applied (above).
+
+### A path value cannot contain a slash
+
+`buildHttpRequest` sent a `/` in the value of a path parameter as `%2F` and a `\` as `%5C`. Both are now a `RequestBuildError`, whatever the parameter's style. For an API whose ids contain a slash, `allowPathSlashes` sends it as `%2F` again. See [Request Builder](./request-builder.md#path-values).
+
+```typescript
+// a path parameter `id`
+buildHttpRequest(tool, { id: "group/project" }).url; // before: '.../projects/group%2Fproject'   after: RequestBuildError
+buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url; // '.../projects/group%2Fproject'
+```
 
 ### 3.2 fields honoured in a document that declares 3.1
 
@@ -1501,7 +1511,7 @@ tool.mapper.filter(needsMediaType).map((entry) => entry.inputKey);
 // ['coordinates', 'X-Filter'] for a query and a header parameter defined with content
 ```
 
-For a flagged entry a builder that only does `String(value)` sends `coordinates=%5Bobject+Object%5D` and a header `X-Filter: [object Object]`, where `buildHttpRequest` sends `coordinates=%7B%22lat%22%3A1%7D` and `X-Filter: {"a":1}`; for a `wholeQuery` entry it sends `query=%5Bobject+Object%5D`, where the query string should be the serialized value alone. Either handle them (see [Request Builder](./request-builder.md)) or call `buildHttpRequest`. Also check for `style: 'cookie'` entries, for input keys that changed with the override rule, and for the rules on names, header values and `null` above.
+For a flagged entry a builder that only does `String(value)` sends `coordinates=%5Bobject+Object%5D` and a header `X-Filter: [object Object]`, where `buildHttpRequest` sends `coordinates=%7B%22lat%22%3A1%7D` and `X-Filter: {"a":1}`; for a `wholeQuery` entry it sends `query=%5Bobject+Object%5D`, where the query string should be the serialized value alone. Either handle them (see [Request Builder](./request-builder.md)) or call `buildHttpRequest`. Also check for `style: 'cookie'` entries, for input keys that changed with the override rule, and for the rules on names, path values, header values and `null` above.
 
 ## Known gaps
 

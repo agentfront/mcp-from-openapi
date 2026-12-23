@@ -19,6 +19,14 @@ export interface BuildHttpRequestOptions {
    * Must be empty (relative request) or an http/https URL.
    */
   baseUrl?: string;
+
+  /**
+   * Accept `/` in the value of a path parameter and send it as `%2F`, for an
+   * API whose ids contain one (`group/project`, `@scope/name`). Default
+   * `false`: such a value is a {@link RequestBuildError}. With it, a `\` is
+   * still refused, and so is an empty, `.` or `..` segment (also as `%2e`).
+   */
+  allowPathSlashes?: boolean;
 }
 
 /**
@@ -325,16 +333,46 @@ function unchosenCredentials(mapper: readonly ParameterMapper[], input: object |
 }
 
 /**
- * Serialize a PATH parameter per its style/explode (OpenAPI serialization
- * table). Returns the UNENCODED replacement string; percent-encoding is
- * applied per primitive component here.
+ * Percent-encode text the input puts in the path: a parameter's value, an
+ * item or a property name of it, or its `content` text. A path value is one
+ * segment, so `/` and `\` are refused; with `allowSlashes` a `/` is sent as
+ * `%2F`, and no segment it makes may be empty, `.` or `..` (or their `%2e`).
  */
-function serializePathValue(mapper: ParameterMapper, value: unknown): string {
+function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boolean): string {
+  const fail = (reason: string): never => {
+    throw new RequestBuildError(`path parameter '${mapper.key}' (input key '${mapper.inputKey}') ${reason}`, {
+      param: mapper.key,
+      inputKey: mapper.inputKey,
+      location: 'path',
+    });
+  };
+  if (text.includes('\\') || (!allowSlashes && text.includes('/'))) {
+    fail(
+      allowSlashes
+        ? `cannot contain '\\'`
+        : `cannot contain '/' or '\\' (allowPathSlashes: true accepts '/' and sends it as %2F)`,
+    );
+  }
+  if (allowSlashes) {
+    const segments = text.split('/');
+    // Text that is empty as a whole is left to assertPathNamesTemplateResource: an empty item of a list is sent
+    if (segments.some((segment) => isDotSegment(segment) || (segment === '' && segments.length > 1))) {
+      fail(`cannot have an empty, '.' or '..' segment`);
+    }
+  }
+  return percentEncode(text, mapper.key, 'path');
+}
+
+/**
+ * Serialize a PATH parameter per its style/explode (OpenAPI serialization
+ * table), each primitive component percent-encoded by {@link encodePathText}.
+ */
+function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashes: boolean): string {
   const style = mapper.style ?? 'simple';
   const explode = mapper.explode ?? false;
   const name = mapper.key;
-  const enc = (v: unknown) => percentEncode(primitiveString(v, name, 'path'), name, 'path');
-  const encKey = (k: string) => percentEncode(k, name, 'path');
+  const encKey = (k: string) => encodePathText(k, mapper, allowSlashes);
+  const enc = (v: unknown) => encKey(primitiveString(v, name, 'path'));
 
   if (Array.isArray(value)) {
     if (style === 'label') {
@@ -1443,7 +1481,7 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
       path: describeValue(path),
     });
   }
-  // A URL parser reads a backslash in an http(s) path as `/`; only a template can hold one raw (values are encoded)
+  // A URL parser reads a backslash in an http(s) path as `/`; only a template can hold one (a value with one is refused)
   if (path.includes('\\')) {
     throw new RequestBuildError(`The request path ${describeValue(path)} holds a backslash, which a URL reads as '/'`, {
       path: describeValue(path),
@@ -1478,6 +1516,9 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
  * mapper entries are applied only when their value is present in `input`
  * (with scheme-aware formatting); missing security values never throw —
  * frameworks resolve credentials separately (see SecurityResolver).
+ *
+ * A path parameter's value is one path segment: `/` and `\` in it are refused,
+ * unless `options.allowPathSlashes` lets a `/` through as `%2F`.
  *
  * Input values are read as own properties only, so an inherited member such
  * as `toString` is never a value. `input` may be `undefined` or `null` (no
@@ -1518,6 +1559,7 @@ export function buildHttpRequest(
   const values: object | undefined = input ?? undefined;
   const unchosen = unchosenCredentials(tool.mapper, values);
 
+  const allowPathSlashes = options.allowPathSlashes === true;
   let path = tool.metadata.path;
   const queryPairs: Array<[key: string, value: string, allowReserved?: boolean]> = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
@@ -1590,8 +1632,8 @@ export function buildHttpRequest(
         const mediaType = parameterMediaType(mapper);
         const replacement =
           mediaType === undefined
-            ? serializePathValue(mapper, value)
-            : percentEncode(serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper)), mapper.key, 'path');
+            ? serializePathValue(mapper, value, allowPathSlashes)
+            : encodePathText(serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper)), mapper, allowPathSlashes);
         // a function replacement: `$&`, `$1`, ... in a value are literal text
         path = path.replaceAll(`{${mapper.key}}`, () => replacement);
         break;

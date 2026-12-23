@@ -44,6 +44,8 @@ function buildRequest(tool, input) {
 
     switch (m.type) {
       case 'path':
+        // one path segment: not empty, `.` or `..`, and no slash
+        if (/[/\\]|^\.{0,2}$/.test(String(value))) throw new Error(`Invalid value for path parameter '${m.key}'`);
         path = path.replace(`{${m.key}}`, encodeURIComponent(value));
         break;
       case 'query':
