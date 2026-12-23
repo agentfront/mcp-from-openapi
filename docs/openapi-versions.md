@@ -793,7 +793,7 @@ What to check:
 - **`style`, `explode` and `allowReserved` are gone from the mapper entry** (and `x-parameter-style` and `x-parameter-explode` from the input property), because OpenAPI says they do not apply to `content`. A document that gave them used to see them there.
 - **A parameter with both `schema` and `content`** is still read as `schema`.
 - **A media type with no schema** is an unconstrained input (`{}`) for a JSON media type, `{ type: 'object' }` for `application/x-www-form-urlencoded` and `{ type: 'string' }` for any other (before, always a string).
-- **A `content` that cannot be read as OpenAPI defines it** now records an `INVALID_PARAMETER_CONTENT` warning (the document stays valid): several media types (one is used: `application/json`, then `application/x-www-form-urlencoded`, `multipart/form-data`, `application/xml`, `text/plain`, else the first), an empty or non-map `content` (ignored, the parameter stays a string), both `schema` and `content` (`schema` is used), a media type that is not an object, an unresolved `$ref` media type, and `itemSchema` inside the parameter's `content`.
+- **A `content` that cannot be read as OpenAPI defines it** now records an `INVALID_PARAMETER_CONTENT` warning (the document stays valid): several media types (one is used, [as for a request body](./parameter-conflicts.md#content-type-selection)), an empty or non-map `content` (ignored, the parameter stays a string), both `schema` and `content` (`schema` is used), a media type that is not an object, an unresolved `$ref` media type, and `itemSchema` inside the parameter's `content`.
 
 See [Request Builder](./request-builder.md#parameters-defined-with-content) for the serialization of each media type in each location.
 
@@ -1051,6 +1051,37 @@ tool.outputSchema; // the 204 variant
 ```
 
 The same holds for an `in: querystring` parameter, which used to skip its operation (`UNSUPPORTED_PARAMETER_LOCATION`) and now makes a whole-query tool, and for `dataValue` in an Example Object (preferred over `value` when `includeExamples` is on; an example with both used `value`).
+
+### A request body without a schema is an input
+
+A request body whose media type has no `schema` (`application/octet-stream: {}`, `image/png: {}`, `application/json: {}`), as OpenAPI allows, gave a tool without a body input, and its requests were sent without a body. It is one input now, `body`, required when the request body is: bytes for a binary type, any value for JSON, an object for a form, a string for text and XML.
+
+```typescript
+// POST /avatar with a required request body, content: { 'image/png': {} }
+tool.inputSchema;
+// before: { type: 'object', properties: {}, additionalProperties: false }
+// after:  { type: 'object', properties: { body: { type: 'string', format: 'binary', 'x-parameter-location': 'body' } },
+//           required: ['body'], additionalProperties: false }
+buildHttpRequest(tool, { body: bytes }).body; // before: undefined   after: bytes
+```
+
+What to check:
+
+- **The tool has a new input**, and a call without it fails when the document says the body is required. A parameter called `body` is renamed, with the default `conflictResolver`: `queryBody`, `bodyBody`.
+- **A media type with a schema is used before one without.** An operation with `application/json: {}` and an `application/xml` with a schema had no body input; it has the inputs of the XML schema now.
+- `GET` and `HEAD` operations are read as before: in the preferred media type of all, with no body input when that one has no schema. So is a body with only `itemSchema`. A Swagger 2.0 body always has a schema. See [Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema).
+
+### JSON is chosen before XML however it is written
+
+A request body that lists `application/xml` and a JSON media type with parameters (`application/json; charset=utf-8`) or a `+json` suffix (`application/vnd.api+json`) was read as XML, and an object went out as JSON text labelled `application/xml`. The JSON media type is used now, the first in the document when there are several. `application/json` comes before both, and form, multipart and plain text bodies are chosen as before.
+
+```typescript
+// a request body with `application/xml` and `application/vnd.api+json`, each with the schema of a pet
+buildHttpRequest(tool, { name: "Rex" }).headers["content-type"];
+// before: 'application/xml'   after: 'application/vnd.api+json'   (the body is '{"name":"Rex"}' in both)
+```
+
+What to check: when the two media types have different schemas, the tool's inputs are those of the JSON one now, also where the XML one was a string and its text was sent as it is. The same choice is made for a parameter whose `content` wrongly lists several media types. The body of a `GET` or `HEAD` operation is read as before.
 
 ### A relative `$ref` resolves against the document's location
 
@@ -1374,6 +1405,24 @@ What to check:
 - **`metadata.responseStatusCodes` no longer holds `2`, `4` and so on** for range keys; read `metadata.responseStatusRanges`.
 - **The tool a range key selects can change** for `includeAllResponses: false` and for streams, as the table shows.
 
+### A success response without a schema accepts any value
+
+A success response (a `2xx` code or `2XX`) whose media type has no `schema`, such as `application/json: {}` or `image/png: {}`, was left out of the output schema. Beside an error response with a schema, the output schema then described only the error, and a client that checks structured content refused the right answer. It is now a variant that accepts any value.
+
+```typescript
+// 200: { application/json: {} } and 404 with a schema { type: 'object', properties: { error } }
+tool.outputSchema;
+// before: { type: 'object', properties: { error }, 'x-status-code': 404, ... }
+// after:  { anyOf: [{ 'x-status-code': 200, ... }, { type: 'object', properties: { error }, 'x-status-code': 404, ... }], ... }
+tool.metadata.responseStatusCodes; // before: [404]   after: [200, 404]
+```
+
+What to check:
+
+- **A tool that had the schema of another response as its `outputSchema`** (an error's, `null`, that of a `201`) has an `anyOf` now, or none: with `includeAllResponses: false`, when the success response without a schema is the preferred one, and when the schema was that of `default`.
+- **A tool made from an Arazzo workflow** changes the same way: an output read from the body of such a step (`$response.body#/id`) had the type the error's schema gave it, and is unconstrained now.
+- **A tool without an `outputSchema`** still has none, an error response without a schema is still left out, and a media type with only `itemSchema` is still a stream (`metadata.responseStream`).
+
 ### Swagger constructs honoured in OpenAPI 3 documents
 
 `x-nullable`, `type: file` and a string `discriminator` are read by `toJsonSchema` in every version (see [Swagger constructs in any document](#swagger-constructs-in-any-document)). A 3.0 or 3.1 document that carries them (a converter's output often does) used to keep them verbatim, which is not valid JSON Schema:
@@ -1605,9 +1654,9 @@ What the library does not do yet. These exist today and apply as stated; each is
 
 **Every version**
 
-- A preferred media type that has no schema hides a sibling media type that does: `application/json: {}` next to a `text/plain` schema produces no output schema.
+- In a response, a preferred media type that has no schema hides a sibling media type that does: with `application/json: {}` next to a `text/plain` schema, a success response accepts any value ([A success response without a schema](./response-schemas.md#a-success-response-without-a-schema)) and an error response gives no output schema.
 - A multipart part is marked as a file (`serialization.binary: true` on its mapper entry) for `format: binary` and for a schema with `contentMediaType` and no `type`, but not for the bare OpenAPI 3.1+ spelling of a binary part (`{}`, or a schema with only a `description`), nor for `type: string` with `contentMediaType` (read as an embedded string payload, not a file). With a `Blob` the request is the same under all five: each goes out as a file part with the `Blob`'s content type, because `buildHttpRequest` decides a file part from the value, so only what reads the mapper sees the difference. Write `type: string, format: binary` (the spelling the official 3.1 and 3.2 test document `media-type-examples.yaml` uses for a binary part) to have the part marked.
-- A whole request body of `application/octet-stream` whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
+- A whole request body of `application/octet-stream` with no `schema` is read as bytes ([Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema)), but one whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
 - In a document declaring OpenAPI 3.0, a tuple `items` (a list of schemas, the JSON Schema draft-04 form that 3.0 does not allow) and `additionalItems` are left as written in the tool's schema, with no diagnostic and no `validate()` warning, so the tool's JSON Schema 2020-12 schema is invalid there (Ajv's 2020 dialect refuses it: `items must be object,boolean`); the same happens in a 3.1 document that uses the draft-04 form instead of `prefixItems`. Only a Swagger 2.0 document is converted: its tuple `items` becomes `items: {}` and `additionalItems` is dropped (`SWAGGER_NOT_CONVERTED`).
 - Keywords beside a `$ref` inside a document the entry document references (another file or URL) are merged into the target by `$RefParser`, where a keyword beside the `$ref` replaces the target's. In the entry document they are read as the declared version says (see [`$ref` beside other keywords](#ref-beside-other-keywords)).
 - In a form body the comma that joins a non-exploded array or object is percent-encoded (`ids=1%2C2%2C3`), where a query string has it raw (`ids=1,2,3`); a server that decodes the form reads the same text. `allowReserved: true` keeps it raw, but then a comma inside an item too.
@@ -1623,7 +1672,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 - A relative reference under a Schema Object with its own `$id` resolves against that `$id` in a document declaring 3.1, because the reference resolver applies nested `$id` scopes there. In a document declaring 3.0 or 3.2 it resolves against the document's base URI instead. Under a Schema Object with its own `$id`, only an absolute `$ref` that names the document's own URI is rewritten to a local reference (a relative one is not), and not even that one in a document where the reference resolver applies `$id` scopes (declaring 3.1, or naming a JSON Schema dialect or an `$id` of its own) and another document has to be read: it is left as written.
 - A `$ref` to the document's own URI is resolved locally only when its fragment is empty or a JSON Pointer; a plain-name fragment (`#Pet`, an `$anchor`) is left to the reference resolver.
 - A Security Requirement that names a scheme by the URI of another document is dropped (`UNRESOLVED_SECURITY_SCHEME`); schemes of other documents are never read.
-- A request body media type that carries parameters is matched whole. `application/x-www-form-urlencoded; charset=utf-8` is not recognized as a form, so an object body is sent as JSON text under that `content-type` header (`{"a":"x y","n":1}`); `multipart/form-data; boundary=x` is sent the same way, as JSON text, with that header. `application/json; charset=utf-8` happens to work, because an object is written as JSON anyway. Media types of `content` parameters and whole queries are compared without their parameters and are not affected.
+- A request body media type that carries parameters is matched whole. `application/x-www-form-urlencoded; charset=utf-8` is not recognized as a form, so an object body is sent as JSON text under that `content-type` header (`{"a":"x y","n":1}`); `multipart/form-data; boundary=x` is sent the same way, as JSON text, with that header. `application/json; charset=utf-8` happens to work for an object or an array, which is written as JSON anyway; a string body is sent as it is, without quotes. Media types of `content` parameters and whole queries are compared without their parameters and are not affected.
 - A cookie parameter with the default `form` style is sent without percent-encoding, where OpenAPI 3.2.1 describes percent-encoded form cookies: a value with a space or `;` throws a `RequestBuildError` instead of being encoded, and `%` and non-ASCII characters up to U+00FF are sent as they are.
 
 ---

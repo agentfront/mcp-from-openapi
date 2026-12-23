@@ -1308,8 +1308,8 @@ export interface ToolMetadata {
    * The stream is not part of `outputSchema`: an MCP tool that declares an
    * output schema must return its complete result as structured content,
    * which an unbounded stream is not. A media type with only `itemSchema`
-   * therefore contributes nothing to `outputSchema` (which is absent when no
-   * other media type or response has a schema); one with both `schema` and
+   * therefore contributes nothing to `outputSchema` (which is absent when
+   * nothing else describes a response); one with both `schema` and
    * `itemSchema` gives `outputSchema` from `schema` and this from
    * `itemSchema`. The stream's media type is chosen apart from the output
    * schema's, so a response offering `application/json` (with `schema`) and
@@ -2268,7 +2268,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    *   forbids: `content` is ignored (for `in: querystring`, `schema` is);
    * - `content` does not hold exactly one media type: of several, one is
    *   used (`application/json`, then `application/x-www-form-urlencoded`,
-   *   `multipart/form-data`, `application/xml`, `text/plain`, else the
+   *   `multipart/form-data`, `application/xml` (after any other JSON media
+   *   type, such as `application/hal+json`), `text/plain`, else the
    *   first); one that is empty or not a map is ignored;
    * - the media type used is not a Media Type Object (`null`, ...), or is a
    *   Reference Object left unresolved, so no schema is read: the value is
