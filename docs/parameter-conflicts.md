@@ -283,7 +283,7 @@ The table holds for a media type without parameters. `buildHttpRequest` compares
 
 If a parameter is called `body` too, both are renamed as in any conflict (`queryBody`, `bodyBody`). There is no `body` input for:
 
-- a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [order below](#content-type-selection) has a schema, whatever the others have.
+- a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [list below](#content-type-selection) has a schema, whatever the others have.
 - a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`), and a key of `content` that names no media type.
 
 ### Multipart and file uploads
@@ -314,7 +314,7 @@ When the request body has multiple content types, the library selects one based 
 4. `application/xml`
 5. `text/plain`
 
-Falls back to the first available content type. A content type with a `schema` comes before every one without: of `application/json: {}` and an `application/xml` that has a schema, it is `application/xml`. (For `GET` and `HEAD` operations a schema makes no difference to the order.)
+Falls back to the first available content type. A JSON content type written in another way (`application/json; charset=utf-8`, `application/vnd.api+json`) comes before XML (`application/xml`, `text/xml`, `application/*+xml`), the first in the document when there are several, because `buildHttpRequest` writes JSON and not XML: an object sent as `application/xml` would be JSON text. A content type with a `schema` comes before every one without: of `application/json: {}` and an `application/xml` that has a schema, it is `application/xml`. (For `GET` and `HEAD` operations neither rule holds: it is the first in the list above, else the first available one, with a schema or not.)
 
 ---
 

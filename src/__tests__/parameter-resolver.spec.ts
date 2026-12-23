@@ -29,6 +29,42 @@ describe('selectRequestMediaType', () => {
     expect(selectRequestMediaType({ 'text/csv': {}, 'application/json': null })).toBe('text/csv');
     expect(selectRequestMediaType({})).toBeUndefined();
   });
+
+  // buildHttpRequest writes an object as JSON text whatever the media type, so XML is only right for a caller's own text
+  describe('takes a JSON media type before XML, however it is written', () => {
+    it.each([
+      ['application/json; charset=utf-8'],
+      ['application/json;charset=utf-8'],
+      ['Application/JSON'],
+      ['application/vnd.api+json'],
+      ['application/problem+json; charset=utf-8'],
+    ])('%s', (json) => {
+      for (const xml of ['application/xml', 'text/xml', 'application/xml; charset=utf-8', 'application/soap+xml']) {
+        expect(selectRequestMediaType({ [xml]: {}, [json]: {} })).toBe(json);
+        expect(selectRequestMediaType({ [json]: {}, [xml]: {} })).toBe(json);
+      }
+    });
+
+    it('the first of several in the document, application/json itself still before them', () => {
+      const xml = { 'application/xml': {} };
+      expect(selectRequestMediaType({ ...xml, 'application/hal+json': {}, 'application/json; charset=utf-8': {} })).toBe('application/hal+json');
+      expect(selectRequestMediaType({ ...xml, 'application/hal+json': {}, 'application/json': {} })).toBe('application/json');
+    });
+
+    it('and changes nothing else', () => {
+      const json = { 'application/vnd.api+json': {} };
+      // a form comes before XML, so XML is not what is replaced
+      expect(selectRequestMediaType({ ...json, 'application/x-www-form-urlencoded': {}, 'application/xml': {} })).toBe('application/x-www-form-urlencoded');
+      expect(selectRequestMediaType({ ...json, 'multipart/form-data': {} })).toBe('multipart/form-data');
+      expect(selectRequestMediaType({ ...json, 'text/plain': {} })).toBe('text/plain');
+      expect(selectRequestMediaType({ 'text/csv': {}, ...json })).toBe('text/csv');
+      expect(selectRequestMediaType({ 'image/svg+xml': {}, ...json })).toBe('image/svg+xml');
+      // not JSON for the builder, a range, or no value
+      for (const other of [{ 'text/json': {} }, { 'application/jsonl': {} }, { 'application/*+json': {} }, { 'application/hal+json': null }]) {
+        expect(selectRequestMediaType({ 'application/xml': {}, ...other })).toBe('application/xml');
+      }
+    });
+  });
 });
 
 describe('isJsonMediaType', () => {

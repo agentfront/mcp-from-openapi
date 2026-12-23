@@ -793,7 +793,7 @@ What to check:
 - **`style`, `explode` and `allowReserved` are gone from the mapper entry** (and `x-parameter-style` and `x-parameter-explode` from the input property), because OpenAPI says they do not apply to `content`. A document that gave them used to see them there.
 - **A parameter with both `schema` and `content`** is still read as `schema`.
 - **A media type with no schema** is an unconstrained input (`{}`) for a JSON media type, `{ type: 'object' }` for `application/x-www-form-urlencoded` and `{ type: 'string' }` for any other (before, always a string).
-- **A `content` that cannot be read as OpenAPI defines it** now records an `INVALID_PARAMETER_CONTENT` warning (the document stays valid): several media types (one is used: `application/json`, then `application/x-www-form-urlencoded`, `multipart/form-data`, `application/xml`, `text/plain`, else the first), an empty or non-map `content` (ignored, the parameter stays a string), both `schema` and `content` (`schema` is used), a media type that is not an object, an unresolved `$ref` media type, and `itemSchema` inside the parameter's `content`.
+- **A `content` that cannot be read as OpenAPI defines it** now records an `INVALID_PARAMETER_CONTENT` warning (the document stays valid): several media types (one is used, [as for a request body](./parameter-conflicts.md#content-type-selection)), an empty or non-map `content` (ignored, the parameter stays a string), both `schema` and `content` (`schema` is used), a media type that is not an object, an unresolved `$ref` media type, and `itemSchema` inside the parameter's `content`.
 
 See [Request Builder](./request-builder.md#parameters-defined-with-content) for the serialization of each media type in each location.
 
@@ -1005,6 +1005,18 @@ What to check:
 - **The tool has a new input**, and a call without it fails when the document says the body is required. A parameter called `body` is renamed, with the default `conflictResolver`: `queryBody`, `bodyBody`.
 - **A media type with a schema is used before one without.** An operation with `application/json: {}` and an `application/xml` with a schema had no body input; it has the inputs of the XML schema now.
 - `GET` and `HEAD` operations are read as before: in the preferred media type of all, with no body input when that one has no schema. So is a body with only `itemSchema`. A Swagger 2.0 body always has a schema. See [Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema).
+
+### JSON is chosen before XML however it is written
+
+A request body that lists `application/xml` and a JSON media type with parameters (`application/json; charset=utf-8`) or a `+json` suffix (`application/vnd.api+json`) was read as XML, and an object went out as JSON text labelled `application/xml`. The JSON media type is used now, the first in the document when there are several. `application/json` comes before both, and form, multipart and plain text bodies are chosen as before.
+
+```typescript
+// a request body with `application/xml` and `application/vnd.api+json`, each with the schema of a pet
+buildHttpRequest(tool, { name: "Rex" }).headers["content-type"];
+// before: 'application/xml'   after: 'application/vnd.api+json'   (the body is '{"name":"Rex"}' in both)
+```
+
+What to check: when the two media types have different schemas, the tool's inputs are those of the JSON one now, also where the XML one was a string and its text was sent as it is. The same choice is made for a parameter whose `content` wrongly lists several media types. The body of a `GET` or `HEAD` operation is read as before.
 
 ### A relative `$ref` resolves against the document's location
 
@@ -1594,7 +1606,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 - A relative reference under a Schema Object with its own `$id` resolves against that `$id` in a document declaring 3.1, because the reference resolver applies nested `$id` scopes there. In a document declaring 3.0 or 3.2 it resolves against the document's base URI instead. Under a Schema Object with its own `$id`, only an absolute `$ref` that names the document's own URI is rewritten to a local reference (a relative one is not), and not even that one in a document where the reference resolver applies `$id` scopes (declaring 3.1, or naming a JSON Schema dialect or an `$id` of its own) and another document has to be read: it is left as written.
 - A `$ref` to the document's own URI is resolved locally only when its fragment is empty or a JSON Pointer; a plain-name fragment (`#Pet`, an `$anchor`) is left to the reference resolver.
 - A Security Requirement that names a scheme by the URI of another document is dropped (`UNRESOLVED_SECURITY_SCHEME`); schemes of other documents are never read.
-- A request body media type that carries parameters is matched whole. `application/x-www-form-urlencoded; charset=utf-8` is not recognized as a form, so an object body is sent as JSON text under that `content-type` header (`{"a":"x y","n":1}`); `multipart/form-data; boundary=x` is sent the same way, as JSON text, with that header. `application/json; charset=utf-8` happens to work, because an object is written as JSON anyway. Media types of `content` parameters and whole queries are compared without their parameters and are not affected.
+- A request body media type that carries parameters is matched whole. `application/x-www-form-urlencoded; charset=utf-8` is not recognized as a form, so an object body is sent as JSON text under that `content-type` header (`{"a":"x y","n":1}`); `multipart/form-data; boundary=x` is sent the same way, as JSON text, with that header. `application/json; charset=utf-8` happens to work for an object or an array, which is written as JSON anyway; a string body is sent as it is, without quotes. Media types of `content` parameters and whole queries are compared without their parameters and are not affected.
 - A cookie parameter with the default `form` style is sent without percent-encoding, where OpenAPI 3.2.1 describes percent-encoded form cookies: a value with a space or `;` throws a `RequestBuildError` instead of being encoded, and `%` and non-ASCII characters up to U+00FF are sent as they are.
 
 ---

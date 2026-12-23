@@ -8,6 +8,7 @@ import {
   classifyBodyMediaType,
   classifyMediaType,
   isMediaRange,
+  isXmlMediaType,
   mediaTypeEssence,
   mediaTypeList,
 } from '../media-type';
@@ -87,6 +88,17 @@ describe('classifyBodyMediaType', () => {
     expect(mediaTypes.map((mediaType) => [mediaType, classifyBodyMediaType(mediaType)])).toEqual(
       mediaTypes.map((mediaType) => [mediaType, expected]),
     );
+  });
+});
+
+describe('isXmlMediaType', () => {
+  it('recognises application/xml, text/xml and application/*+xml, ignoring parameters and case, but no image', () => {
+    for (const mediaType of ['application/xml', 'text/xml', 'Application/XML; charset=utf-8', 'application/soap+xml', 'application/*+xml']) {
+      expect([mediaType, isXmlMediaType(mediaType)]).toEqual([mediaType, true]);
+    }
+    for (const mediaType of ['image/svg+xml', 'application/+xml', 'application/xml-dtd', 'text/html', 'xml', '']) {
+      expect([mediaType, isXmlMediaType(mediaType)]).toEqual([mediaType, false]);
+    }
   });
 });
 

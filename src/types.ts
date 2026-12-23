@@ -2268,7 +2268,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    *   forbids: `content` is ignored (for `in: querystring`, `schema` is);
    * - `content` does not hold exactly one media type: of several, one is
    *   used (`application/json`, then `application/x-www-form-urlencoded`,
-   *   `multipart/form-data`, `application/xml`, `text/plain`, else the
+   *   `multipart/form-data`, `application/xml` (after any other JSON media
+   *   type, such as `application/hal+json`), `text/plain`, else the
    *   first); one that is empty or not a map is ignored;
    * - the media type used is not a Media Type Object (`null`, ...), or is a
    *   Reference Object left unresolved, so no schema is read: the value is

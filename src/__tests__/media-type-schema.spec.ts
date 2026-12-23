@@ -2,7 +2,7 @@
  * How a Media Type Object without a schema is read, for request bodies
  * (`ParameterResolver`) and responses (`ResponseBuilder`).
  */
-import { declaresNoSchema, describedMediaTypes, requestBodySchema } from '../media-type-schema';
+import { declaresNoSchema, describedMediaTypes, preferredMediaType, requestBodySchema } from '../media-type-schema';
 import { selectRequestMediaType } from '../parameter-resolver';
 
 describe('declaresNoSchema', () => {
@@ -26,6 +26,15 @@ describe('declaresNoSchema', () => {
   });
 });
 
+describe('preferredMediaType', () => {
+  it('is the first of the preferred media types that has a value, else the first in the document', () => {
+    expect(preferredMediaType({ 'text/plain': {}, 'application/xml': {}, 'multipart/form-data': null })).toBe('application/xml');
+    expect(preferredMediaType({ 'application/hal+json': {}, 'application/xml': {} })).toBe('application/xml');
+    expect(preferredMediaType({ 'text/csv': {}, 'application/hal+json': {} })).toBe('text/csv');
+    expect(preferredMediaType({})).toBeUndefined();
+  });
+});
+
 describe('describedMediaTypes', () => {
   const schema = { type: 'string' };
   // the media type a request body is read in
@@ -40,6 +49,8 @@ describe('describedMediaTypes', () => {
     expect(selected({ 'image/jpeg': {}, 'image/png': {} })).toBe('image/jpeg');
     expect(selected({ 'image/jpeg': {}, 'application/json': {} })).toBe('application/json');
     expect(selected({})).toBeUndefined();
+    // a schema counts before JSON does
+    expect(selected({ 'application/hal+json': {}, 'application/xml': { schema } })).toBe('application/xml');
     // a media type that was not resolved may have a schema
     expect(selected({ 'application/xml': { schema }, 'application/json': { $ref: '#/x' } })).toBe('application/json');
   });

@@ -1,9 +1,10 @@
 /**
- * One reading of a Media Type Object that declares no schema, for request
- * bodies and responses. OpenAPI does not require one: "Content transferred in
- * binary (octet-stream) MAY omit `schema`", and `application/json: {}` is
- * "arbitrary JSON without constraints" (3.1.1 4.8.14.3, 3.2.0 4.14.7), in
- * "either input payloads ... or response payloads".
+ * The order in which the media types of a request are preferred, and one
+ * reading of a Media Type Object that declares no schema, for request bodies
+ * and responses. OpenAPI does not require one: "Content transferred in binary
+ * (octet-stream) MAY omit `schema`", and `application/json: {}` is "arbitrary
+ * JSON without constraints" (3.1.1 4.8.14.3, 3.2.0 4.14.7), in "either input
+ * payloads ... or response payloads".
  *
  * @module
  */
@@ -20,6 +21,28 @@ import { classifyBodyMediaType } from './media-type';
 export function declaresNoSchema(media: unknown): boolean {
   if (isReferenceObject(media) || isPresentSchema(ownProperty(media, 'schema'))) return false;
   return (ownProperty(media, 'itemSchema') ?? undefined) === undefined;
+}
+
+/**
+ * Request media types in order of preference: the one a request body is read
+ * in, and the one a parameter's `content` is read in when it (wrongly) lists
+ * several. Any other media type comes after these, in document order, but for
+ * a JSON one, which comes before XML (see `selectRequestMediaType`).
+ */
+const REQUEST_MEDIA_TYPE_PREFERENCES: readonly string[] = Object.freeze([
+  'application/json',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+  'application/xml',
+  'text/plain',
+]);
+
+/**
+ * The first of `REQUEST_MEDIA_TYPE_PREFERENCES` present (with a value) in a
+ * `content` map, else its first key; `undefined` for an empty map.
+ */
+export function preferredMediaType(content: Record<string, unknown>): string | undefined {
+  return REQUEST_MEDIA_TYPE_PREFERENCES.find((preference) => ownProperty(content, preference)) ?? Object.keys(content)[0];
 }
 
 /**

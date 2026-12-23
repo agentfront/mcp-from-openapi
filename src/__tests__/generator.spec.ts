@@ -7145,6 +7145,10 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
         [{ 'multipart/form-data': named, 'application/json': { example: 1 } }, []],
         [{ 'image/png': {}, 'text/csv': { schema: { type: 'string' } } }, []],
         [{ 'application/json': { itemSchema: {} }, 'application/xml': named }, ['UNSUPPORTED_STREAMING_REQUEST_BODY']],
+        // JSON written in another way is chosen before XML for a body that is sent, not here
+        [{ 'application/xml': {}, 'application/hal+json': named }, []],
+        [{ 'application/json; charset=utf-8': named, 'text/plain': {}, 'application/xml': {} }, []],
+        [{ 'application/xml': { itemSchema: {} }, 'application/hal+json': named }, ['UNSUPPORTED_STREAMING_REQUEST_BODY']],
       ] as Array<[object, string[]]>) {
         const { tool, codes: found } = await read(method, content);
         expect({ content, required: tool.inputSchema.required, mapper: tool.mapper, codes: found }).toEqual({
@@ -7162,6 +7166,10 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
       // the preferred one has a schema: its properties are the inputs, as before
       const { tool } = await read(method, { 'application/xml': {}, 'application/json': named, 'image/png': {} });
       expect(tool.mapper).toEqual([expect.objectContaining({ inputKey: 'name', type: 'body', serialization: { contentType: 'application/json' } })]);
+      for (const media of [{}, { schema: { type: 'string' } }]) {
+        const { tool: xml } = await read(method, { 'application/hal+json': media, 'application/xml': named });
+        expect(xml.mapper).toEqual([expect.objectContaining({ inputKey: 'name', type: 'body', serialization: { contentType: 'application/xml' } })]);
+      }
     });
 
     it('are no input of a GET operation whatever its body is', async () => {

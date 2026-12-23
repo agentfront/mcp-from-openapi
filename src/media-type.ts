@@ -69,6 +69,11 @@ export function classifyMediaType(mediaType: unknown): MediaTypeClass {
 /** An XML media type of a document: `application/xml`, `text/xml`, `application/` + a name + `+xml` (`application/soap+xml`) */
 const XML_MEDIA_TYPE = /^(application\/(.+\+)?|text\/)xml$/;
 
+/** Whether a media type is an XML document's, parameters and case ignored. An image (`image/svg+xml`) is not. */
+export function isXmlMediaType(mediaType: string): boolean {
+  return XML_MEDIA_TYPE.test(mediaTypeEssence(mediaType));
+}
+
 /**
  * How a request body is read whose media type declares no schema: as
  * `classifyMediaType` reads it (`json`, `form`), else a multipart form
@@ -82,7 +87,7 @@ export function classifyBodyMediaType(mediaType: string): 'json' | 'form' | 'mul
   const mediaClass = classifyMediaType(essence);
   if (mediaClass !== 'other') return mediaClass;
   if (essence === 'multipart/form-data') return 'multipart';
-  return essence.startsWith('text/') || XML_MEDIA_TYPE.test(essence) ? 'text' : 'binary';
+  return essence.startsWith('text/') || isXmlMediaType(essence) ? 'text' : 'binary';
 }
 
 /**

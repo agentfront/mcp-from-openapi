@@ -4,6 +4,8 @@
  * transferred in binary (octet-stream) MAY omit `schema`"; `application/json:
  * {}` is "arbitrary JSON without constraints"). Each tool is called for real
  * and the bytes the loopback server received are compared with what was given.
+ * One test is about the choice of a media type: JSON before XML, however the
+ * document writes it.
  */
 import { OpenAPIToolGenerator, buildHttpRequest } from '../src';
 import { createLoopbackServer } from '../src/__tests__/helpers/loopback';
@@ -74,6 +76,16 @@ describe('story: request bodies without a schema on the wire', () => {
   it('reads the first of several binary media types, as the document lists them', async () => {
     // 3.1.1 4.8.14.3: "a binary file of type png or jpeg", `image/jpeg: {}` and `image/png: {}`
     expect((await send('3.1.1', { 'image/jpeg': {}, 'image/png': {} }, BYTES)).contentType).toBe('image/jpeg');
+  });
+
+  it.each(['application/json; charset=utf-8', 'application/vnd.api+json'])('sends an object as JSON labelled %s, not as XML', async (json) => {
+    const schema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] };
+    const tool = await toolFor('3.1.1', { 'application/xml': { schema }, [json]: { schema } });
+    await sendBuiltRequest(buildHttpRequest(tool, { name: 'Rex' }));
+
+    const { headers, body } = loopback.requests.at(-1)!;
+    expect(headers['content-type']).toBe(json);
+    expect(JSON.parse(body.toString())).toEqual({ name: 'Rex' });
   });
 
   it('sends no body for an optional one that is not given', async () => {

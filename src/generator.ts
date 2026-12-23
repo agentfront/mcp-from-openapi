@@ -139,7 +139,7 @@ import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-c
 import { parseYamlText } from './yaml-document';
 import { copyReferenceSites, recordReferenceSite } from './reference-sites';
 import { classifyMediaType } from './media-type';
-import { describedMediaTypes } from './media-type-schema';
+import { describedMediaTypes, preferredMediaType } from './media-type-schema';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -204,12 +204,13 @@ function refusesBody(method: string): boolean {
 }
 
 /**
- * The media type of a request body's `content` that a tool reads: the
- * preferred one of those with a schema (`describedMediaTypes`), and for GET
- * and HEAD the preferred one of all (see `requestBodyInput`).
+ * The media type of a request body's `content` that a tool reads: the one
+ * `selectRequestMediaType` picks of those with a schema
+ * (`describedMediaTypes`), and for GET and HEAD the preferred one of all, XML
+ * before `application/hal+json` too (see `requestBodyInput`).
  */
 function requestBodyMediaType(method: string, content: Record<string, unknown>): string | undefined {
-  return selectRequestMediaType(refusesBody(method) ? content : describedMediaTypes(content));
+  return refusesBody(method) ? preferredMediaType(content) : selectRequestMediaType(describedMediaTypes(content));
 }
 
 /**

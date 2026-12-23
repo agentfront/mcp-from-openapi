@@ -27,32 +27,26 @@ import {
   withTextName,
 } from 'openapi-spec';
 import { GenerationError } from './errors';
-import { classifyMediaType } from './media-type';
-import { describedMediaTypes, requestBodySchema } from './media-type-schema';
+import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
+import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
 
 /**
- * Request media types in order of preference: the one a request body is read
- * in, and the one a parameter's `content` is read in when it (wrongly) lists
- * several. Any other media type comes after these, in document order.
- */
-const REQUEST_MEDIA_TYPE_PREFERENCES: readonly string[] = Object.freeze([
-  'application/json',
-  'application/x-www-form-urlencoded',
-  'multipart/form-data',
-  'application/xml',
-  'text/plain',
-]);
-
-/**
- * The media type of a `content` map that is read: the first of
- * `REQUEST_MEDIA_TYPE_PREFERENCES` present (with a value), else the first key;
- * `undefined` for an empty map. Internal (not part of the public barrel).
+ * The media type of a `content` map that is read: the preferred one
+ * (`preferredMediaType`); `undefined` for an empty map.
+ *
+ * When that is XML, which `buildHttpRequest` cannot write (it sends an object
+ * as JSON text), a JSON media type written in another way than
+ * `application/json` comes before it: with parameters
+ * (`application/json; charset=utf-8`), in another case, or with the `+json`
+ * suffix (`application/vnd.api+json`), as `classifyMediaType` reads them, the
+ * first in document order. A range (`application/*+json`) names no media type
+ * to send. Internal (not part of the public barrel).
  */
 export function selectRequestMediaType(content: Record<string, unknown>): string | undefined {
-  for (const preference of REQUEST_MEDIA_TYPE_PREFERENCES) {
-    if (ownProperty(content, preference)) return preference;
-  }
-  return Object.keys(content)[0];
+  const selected = preferredMediaType(content);
+  if (selected === undefined || !isXmlMediaType(selected)) return selected;
+  const isJson = (name: string) => isJsonMediaType(name) && !mediaTypeEssence(name).includes('*');
+  return Object.keys(content).find((name) => isJson(name) && ownProperty(content, name)) ?? selected;
 }
 
 /**
