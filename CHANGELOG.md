@@ -1,3 +1,12 @@
+## [2.11.1] - 2026-12-23
+
+### Added
+- `buildHttpRequest` option `allowPathSlashes`: a `/` in a path parameter's value is sent as `%2F`, for an API whose ids contain one (`group/project`, `@scope/name`). A `\`, and an empty, `.` or `..` segment, are refused with it too.
+
+### Changed
+- A path parameter's value that contains `/` or `\` is a `RequestBuildError` that names the parameter; it was sent as `%2F` or `%5C`. This holds for every path style, for list items, property names and values, and for a parameter defined with `content`.
+- A path parameter with `content: application/json` cannot carry a `"`, a `\` or a control character inside a string, because JSON writes them with a `\`.
+
 ## [2.11.0] - 2026-11-25
 
 ### Changed
