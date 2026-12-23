@@ -43,8 +43,8 @@ describe('a path value cannot change which resource a request names', () => {
   });
 
   it('keeps values that only look like traversal as one encoded segment', () => {
-    const built = buildHttpRequest(memberTool, { projectId: '%2e%2e', memberId: 'a/../b' });
-    expect(built.url).toBe('https://api.example.com/v1/projects/%252e%252e/members/a%2F..%2Fb');
+    const built = buildHttpRequest(memberTool, { projectId: '%2e%2e', memberId: 'a..b' });
+    expect(built.url).toBe('https://api.example.com/v1/projects/%252e%252e/members/a..b');
   });
 
   it('keeps ordinary values, dots inside a value, and a template with a trailing slash', () => {
@@ -84,9 +84,134 @@ describe('the request path always starts with exactly one slash', () => {
 
   it('refuses a literal backslash a template holds, which a URL reads as a separator', () => {
     expect(() => buildHttpRequest(toolFor('/public\\..\\admin', []), {})).toThrow(/holds a backslash/);
-    // A value's backslash is encoded, so it stays in its segment
-    const tool = toolFor('/files/{name}', [pathParameter('name')]);
-    expect(buildHttpRequest(tool, { name: 'a\\b' }).url).toBe('https://api.example.com/files/a%5Cb');
+  });
+});
+
+describe('a path value cannot contain a slash', () => {
+  const content = (contentType: string): ParameterMapper => ({ ...pathParameter('id'), serialization: { contentType } });
+  /** One path parameter, an input with `text` somewhere in its value, and the path sent when a `/` in it is allowed */
+  const shapes: Array<[shape: string, mapper: ParameterMapper, value: (text: string) => unknown, sent: (text: string) => string]> = [
+    ['simple', pathParameter('id'), (t) => t, (t) => t],
+    ['label', pathParameter('id', 'label'), (t) => t, (t) => `.${t}`],
+    ['matrix', pathParameter('id', 'matrix'), (t) => t, (t) => `;id=${t}`],
+    ['simple array', pathParameter('id'), (t) => ['x', t], (t) => `x,${t}`],
+    ['label array', pathParameter('id', 'label', true), (t) => ['x', t], (t) => `.x.${t}`],
+    ['matrix array', pathParameter('id', 'matrix', true), (t) => ['x', t], (t) => `;id=x;id=${t}`],
+    ['simple object value', pathParameter('id'), (t) => ({ k: t }), (t) => `k,${t}`],
+    ['simple object key', pathParameter('id', 'simple', true), (t) => ({ [t]: 1 }), (t) => `${t}=1`],
+    ['label object value', pathParameter('id', 'label'), (t) => ({ k: t }), (t) => `.k,${t}`],
+    ['label object key', pathParameter('id', 'label', true), (t) => ({ [t]: 1 }), (t) => `.${t}=1`],
+    ['matrix object value', pathParameter('id', 'matrix'), (t) => ({ k: t }), (t) => `;id=k,${t}`],
+    ['matrix object key', pathParameter('id', 'matrix', true), (t) => ({ [t]: 1 }), (t) => `;${t}=1`],
+    ['text content', content('text/plain'), (t) => t, (t) => t],
+    ['JSON content', content('application/json'), (t) => ({ k: t }), (t) => `%7B%22k%22%3A%22${t}%22%7D`],
+  ];
+
+  const failure = (build: () => unknown): RequestBuildError => {
+    try {
+      build();
+    } catch (error) {
+      expect(error).toBeInstanceOf(RequestBuildError);
+      return error as RequestBuildError;
+    }
+    throw new Error('expected a RequestBuildError');
+  };
+
+  it.each(shapes)('%s: refuses / and \\ in the value, named without the value', (_shape, mapper, value) => {
+    const tool = toolFor('/items/{id}', [{ ...mapper, inputKey: 'itemId' }]);
+    for (const text of ['group/project', 'group\\project']) {
+      for (const options of [{}, { allowPathSlashes: false }]) {
+        const error = failure(() => buildHttpRequest(tool, { itemId: value(text) }, options));
+        expect(error.message).toBe(
+          "path parameter 'id' (input key 'itemId') cannot contain '/' or '\\' (allowPathSlashes: true accepts '/' and sends it as %2F)",
+        );
+        expect(error.context).toEqual({ param: 'id', inputKey: 'itemId', location: 'path' });
+      }
+    }
+  });
+
+  it.each(shapes)('%s: allowPathSlashes sends / as %2F', (_shape, mapper, value, sent) => {
+    const tool = toolFor('/items/{id}', [mapper]);
+    const build = (text: string) => buildHttpRequest(tool, { id: value(text) }, { allowPathSlashes: true }).url;
+
+    expect(build('group/sub.group/project')).toBe(`https://api.example.com/items/${sent('group%2Fsub.group%2Fproject')}`);
+    expect(build('plain')).toBe(`https://api.example.com/items/${sent('plain')}`);
+  });
+
+  it.each(['/', '/a', 'a/', 'a//b', './a', 'a/.', '../a', 'a/..', 'a/../b', 'a/%2e%2E/b', 'a/.%2e', '%2E/a'])(
+    'allowPathSlashes refuses %p: an empty, . or .. segment around the slash',
+    (text) => {
+      const plain = toolFor('/items/{id}', [pathParameter('id')]);
+      expect(failure(() => buildHttpRequest(plain, { id: text }, { allowPathSlashes: true })).message).toBe(
+        "path parameter 'id' (input key 'id') cannot have an empty, '.' or '..' segment around its '/'",
+      );
+      const label = toolFor('/items/{id}', [pathParameter('id', 'label', true)]);
+      expect(() => buildHttpRequest(label, { id: ['x', text] }, { allowPathSlashes: true })).toThrow(/around its '\/'/);
+    },
+  );
+
+  it('allowPathSlashes refuses \\, and a value without / as before', () => {
+    const tool = toolFor('/items/{id}', [pathParameter('id')]);
+    for (const id of ['a\\b', 'a/b\\c']) {
+      expect(() => buildHttpRequest(tool, { id }, { allowPathSlashes: true })).toThrow(/cannot contain '\/' or '\\'/);
+    }
+    for (const id of ['', '.', '..']) {
+      expect(() => buildHttpRequest(tool, { id }, { allowPathSlashes: true })).toThrow(/has an empty or dot segment/);
+    }
+    expect(buildHttpRequest(tool, { id: ['a', ''] }, { allowPathSlashes: true }).url).toBe('https://api.example.com/items/a,');
+  });
+
+  it('reads a form content value as the text it is sent as', () => {
+    const form = content('application/x-www-form-urlencoded');
+    // A form writes `/` as %2F itself, and as it is in a field with allowReserved
+    expect(buildHttpRequest(toolFor('/items/{id}', [form]), { id: { k: 'a/b' } }).url).toBe('https://api.example.com/items/k%3Da%252Fb');
+    const reserved = toolFor('/items/{id}', [
+      { ...form, serialization: { ...form.serialization, encoding: { k: { allowReserved: true } } } } as ParameterMapper,
+    ]);
+    expect(() => buildHttpRequest(reserved, { id: { k: 'a/b' } })).toThrow(/cannot contain '\/'/);
+    expect(buildHttpRequest(reserved, { id: { k: 'a/b' } }, { allowPathSlashes: true }).url).toBe('https://api.example.com/items/k%3Da%2Fb');
+  });
+
+  it('checks a schema default the caller fills in like any other value', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 't', version: '1' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: {
+        '/projects/{id}': {
+          get: {
+            operationId: 'project',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', default: 'group/project' } }],
+            responses: { 200: { description: 'ok' } },
+          },
+        },
+      },
+    });
+    const [tool] = await generator.generateTools();
+    const id = (tool.inputSchema.properties?.['id'] as { default?: unknown }).default;
+    expect(id).toBe('group/project');
+    expect(() => buildHttpRequest(tool, { id })).toThrow(RequestBuildError);
+    expect(buildHttpRequest(tool, { id }, { allowPathSlashes: true }).url).toBe('https://api.example.com/projects/group%2Fproject');
+  });
+
+  it('leaves the base URL, the template and every other location alone', () => {
+    const tool = toolFor(
+      '/v1/items/{id}/notes',
+      [
+        pathParameter('id'),
+        { inputKey: 'q', type: 'query', key: 'q' },
+        { inputKey: 'h', type: 'header', key: 'X-Ref' },
+        { inputKey: 'c', type: 'cookie', key: 'c' },
+        { inputKey: 'body', type: 'body', key: 'body', wholeBody: true, serialization: { contentType: 'application/json' } },
+      ],
+      'https://api.example.com/base/path',
+    );
+    const built = buildHttpRequest(tool, { id: '7', q: 'a/b\\c', h: 'a/b\\c', c: 'a/b', body: ['a/b\\c'] });
+
+    expect(built.url).toBe('https://api.example.com/base/path/v1/items/7/notes?q=a%2Fb%5Cc');
+    expect(built.headers['X-Ref']).toBe('a/b\\c');
+    expect(built.cookies).toEqual({ c: 'a/b' });
+    expect(built.body).toBe('["a/b\\\\c"]');
   });
 });
 

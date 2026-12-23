@@ -953,8 +953,18 @@ buildHttpRequest(tool, { p: "[x]" }).url; // before: '...?p=[x]'                
 What to check:
 
 - **A value that relied on the raw characters** (`allowReserved: true` and an input such as `a&b=c`, meant as two pairs) is now one value. Pass separate parameters, or an array or object with the style that says what you mean.
-- **`allowReserved` has no effect on a path parameter** (`/`, `?`, `#` and `%` are always encoded), a header, a cookie, a parameter defined with `content` or a non-form whole query.
+- **`allowReserved` has no effect on a path parameter** (`?`, `#` and `%` are always encoded, `/` is refused or sent as `%2F`, see [below](#a-path-value-cannot-contain-a-slash)), a header, a cookie, a parameter defined with `content` or a non-form whole query.
 - **A form field with `allowReserved` in its Encoding Object** follows the same rules, now that Encoding Objects are applied (above).
+
+### A path value cannot contain a slash
+
+`buildHttpRequest` sent a `/` in the value of a path parameter as `%2F` and a `\` as `%5C`. Both are now a `RequestBuildError`, whatever the parameter's style. For an API whose ids contain a slash, `allowPathSlashes` sends it as `%2F` again. See [Request Builder](./request-builder.md#path-values).
+
+```typescript
+// a path parameter `id`
+buildHttpRequest(tool, { id: "group/project" }).url; // before: '.../projects/group%2Fproject'   after: RequestBuildError
+buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url; // '.../projects/group%2Fproject'
+```
 
 ### 3.2 fields honoured in a document that declares 3.1
 
