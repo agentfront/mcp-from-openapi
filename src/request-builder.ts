@@ -23,8 +23,8 @@ export interface BuildHttpRequestOptions {
   /**
    * Accept `/` in the value of a path parameter and send it as `%2F`, for an
    * API whose ids contain one (`group/project`, `@scope/name`). Default
-   * `false`: such a value is a {@link RequestBuildError}. A `\`, and an
-   * empty, `.` or `..` segment between the slashes, are refused either way.
+   * `false`: such a value is a {@link RequestBuildError}. With it, a `\` is
+   * still refused, and so is an empty, `.` or `..` segment (also as `%2e`).
    */
   allowPathSlashes?: boolean;
 }
@@ -347,10 +347,18 @@ function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boo
     });
   };
   if (text.includes('\\') || (!allowSlashes && text.includes('/'))) {
-    fail(`cannot contain '/' or '\\' (allowPathSlashes: true accepts '/' and sends it as %2F)`);
+    fail(
+      allowSlashes
+        ? `cannot contain '\\'`
+        : `cannot contain '/' or '\\' (allowPathSlashes: true accepts '/' and sends it as %2F)`,
+    );
   }
-  if (text.includes('/') && text.split('/').some((segment) => segment === '' || isDotSegment(segment))) {
-    fail(`cannot have an empty, '.' or '..' segment around its '/'`);
+  if (allowSlashes) {
+    const segments = text.split('/');
+    // Text that is empty as a whole is left to assertPathNamesTemplateResource: an empty item of a list is sent
+    if (segments.some((segment) => isDotSegment(segment) || (segment === '' && segments.length > 1))) {
+      fail(`cannot have an empty, '.' or '..' segment`);
+    }
   }
   return percentEncode(text, mapper.key, 'path');
 }

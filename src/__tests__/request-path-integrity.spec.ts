@@ -107,6 +107,8 @@ describe('a path value cannot contain a slash', () => {
     ['JSON content', content('application/json'), (t) => ({ k: t }), (t) => `%7B%22k%22%3A%22${t}%22%7D`],
   ];
 
+  const badSegment = "path parameter 'id' (input key 'id') cannot have an empty, '.' or '..' segment";
+
   const failure = (build: () => unknown): RequestBuildError => {
     try {
       build();
@@ -138,27 +140,48 @@ describe('a path value cannot contain a slash', () => {
     expect(build('plain')).toBe(`https://api.example.com/items/${sent('plain')}`);
   });
 
-  it.each(['/', '/a', 'a/', 'a//b', './a', 'a/.', '../a', 'a/..', 'a/../b', 'a/%2e%2E/b', 'a/.%2e', '%2E/a'])(
-    'allowPathSlashes refuses %p: an empty, . or .. segment around the slash',
+  it.each([
+    ...['/', '/a', 'a/', 'a//b', './a', 'a/.', '../a', 'a/..', 'a/../b', 'a/%2e%2E/b', 'a/.%2e', '%2E/a'],
+    ...['.', '..', '%2e', '%2e%2E', '.%2e'],
+  ])(
+    'allowPathSlashes refuses %p: an empty, . or .. segment, in a value, an item, a property name or a property value',
     (text) => {
-      const plain = toolFor('/items/{id}', [pathParameter('id')]);
-      expect(failure(() => buildHttpRequest(plain, { id: text }, { allowPathSlashes: true })).message).toBe(
-        "path parameter 'id' (input key 'id') cannot have an empty, '.' or '..' segment around its '/'",
-      );
-      const label = toolFor('/items/{id}', [pathParameter('id', 'label', true)]);
-      expect(() => buildHttpRequest(label, { id: ['x', text] }, { allowPathSlashes: true })).toThrow(/around its '\/'/);
+      // JSON text puts its own characters around the value, so no segment of it is empty or dots here
+      for (const [, mapper, value] of shapes.filter(([shape]) => shape !== 'JSON content')) {
+        const tool = toolFor('/items/{id}', [mapper]);
+        expect(failure(() => buildHttpRequest(tool, { id: value(text) }, { allowPathSlashes: true })).message).toBe(badSegment);
+      }
     },
   );
 
-  it('allowPathSlashes refuses \\, and a value without / as before', () => {
+  it('allowPathSlashes leaves an empty value as it was: refused as a whole, sent as an item', () => {
     const tool = toolFor('/items/{id}', [pathParameter('id')]);
-    for (const id of ['a\\b', 'a/b\\c']) {
-      expect(() => buildHttpRequest(tool, { id }, { allowPathSlashes: true })).toThrow(/cannot contain '\/' or '\\'/);
-    }
-    for (const id of ['', '.', '..']) {
+    for (const id of ['', ['']]) {
       expect(() => buildHttpRequest(tool, { id }, { allowPathSlashes: true })).toThrow(/has an empty or dot segment/);
     }
     expect(buildHttpRequest(tool, { id: ['a', ''] }, { allowPathSlashes: true }).url).toBe('https://api.example.com/items/a,');
+  });
+
+  it('allowPathSlashes refuses \\, and the message does not offer the option again', () => {
+    const tool = toolFor('/items/{id}', [pathParameter('id')]);
+    for (const id of ['a\\b', 'a/b\\c', ['x', 'a\\b']]) {
+      expect(failure(() => buildHttpRequest(tool, { id }, { allowPathSlashes: true })).message).toBe(
+        "path parameter 'id' (input key 'id') cannot contain '\\'",
+      );
+    }
+  });
+
+  it('reads a JSON value as the text it is sent as', () => {
+    const tool = toolFor('/items/{id}', [content('application/json')]);
+    const build = (id: unknown, allowPathSlashes: boolean) => () => buildHttpRequest(tool, { id }, { allowPathSlashes });
+
+    // JSON writes `"` inside a string as `\"`
+    expect(build({ k: 'say "hi"' }, false)).toThrow(/cannot contain '\/' or '\\'/);
+    expect(build({ k: 'say "hi"' }, true)).toThrow(/cannot contain '\\'/);
+    // the `//` of a URL holds an empty segment
+    expect(build({ u: 'https://host/y' }, false)).toThrow(/cannot contain '\/' or '\\'/);
+    expect(build({ u: 'https://host/y' }, true)).toThrow(badSegment);
+    expect(build({ u: 'host/y' }, true)().url).toBe('https://api.example.com/items/%7B%22u%22%3A%22host%2Fy%22%7D');
   });
 
   it('reads a form content value as the text it is sent as', () => {

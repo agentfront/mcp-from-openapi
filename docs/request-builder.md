@@ -87,9 +87,9 @@ buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url;
 // 'https://api.example.com/projects/group%2Fproject'
 ```
 
-- A `\` is still refused, and so is an empty, `.` or `..` segment around a slash (`a//b`, `/a`, `../a`, also written with `%2e`).
+- A `\` is still refused, and so is a value with an empty, `.` or `..` segment when it is split at `/` (`a//b`, `/a`, `../a`), also written with `%2e` (`a/%2e%2e`, `%2e%2e`). Each item, property name and property value is checked on its own; one that is empty is sent as before.
 - The option applies to every path parameter of the call, so pass it only for the tools that need it.
-- JSON text writes `"`, `\` and control characters inside a string with a `\`, so a path parameter with `content: application/json` cannot carry them.
+- JSON text writes `"`, `\` and control characters inside a string with a `\`, so a path parameter with `content: application/json` cannot carry them. It cannot carry a URL such as `https://host/x` either, because `//` holds an empty segment.
 
 The base URL, the literal segments of the path template, and query, header, cookie and body values are not affected.
 
@@ -550,7 +550,7 @@ All failures throw `RequestBuildError` (with a `context` object): missing requir
 - **`CONNECT`**, in any case: it opens a tunnel instead of sending a request, so the builder never sends it. The generator already ignores a `CONNECT` operation (`REFUSED_METHOD`); this guards tools built by hand.
 - **An unknown mapper `type`** (anything but `path`, `query`, `header`, `cookie`, `body`), checked before the entry's value is read, so an entry without a value is rejected too. `context` holds `param`, `inputKey` and `location`.
 - **A security entry whose `type` is `body` or `path`**: credentials go in a header, the query string or a cookie.
-- **A path value that is not one segment**: one with a `/` (unless `allowPathSlashes` is set) or a `\`, or, with `allowPathSlashes`, an empty, `.` or `..` segment around a slash. The message names the parameter, not the value; `context` holds `param`, `inputKey` and `location`. See [Path values](#path-values).
+- **A path value that is not one segment**: one with a `/` (unless `allowPathSlashes` is set) or a `\`, or, with `allowPathSlashes`, one with an empty, `.` or `..` segment (also written with `%2e`). The message names the parameter, not the value; `context` holds `param`, `inputKey` and `location`. See [Path values](#path-values).
 - **A whole-query entry that is not allowed** (checked first, whatever the input): `wholeQuery` on an entry that is not a non-security `query` entry, a second whole-query entry, one without a media type, or a whole-query entry next to another non-security `query` entry. `context` holds `param`, `inputKey` and `location` (`conflictsWith` for the last).
 - **A missing or invalid media type**: a whole-query entry whose `serialization.contentType` is missing or is not a non-empty string (reported whatever the input holds), or a `content` entry whose `serialization.contentType` is not a non-empty string (reported when its value is given). `context` holds `param`, `inputKey` and `location`.
 - **A value its media type cannot carry**: an `application/x-www-form-urlencoded` parameter that is not an object, or any other media type given something that is not a string, number, boolean or bigint (`context.contentType` holds the media type); an array item in a form that is not a primitive.
