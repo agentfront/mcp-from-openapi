@@ -1,3 +1,11 @@
+## [2.11.1] - 2026-12-23
+
+### Added
+- Add option `allowPathSlashes` for finer control of path parameter encoding.
+
+### Fixed
+- Fix handling of path values by checking and encoding slashes appropriately.
+
 ## [2.11.0] - 2026-11-25
 
 ### Changed
