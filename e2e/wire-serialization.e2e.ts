@@ -35,6 +35,7 @@ const wireSpec: any = {
           { name: 'ids', in: 'query', style: 'pipeDelimited', explode: false, schema: { type: 'array', items: { type: 'integer' } } },
           { name: 'names', in: 'query', style: 'spaceDelimited', explode: false, schema: { type: 'array', items: { type: 'string' } } },
           { name: 'tag', in: 'query', schema: { type: 'array', items: { type: 'string' } } },
+          { name: 'joined', in: 'query', explode: false, schema: { type: 'array', items: { type: 'string' } } },
           { name: 'path', in: 'query', allowReserved: true, schema: { type: 'string' } },
           { name: 'quoted', in: 'query', schema: { type: 'string' } },
           { name: 'session', in: 'cookie', schema: { type: 'string' } },
@@ -123,9 +124,18 @@ describe('story: serialization on the wire', () => {
     expect(params.get('names')).toBe('x y');
     expect(params.getAll('tag')).toEqual(['red', 'blue']); // form + explode default
 
-    // raw wire form of the delimiters
+    // raw wire form of the names in brackets and of the delimiters
+    expect(captured.url).toContain('?filter%5Ba%5D=1&filter%5Bb%5D=2&');
     expect(captured.url).toContain('ids=1%7C2%7C3');
     expect(captured.url).toContain('names=x%20y');
+  });
+
+  it('joins a non-exploded list with raw commas, so a server that splits before decoding reads every item', async () => {
+    const captured = await send('search', { joined: ['red', 'green,blue', 'a b'] });
+
+    expect(captured.url).toBe('/search?joined=red,green%2Cblue,a%20b');
+    const raw = captured.url.slice('/search?joined='.length);
+    expect(raw.split(',').map(decodeURIComponent)).toEqual(['red', 'green,blue', 'a b']);
   });
 
   it('honors allowReserved on the raw query string', async () => {
@@ -587,8 +597,8 @@ describe('story: Swagger 2.0 on the wire', () => {
   //   - an Operation Object's `consumes` overrides the Swagger Object's
   //   - the URL is scheme + host + basePath + the path
   //   - Security Scheme Object: `basic` (RFC 7617), `apiKey` named by `name`, in the header or in the query
-  // The specification says nothing about percent-encoding, so a query value is compared decoded (a space or a
-  // comma may travel as %20 or %2C); the raw request target is pinned only where the library's own choice is the point.
+  // The specification says nothing about percent-encoding, so a query value is compared decoded; the raw request
+  // target is pinned only where the library's own choice, which is OpenAPI 3's, is the point.
   let served: object | undefined;
   const loopback = createLoopbackServer(() => (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -767,8 +777,8 @@ describe('story: Swagger 2.0 on the wire', () => {
         ['multi', 'a'], // multi: one instance per item
         ['multi', 'b'],
       ]);
-      // the library's own choice of percent-encoding for the delimiters
-      expect(wire.url).toBe('/v2/search?omitted=a%2Cb&csv=a%2Cb&ssv=a%20b&pipes=a%7Cb&multi=a&multi=b');
+      // the delimiters as OpenAPI 3 writes them: the comma raw, the space and the pipe, not allowed in a query, encoded
+      expect(wire.url).toBe('/v2/search?omitted=a,b&csv=a,b&ssv=a%20b&pipes=a%7Cb&multi=a&multi=b');
     });
 
     it('keeps the items of a multi array apart whatever they contain', async () => {
@@ -1442,7 +1452,7 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
                       title: { type: 'string' },
                       metadata: { type: 'object', properties: { author: { type: 'string' } } },
                       tags: { type: 'array', items: { type: 'string' } },
-                      legacy: { type: 'array', items: { type: 'string' } },
+                      plain: { type: 'array', items: { type: 'string' } },
                       file: { type: 'string', format: 'binary' },
                     },
                   },
@@ -1471,7 +1481,7 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
       title: 'Notes',
       metadata: { author: 'Ada' },
       tags: ['x', 'y z'],
-      legacy: ['a', 'b'],
+      plain: ['a', 'b'],
       file: pdf,
     });
 
@@ -1483,7 +1493,8 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
         '--BOUNDARY\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/json\r\nX-Part-Version: 2\r\n\r\n{"author":"Ada"}\r\n' +
         '--BOUNDARY\r\nContent-Disposition: form-data; name="tags"\r\n\r\nx\r\n' + // exploded: one part per item
         '--BOUNDARY\r\nContent-Disposition: form-data; name="tags"\r\n\r\ny z\r\n' + // never percent-encoded
-        '--BOUNDARY\r\nContent-Disposition: form-data; name="legacy"\r\n\r\n["a","b"]\r\n' + // no Encoding Object: as before
+        '--BOUNDARY\r\nContent-Disposition: form-data; name="plain"\r\n\r\na\r\n' + // no Encoding Object: one part per item
+        '--BOUNDARY\r\nContent-Disposition: form-data; name="plain"\r\n\r\nb\r\n' +
         '--BOUNDARY\r\nContent-Disposition: form-data; name="file"; filename="blob"\r\nContent-Type: application/pdf\r\n\r\n' +
         '%PDF\u0000ÿ\r\n' +
         '--BOUNDARY--\r\n',
@@ -1492,7 +1503,7 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
 
     // and a server reads the parts back
     const form = await new Response(wire.body, { headers: { 'content-type': contentType } }).formData();
-    expect([...form.keys()]).toEqual(['title', 'metadata', 'tags', 'tags', 'legacy', 'file']);
+    expect([...form.keys()]).toEqual(['title', 'metadata', 'tags', 'tags', 'plain', 'plain', 'file']);
     expect(JSON.parse(form.get('metadata') as string)).toEqual({ author: 'Ada' });
     expect((form.get('file') as File).type).toBe('application/pdf');
   });
@@ -1531,6 +1542,158 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
       ['file_link_data[create]', 'true'],
       ['file_link_data[metadata][k]', 'v'],
       ['expand', 'link'],
+    ]);
+  });
+
+  /** A tool that posts a multipart body of `schema`, no field of which has an Encoding Object */
+  const uploadTool = async (openapi: string, schema: object) =>
+    (
+      await toolsOf({
+        openapi,
+        info: { title: 'Uploads', version: '1.0.0' },
+        paths: { '/u': { post: { operationId: 'upload', requestBody: { content: { 'multipart/form-data': { schema } } }, responses: OK } } },
+      })
+    ).get('upload')!;
+  /** The parts a server reads: a text with the Content-Type of its part, a file as `<name type text>` */
+  const readParts = async (wire: CapturedRequest) => {
+    const contentType = String(wire.headers['content-type']);
+    const entries = [...(await new Response(wire.body, { headers: { 'content-type': contentType } }).formData()).entries()];
+    const boundary = /boundary=(\S+)$/.exec(contentType)![1];
+    const heads = wire.body.toString('latin1').split(`--${boundary}`).slice(1, -1).map((part) => part.split('\r\n\r\n', 1)[0]);
+    return Promise.all(
+      entries.map(async ([name, value], index) => [
+        name,
+        typeof value === 'string' ? value : `<${value.name} ${value.type} ${await value.text()}>`,
+        /Content-Type: (.+)/.exec(heads[index])?.[1],
+      ]),
+    );
+  };
+
+  // The same lists as each version writes them: 3.0 has `format` and `nullable`, 3.1 and 3.2 `contentEncoding`, type
+  // lists and `prefixItems`. The expected Content-Type is the default of the Encoding Object for the item (3.0.4
+  // 4.7.15.1.1, 3.1.1 4.8.15.1.1, 3.2.0 4.15.1.1); text/plain is what a part without one is (RFC 7578 4.4).
+  const string = { type: 'string' };
+  const later = {
+    files: { type: 'array', items: {} },
+    signatures: { type: 'array', items: { type: 'string', contentEncoding: 'base64' } },
+    maybe: { type: ['array', 'null'], items: string },
+    tuple: { type: 'array', prefixItems: [string, { type: 'object' }] },
+  };
+  it.each([
+    [
+      '3.0.4',
+      {
+        files: { type: 'array', items: { type: 'string', format: 'binary' } },
+        signatures: { type: 'array', items: { type: 'string', format: 'byte' } },
+        maybe: { type: 'array', nullable: true, items: string },
+        tuple: { type: 'array', items: {} },
+      },
+    ],
+    ['3.1.1', later],
+    ['3.2.0', later],
+  ])('sends a list without an Encoding Object one part per item, however its schema is written (OpenAPI %s)', async (openapi, versioned) => {
+    const tool = await uploadTool(openapi, {
+      type: 'object',
+      properties: {
+        title: string,
+        tags: { type: 'array', items: string },
+        ids: { type: 'array', items: { type: 'integer' } },
+        addresses: { type: 'array', items: { type: 'object', properties: { city: string } } },
+        grid: { type: 'array', items: { type: 'array', items: { type: 'integer' } } },
+        either: { oneOf: [string, { type: 'array', items: string }] },
+        any: { anyOf: [{ type: 'array', items: { type: 'integer' } }, { type: 'object' }] },
+        none: { type: 'array', items: string },
+        ...versioned,
+      },
+    });
+
+    const wire = await send(tool, {
+      title: 'T',
+      tags: ['x', 'y z'],
+      ids: [1, 2],
+      addresses: [{ city: 'Paris' }, { city: 'Rome' }],
+      grid: [[1, 2], [3]],
+      either: ['e', 'f'],
+      any: [3, 4],
+      none: [],
+      files: [new File(['one'], 'one.txt', { type: 'text/csv' }), new Uint8Array([0x32])],
+      signatures: ['aGk=', 'eW8='],
+      maybe: ['m'],
+      tuple: ['t', { u: 1 }],
+    });
+
+    expect(await readParts(wire)).toEqual([
+      ['title', 'T', undefined],
+      ['tags', 'x', undefined],
+      ['tags', 'y z', undefined],
+      ['ids', '1', undefined],
+      ['ids', '2', undefined],
+      ['addresses', '{"city":"Paris"}', 'application/json'],
+      ['addresses', '{"city":"Rome"}', 'application/json'],
+      ['grid', '[1,2]', 'application/json'],
+      ['grid', '[3]', 'application/json'],
+      ['either', 'e', undefined],
+      ['either', 'f', undefined],
+      ['any', '3', undefined],
+      ['any', '4', undefined],
+      ['files', '<one.txt text/csv one>', 'text/csv'],
+      ['files', '<blob application/octet-stream 2>', 'application/octet-stream'],
+      ['signatures', 'aGk=', undefined],
+      ['signatures', 'eW8=', undefined],
+      ['maybe', 'm', undefined],
+      ['tuple', 't', undefined],
+      ['tuple', '{"u":1}', 'application/json'],
+    ]);
+
+    // the other branch of each schema is no list, so it is one part, an object with the default Content-Type of one
+    const single = await send(tool, { either: 'e', any: { a: 1 }, maybe: null });
+    expect(await readParts(single)).toEqual([
+      ['either', 'e', undefined],
+      ['any', '{"a":1}', 'application/json'],
+      ['maybe', 'null', undefined],
+    ]);
+  });
+
+  it.each(['3.0.4', '3.1.1', '3.2.0'])(
+    'sends an object without an Encoding Object as a part with Content-Type: application/json, its default (OpenAPI %s)',
+    async (openapi) => {
+      const tool = await uploadTool(openapi, {
+        type: 'object',
+        properties: {
+          title: string,
+          meta: { type: 'object', properties: { city: string, tags: { type: 'array', items: string } } },
+          file: openapi === '3.0.4' ? { type: 'string', format: 'binary' } : {},
+        },
+      });
+
+      const wire = await send(tool, {
+        title: 'T',
+        meta: { city: 'Paris', tags: ['x'] },
+        file: new File(['one'], 'one.txt', { type: 'text/csv' }),
+      });
+
+      expect(await readParts(wire)).toEqual([
+        ['title', 'T', undefined],
+        ['meta', '{"city":"Paris","tags":["x"]}', 'application/json'],
+        ['file', '<one.txt text/csv one>', 'text/csv'],
+      ]);
+    },
+  );
+
+  it('sends a list under a property the document does not name one part per item too (additionalProperties)', async () => {
+    const tool = await uploadTool('3.1.1', {
+      type: 'object',
+      properties: { title: string },
+      additionalProperties: { type: 'array', items: string },
+    });
+
+    const wire = await send(tool, { body: { title: 'T', labels: ['a', 'b'] } });
+
+    expect(String(wire.headers['content-type'])).toMatch(/^multipart\/form-data; boundary=----formdata-undici-/);
+    expect(await readParts(wire)).toEqual([
+      ['title', 'T', undefined],
+      ['labels', 'a', undefined],
+      ['labels', 'b', undefined],
     ]);
   });
 });

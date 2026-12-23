@@ -127,7 +127,7 @@ describe('buildHttpRequest', () => {
     it('form + explode=false: comma-joins array items', () => {
       const result = buildHttpRequest(queryTool({ explode: false }), { id: '1', p: ['a', 'b'] });
 
-      expect(result.url).toContain('?p=a%2Cb');
+      expect(result.url).toContain('?p=a,b');
       expect(result.query['p']).toEqual(['a,b']);
     });
 
@@ -149,15 +149,17 @@ describe('buildHttpRequest', () => {
       expect(result.url).toContain('?p=a%7Cb');
     });
 
-    it('deepObject: bracket notation, recursive', () => {
+    it('deepObject: percent-encoded bracket names, recursive', () => {
       const result = buildHttpRequest(queryTool({ style: 'deepObject', explode: true }), {
         id: '1',
         p: { author: { name: 'ada' }, years: [1815, 1852], active: true },
       });
 
-      expect(result.url).toContain('p[author][name]=ada');
-      expect(result.url).toContain('p[years]=1815&p[years]=1852');
-      expect(result.url).toContain('p[active]=true');
+      expect(result.url).toContain('p%5Bauthor%5D%5Bname%5D=ada');
+      expect(result.url).toContain('p%5Byears%5D=1815&p%5Byears%5D=1852');
+      expect(result.url).toContain('p%5Bactive%5D=true');
+      // the `query` record holds the decoded names
+      expect(result.query).toEqual({ 'p[author][name]': ['ada'], 'p[years]': ['1815', '1852'], 'p[active]': ['true'] });
     });
 
     it('form object + explode: fields become top-level pairs', () => {
@@ -169,7 +171,7 @@ describe('buildHttpRequest', () => {
     it('form object + explode=false: single comma-joined pair', () => {
       const result = buildHttpRequest(queryTool({ explode: false }), { id: '1', p: { x: 1, y: 2 } });
 
-      expect(result.url).toContain('?p=x%2C1%2Cy%2C2');
+      expect(result.url).toContain('?p=x,1,y,2');
     });
 
     it('skips undefined object fields', () => {
@@ -206,8 +208,104 @@ describe('buildHttpRequest', () => {
         p: { keep: 1, drop: undefined },
       });
 
-      expect(result.url).toContain('p[keep]=1');
+      expect(result.url).toContain('p%5Bkeep%5D=1');
       expect(result.url).not.toContain('drop');
+    });
+
+    // "Reserved characters MUST NOT be percent-encoded when being used for reserved purposes such as ... `,` for
+    // delimiting non-exploded array and object values in RFC6570 expansions" (OpenAPI 3.2.0 4.12.4); "users must take
+    // care to first split values by delimiter before percent-decoding values that might contain the delimiter
+    // character" (Appendix C.2 of 3.0.4, 3.1.1 and 3.2.0). The style tables of all three versions write
+    // color=blue,black,brown and color=R,100,G,200,B,150, but color=blue%20black%20brown and color=blue%7Cblack%7Cbrown.
+    describe('the comma that joins a list or an object is raw, a comma in an item is not', () => {
+      const queryOf = (mapper: Partial<ParameterMapper>, p: unknown) =>
+        buildHttpRequest(queryTool(mapper), { id: '1', p }).url.replace('https://api.example.com/things/1?', '');
+      /** What a server reads that splits a value before it decodes the items, as Appendix C.2 asks */
+      const split = (query: string) => query.slice('p='.length).split(',').map(decodeURIComponent);
+      const ITEMS = ['a,b', 'c d', 'e|f', '', 'é&=#+', '%2C', 'g[h]'];
+
+      it.each([
+        ['form', ['blue', 'black', 'brown'], 'color=blue,black,brown'],
+        ['form', { R: 100, G: 200, B: 150 }, 'color=R,100,G,200,B,150'],
+        ['spaceDelimited', ['blue', 'black', 'brown'], 'color=blue%20black%20brown'],
+        ['pipeDelimited', ['blue', 'black', 'brown'], 'color=blue%7Cblack%7Cbrown'],
+      ])('writes the style table: %s, explode false, %j', (style, value, expected) => {
+        expect(queryOf({ key: 'color', style, explode: false }, value)).toBe(expected);
+      });
+
+      it('sends every item so that a server gets it back, whatever it contains', () => {
+        expect(queryOf({ explode: false }, ['a,b', 'c'])).toBe('p=a%2Cb,c');
+        expect(split(queryOf({ explode: false }, ITEMS))).toEqual(ITEMS);
+        // the names and the values of an object are items alike
+        expect(queryOf({ explode: false }, { 'x,y': 'a,b', z: 1 })).toBe('p=x%2Cy,a%2Cb,z,1');
+      });
+
+      it('with allowReserved too: a comma is raw only where it joins, the other reserved characters are kept', () => {
+        expect(queryOf({ explode: false, allowReserved: true }, ['a,b/c', 'd;e'])).toBe('p=a%2Cb/c,d;e');
+        expect(queryOf({ explode: false, allowReserved: true }, { 'k,1': 'v,1' })).toBe('p=k%2C1,v%2C1');
+        // a comma the caller encoded passes as it is, like every percent-encoded triple
+        expect(queryOf({ explode: false, allowReserved: true }, ['a%2Cb', 'c'])).toBe('p=a%2Cb,c');
+        // nothing is joined in an exploded list or a text
+        expect(queryOf({ allowReserved: true }, ['a,b', 'c'])).toBe('p=a,b&p=c');
+        expect(queryOf({ explode: false, allowReserved: true }, 'a,b')).toBe('p=a,b');
+      });
+
+      it('leaves alone what is not joined with commas by form', () => {
+        expect(queryOf({ explode: false }, ['a,b'])).toBe('p=a%2Cb');
+        expect(queryOf({ explode: false }, [])).toBe('https://api.example.com/things/1');
+        expect(queryOf({ explode: false }, 'a,b')).toBe('p=a%2Cb');
+        expect(queryOf({}, ['a,b', 'c'])).toBe('p=a%2Cb&p=c');
+        expect(queryOf({ style: 'pipeDelimited' }, ['a,b', 'c|d'])).toBe('p=a%2Cb%7Cc%7Cd');
+        expect(queryOf({ style: 'spaceDelimited' }, ['a,b', 'c d'])).toBe('p=a%2Cb%20c%20d');
+        // the known gap: these two styles have a delimiter of their own for an object
+        expect(queryOf({ style: 'spaceDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
+        expect(queryOf({ style: 'pipeDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
+      });
+
+      it('names the parameter for an item that is not well-formed text', () => {
+        const error = buildFailure(() => queryOf({ explode: false }, ['a', '\ud800']));
+        expect(error.context).toEqual({ param: 'p', location: 'query' });
+      });
+
+      it('joins 200,000 items', () => {
+        const many = Array.from({ length: 200_000 }, (_, i) => i);
+        expect(queryOf({ explode: false }, many)).toBe(`p=${many.join(',')}`);
+      });
+    });
+
+    // "The [, ], |, and space characters, which are used as delimiters for the deepObject, pipeDelimited, and
+    // spaceDelimited styles, respectively, all MUST be percent-encoded to comply with [RFC3986]" (OpenAPI 3.0.4 and
+    // 3.1.1 Appendix E.5, 3.2.0 E.6). `allowReserved` is about values, and "[" and "]" are not allowed in a query.
+    describe('the brackets of a query name are percent-encoded', () => {
+      const urlOf = (mapper: Partial<ParameterMapper>, p: unknown) => buildHttpRequest(queryTool(mapper), { id: '1', p }).url;
+      const base = 'https://api.example.com/things/1';
+
+      it("writes the specification's deepObject example", () => {
+        // the style table of all three versions: color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150
+        expect(urlOf({ key: 'color', style: 'deepObject' }, { R: 100, G: 200, B: 150 })).toBe(
+          `${base}?color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150`,
+        );
+      });
+
+      it.each([[true], [false], [undefined]])('with allowReserved %s, which is about values', (allowReserved) => {
+        expect(urlOf({ style: 'deepObject', allowReserved }, { 'a/b': 'x' })).toBe(`${base}?p%5Ba%2Fb%5D=x`);
+        expect(urlOf({ key: 'ids[]', allowReserved }, ['x', 'y'])).toBe(`${base}?ids%5B%5D=x&ids%5B%5D=y`);
+      });
+
+      it('of a name written with brackets in the document, joined or not, and of a query credential', () => {
+        expect(urlOf({ key: 'page[size]' }, 5)).toBe(`${base}?page%5Bsize%5D=5`);
+        expect(urlOf({}, { 'a[b]': 1 })).toBe(`${base}?a%5Bb%5D=1`);
+        const tool = fooTool([{ inputKey: 'cred', type: 'query', key: 'auth[key]', security: { scheme: 'k', type: 'apiKey' } }]);
+        expect(buildHttpRequest(tool, { cred: 'K' }).url).toBe('https://example.com/foo?auth%5Bkey%5D=K');
+      });
+
+      it('decodes to the name, so a server reads what it read before', () => {
+        const url = new URL(urlOf({ style: 'deepObject' }, { a: { b: 'x y' }, '%5B': 1 }));
+        expect([...url.searchParams]).toEqual([
+          ['p[a][b]', 'x y'],
+          ['p[%5B]', '1'],
+        ]);
+      });
     });
   });
 
@@ -478,7 +576,7 @@ describe('buildHttpRequest', () => {
       expect(result.body).toBeInstanceOf(FormData);
       const form = result.body as FormData;
       expect(form.get('caption')).toBe('hello');
-      expect(form.get('tags')).toBe('["a","b"]');
+      expect(form.getAll('tags')).toEqual(['a', 'b']);
       expect(form.get('file')).toBeInstanceOf(Blob);
       expect(form.get('blob')).toBeInstanceOf(Blob);
       expect(result.headers['content-type']).toBeUndefined();
@@ -681,7 +779,7 @@ describe('buildHttpRequest', () => {
       const tool = await generator.generateTool('/users/{id}/posts', 'post');
       const result = buildHttpRequest(tool, { id: 'u1', filter: { tag: 'news' }, title: 'Hello' });
 
-      expect(result.url).toBe('https://api.example.com/users/u1/posts?filter[tag]=news');
+      expect(result.url).toBe('https://api.example.com/users/u1/posts?filter%5Btag%5D=news');
       expect(result.method).toBe('POST');
       expect(result.body).toBe('{"title":"Hello"}');
       expect(result.headers['content-type']).toBe('application/json');
@@ -786,7 +884,7 @@ describe('serialization defaults and hardening', () => {
   it('deepObject top-level arrays honor an explicit explode=false', () => {
     const result = buildHttpRequest(queryTool({ style: 'deepObject', explode: false }), { id: '1', p: ['a', 'b'] });
 
-    expect(result.url).toContain('?p=a%2Cb');
+    expect(result.url).toContain('?p=a,b');
   });
 
   it('empty arrays with explode=false emit no pairs', () => {
@@ -798,7 +896,7 @@ describe('serialization defaults and hardening', () => {
   it('deepObject arrays default to exploded pairs', () => {
     const result = buildHttpRequest(queryTool({ style: 'deepObject' }), { id: '1', p: { tags: ['x', 'y'] } });
 
-    expect(result.url).toContain('p[tags]=x&p[tags]=y');
+    expect(result.url).toContain('p%5Btags%5D=x&p%5Btags%5D=y');
   });
 
   it('sends cookie values verbatim and rejects illegal cookie octets', () => {
@@ -1544,8 +1642,28 @@ describe('whole-query parameters (OpenAPI 3.2 in: querystring)', () => {
       ]);
 
       const built = buildHttpRequest(tool, { q: { id: 'x', list: ['a', 'b'], other: ['c', 'd'] } });
-      expect(built.url).toBe('https://example.com/foo?id=%22x%22&list=a%2Cb&other=c&other=d');
+      expect(built.url).toBe('https://example.com/foo?id=%22x%22&list=a,b&other=c&other=d');
       expect(built.query).toEqual({ id: ['"x"'], list: ['a,b'], other: ['c', 'd'] });
+    });
+
+    it('writes the comma that joins a list or an object raw, as a query parameter does, and one in an item encoded', () => {
+      const tool = (allowReserved?: boolean) =>
+        fooTool([
+          {
+            inputKey: 'q',
+            type: 'query',
+            key: 'q',
+            wholeQuery: true,
+            serialization: {
+              contentType: 'application/x-www-form-urlencoded',
+              encoding: { list: { explode: false, allowReserved }, o: { explode: false }, pipes: { style: 'pipeDelimited' } },
+            },
+          },
+        ]);
+      const q = { list: ['a,b/', 'c d'], o: { k: 'x,y' }, pipes: ['1', '2'], text: 'm,n' };
+
+      expect(buildHttpRequest(tool(), { q }).url).toBe('https://example.com/foo?list=a%2Cb%2F,c+d&o=k,x%2Cy&pipes=1%7C2&text=m%2Cn');
+      expect(buildHttpRequest(tool(true), { q }).url).toBe('https://example.com/foo?list=a%2Cb/,c+d&o=k,x%2Cy&pipes=1%7C2&text=m%2Cn');
     });
 
     it('serializes a large object without recursion or argument spreading', () => {
@@ -1997,7 +2115,7 @@ describe('own-property reads and hostile names', () => {
     ]);
     const cookie = fooTool([{ inputKey: 'c', type: 'cookie', key: 'c', style: 'cookie' }]);
 
-    expect(buildHttpRequest(deep, { f: value }).url).toBe('https://api.example.com/t?f[__proto__]=x&f[constructor]=y');
+    expect(buildHttpRequest(deep, { f: value }).url).toBe('https://api.example.com/t?f%5B__proto__%5D=x&f%5Bconstructor%5D=y');
     expect(buildHttpRequest(whole, { q: value }).url).toBe('https://example.com/foo?__proto__=x&constructor=y');
     expect(buildHttpRequest(cookie, { c: value }).headers['Cookie']).toBe('__proto__=x; constructor=y');
   });
@@ -2260,8 +2378,8 @@ describe('names the input chooses cannot take a name the tool reserves', () => {
       const call = (mapper: Partial<ParameterMapper>, o: unknown) =>
         buildHttpRequest(fooTool([{ ...explodedQuery, ...mapper }, credential('query', 'api_key')]), { o }).url;
 
-      expect(call({ explode: false }, { api_key: 'x' })).toBe('https://example.com/foo?o=api_key%2Cx');
-      expect(call({ style: 'deepObject' }, { api_key: 'x' })).toBe('https://example.com/foo?o[api_key]=x');
+      expect(call({ explode: false }, { api_key: 'x' })).toBe('https://example.com/foo?o=api_key,x');
+      expect(call({ style: 'deepObject' }, { api_key: 'x' })).toBe('https://example.com/foo?o%5Bapi_key%5D=x');
       expect(call({}, ['api_key'])).toBe('https://example.com/foo?o=api_key');
       expect(call({}, { o: 1, other: 2 })).toBe('https://example.com/foo?o=1&other=2');
     });
@@ -2309,10 +2427,12 @@ describe('names a deepObject query parameter generates cannot take a name the to
     const tool = fooTool([filter, credential('filter[a]'), { inputKey: 'fb', type: 'query', key: 'filter[B]' }]);
 
     const built = buildHttpRequest(tool, { filter: { b: 'x', a2: { a: 1 }, tags: [] }, cred: 'k', fb: 'y' });
-    expect(built.url).toBe('https://example.com/foo?filter[b]=x&filter[a2][a]=1&filter[a]=k&filter[B]=y');
+    expect(built.url).toBe('https://example.com/foo?filter%5Bb%5D=x&filter%5Ba2%5D%5Ba%5D=1&filter%5Ba%5D=k&filter%5BB%5D=y');
     // names compare unencoded, which is the decoded wire form: an entry named `filter%5Ba%5D` is another name
     const encoded = fooTool([filter, credential('filter%5Ba%5D')]);
-    expect(buildHttpRequest(encoded, { filter: { a: 'x' }, cred: 'k' }).url).toBe('https://example.com/foo?filter[a]=x&filter%255Ba%255D=k');
+    expect(buildHttpRequest(encoded, { filter: { a: 'x' }, cred: 'k' }).url).toBe(
+      'https://example.com/foo?filter%5Ba%5D=x&filter%255Ba%255D=k',
+    );
   });
 });
 
@@ -2706,7 +2826,7 @@ describe('form fields follow their Encoding Object', () => {
   // (the 3.0.4 table agrees on every cell used here). Each row: the cell as the specification writes it, then the
   // bytes the builder sends in a form body (WHATWG form encoding: `+` for a space, `,` written `%2C`), which decode
   // to the same pairs. A form field with an Encoding Object is serialized like a query parameter with that
-  // style/explode (one serializer), so the query parameter gets the same pairs.
+  // style/explode (one serializer), so the query parameter gets the same pairs (its joining comma is written raw).
   const VALUES = { string: 'blue', array: ['blue', 'black', 'brown'], object: { R: 100, G: 200, B: 150 } };
   type Kind = keyof typeof VALUES;
   const STYLE_EXAMPLES: Array<[style: string, explode: boolean | undefined, kind: Kind, spec: string, sent: string]> = [
@@ -2739,8 +2859,7 @@ describe('form fields follow their Encoding Object', () => {
       expect(pairsOf(built.url.split('?')[1])).toEqual(pairsOf(spec));
     });
 
-    // KNOWN GAP, shared with query parameters (one serializer, whose output for them predates this change and is
-    // kept byte for byte): a spaceDelimited or pipeDelimited OBJECT is written comma-separated, not with the
+    // KNOWN GAP, shared with query parameters (one serializer): a spaceDelimited or pipeDelimited OBJECT is written comma-separated, not with the
     // style's delimiter as the table gives it. Each row is expected to fail until the serializer is changed.
     it.failing.each([
       ['spaceDelimited', 'color=R%20100%20G%20200%20B%20150'],
@@ -3122,21 +3241,78 @@ describe('form fields follow their Encoding Object', () => {
   });
 
   describe('multipart/form-data', () => {
-    it('keeps every field without an Encoding Object as it was: an array is ONE part of JSON text, null the text null', () => {
-      const built = build([field('tags', MULTIPART), field('meta', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
-        tags: ['a', 'b'],
-        meta: { a: 1 },
+    it('writes a text, a number, null (as the text null) and a file without an Encoding Object as FormData, which sets the boundary', () => {
+      const built = build([field('text', MULTIPART), field('count', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
+        text: 'a',
+        count: 2,
         n: null,
         file: new Uint8Array([1]),
       });
 
       expect(entriesOf(built.body)).toEqual([
-        ['tags', '["a","b"]'],
-        ['meta', '{"a":1}'],
+        ['text', 'a'],
+        ['count', '2'],
         ['n', 'null'],
         ['file', '<>'],
       ]);
       expect(built.headers['content-type']).toBeUndefined();
+    });
+
+    // The default Content-Type of an object is application/json (the tables of 3.0.4 4.7.15.1.1, 3.1.1 4.8.15.1.1 and
+    // 3.2.0 4.15.1.1), and a field without an Encoding Object gets the defaults (3.0.4 4.7.14.1, 3.1.1 4.8.14.1,
+    // 3.2.0 4.14.1).
+    describe('an object without an Encoding Object: one JSON part', () => {
+      it('is one part of JSON text with Content-Type: application/json, so the builder writes the body', async () => {
+        const built = build([field('text', MULTIPART), field('meta', MULTIPART), field('file', MULTIPART)], {
+          text: 'a',
+          meta: { title: 'Q3', tags: ['x', { y: null }], none: undefined },
+          file: new File(['f'], 'f.txt', { type: 'text/plain' }),
+        });
+
+        expect(await writtenText(built)).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="text"\r\n\r\na\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="meta"\r\nContent-Type: application/json\r\n\r\n' +
+            '{"title":"Q3","tags":["x",{"y":null}]}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="file"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nf\r\n' +
+            '--BOUNDARY--\r\n',
+        );
+        expect(await parsed(built)).toEqual([
+          ['text', 'a'],
+          ['meta', '{"title":"Q3","tags":["x",{"y":null}]}'],
+          ['file', '<text/plain>'],
+        ]);
+        expect(built.contentType).toBe(MULTIPART);
+      });
+
+      it.each([
+        ['an object', { a: 1 }],
+        ['an empty object', {}],
+        ['a nested object', { a: { b: [1, 2] } }],
+      ])('sends %s as with an empty Encoding Object, which is the same thing', async (_label, value) => {
+        const without = await writtenText(build([field('m', MULTIPART)], { m: value }));
+
+        expect(without).toBe(await writtenText(build([field('m', MULTIPART, {})], { m: value })));
+        expect(without).toContain('Content-Type: application/json\r\n');
+      });
+
+      it('is the same part under a property of a whole body, declared or not', async () => {
+        const tool = formTool([{ inputKey: 'body', type: 'body', key: 'body', wholeBody: true, serialization: { contentType: MULTIPART } }]);
+
+        expect(await writtenText(buildHttpRequest(tool, { body: { m: { a: 1 }, t: 'x' } }))).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="m"\r\nContent-Type: application/json\r\n\r\n{"a":1}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="t"\r\n\r\nx\r\n--BOUNDARY--\r\n',
+        );
+      });
+
+      it('leaves the content type of a field with an Encoding Object to that', async () => {
+        const typed = await writtenText(build([field('m', MULTIPART, { contentType: 'application/ld+json' })], { m: { a: 1 } }));
+        expect(typed.match(/Content-Type: .+/g)).toEqual(['Content-Type: application/ld+json']);
+
+        // a style sends an object as pairs, which have no Content-Type
+        const styled = build([field('m', MULTIPART, { style: 'deepObject' })], { m: { a: 1 } });
+        expect(entriesOf(styled.body)).toEqual([['m[a]', '1']]);
+        expect(styled.headers['content-type']).toBeUndefined();
+      });
     });
 
     it.each(STYLE_EXAMPLES)(
@@ -3389,8 +3565,174 @@ describe('form fields follow their Encoding Object', () => {
         ['meta', '{"a":1}'],
         ['tags', 'x'],
         ['tags', 'y'],
-        ['other', '["z"]'],
+        ['other', 'z'],
       ]);
+    });
+
+    // A list with no Encoding Object gets the Encoding Object's defaults (3.0.4 4.7.14.1, 3.1.1 4.8.14.1, 3.2.0 4.14.1),
+    // so it is one part per item, all with the name of the field (3.0.4 4.7.15.3, 3.1.1 4.8.15.3, 3.2.0 4.14.5.1,
+    // RFC 7578 4.3), each with the default Content-Type of the item (the tables of 4.7.15.1.1, 4.8.15.1.1, 4.15.1.1).
+    describe('a list without an Encoding Object: one part per item', () => {
+      const list = [field('list', MULTIPART)];
+      /** The request as a server gets it: the text on the wire, and what a multipart parser reads from it */
+      const received = async ({ body, headers }: BuiltHttpRequest) => {
+        // `fetch` names the boundary of a FormData itself, exactly as `Response` does
+        const response = new Response(body as FormData | Blob, { headers });
+        const contentType = response.headers.get('content-type')!;
+        const boundary = /^multipart\/form-data; boundary=(\S+)$/.exec(contentType)![1];
+        const text = (await response.clone().text()).split(boundary).join('BOUNDARY');
+        return { text, entries: [...(await response.formData()).entries()] };
+      };
+      const partsOf = async (built: BuiltHttpRequest) => (await received(built)).entries;
+
+      it.each([
+        ['texts', ['a', 'b c', ''], ['a', 'b c', '']],
+        ['numbers', [1, -2.5, 0], ['1', '-2.5', '0']],
+        ['booleans', [true, false], ['true', 'false']],
+        ['one item', ['only'], ['only']],
+        ['base64 texts, which are not decoded', ['aGk=', 'eW8='], ['aGk=', 'eW8=']],
+      ])('sends %s as text parts without a Content-Type (text/plain is the default)', async (_label, items, texts) => {
+        const built = build(list, { list: items });
+
+        expect(built.body).toBeInstanceOf(FormData);
+        expect(built.headers['content-type']).toBeUndefined();
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          texts.map((value) => `--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\n${value}\r\n`).join('') + '--BOUNDARY--\r\n',
+        );
+        expect(entries).toEqual(texts.map((value) => ['list', value]));
+      });
+
+      it('sends objects as JSON parts with Content-Type: application/json, so the builder writes the body', async () => {
+        const built = build([...list, field('id', MULTIPART)], { list: [{ city: 'Paris' }, {}], id: 7 });
+
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{"city":"Paris"}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="id"\r\n\r\n7\r\n--BOUNDARY--\r\n',
+        );
+        expect(entries).toEqual([
+          ['list', '{"city":"Paris"}'],
+          ['list', '{}'],
+          ['id', '7'],
+        ]);
+        expect(await writtenText(built)).toBe(text);
+        expect(built.contentType).toBe(MULTIPART);
+      });
+
+      it('sends each file as a file part with its own bytes, name and type, application/octet-stream when it has none', async () => {
+        const bytes = [new Uint8Array([0, 255]), new Uint8Array([13, 10]), new Uint8Array([1])];
+        const built = build(list, {
+          list: [new File([bytes[0]], 'a.png', { type: 'image/png' }), new Blob([bytes[1]], { type: 'text/csv' }), bytes[2]],
+        });
+
+        const { text, entries } = await received(built);
+        const files = entries.map(([name, value]) => [name, value] as [string, File]);
+        expect(files.map(([name, file]) => [name, file.name, file.type])).toEqual([
+          ['list', 'a.png', 'image/png'],
+          ['list', 'blob', 'text/csv'],
+          ['list', 'blob', 'application/octet-stream'],
+        ]);
+        expect(await Promise.all(files.map(([, file]) => file.arrayBuffer()))).toEqual(bytes.map(({ buffer }) => buffer));
+        expect(text).toContain('name="list"; filename="a.png"\r\nContent-Type: image/png\r\n');
+      });
+
+      it('sends each item of a mixed list by what it is', async () => {
+        const built = build(list, { list: ['a', 1, new File(['f'], 'f.txt', { type: 'text/plain' }), { b: 2 }] });
+
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\na\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\n1\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nf\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{"b":2}\r\n' +
+            '--BOUNDARY--\r\n',
+        );
+        expect(entries.map(([name, value]) => [name, typeof value === 'string' ? value : (value as File).name])).toEqual([
+          ['list', 'a'],
+          ['list', '1'],
+          ['list', 'f.txt'],
+          ['list', '{"b":2}'],
+        ]);
+      });
+
+      it('sends a list in a list as one JSON part ("the entire value", 3.2.0 4.14.5.1)', async () => {
+        const { text, entries } = await received(build(list, { list: [[1, [2]], [], ['a', null]] }));
+
+        expect(entries).toEqual([
+          ['list', '[1,[2]]'],
+          ['list', '[]'],
+          ['list', '["a",null]'],
+        ]);
+        expect(text.match(/Content-Type: application\/json\r\n/g)).toHaveLength(3);
+      });
+
+      it('sends no part for an empty list, as a form does', async () => {
+        expect(await partsOf(build([...list, field('id', MULTIPART)], { list: [], id: 7 }))).toEqual([['id', '7']]);
+        // alone, it leaves a form without a part, which a parser reads
+        expect(await partsOf(build(list, { list: [] }))).toEqual([]);
+      });
+
+      it('sends a null item as the text null, as a null field, and leaves out an undefined one, as an undefined field', async () => {
+        expect(await partsOf(build(list, { list: ['a', null, undefined, 'b'] }))).toEqual([
+          ['list', 'a'],
+          ['list', 'null'],
+          ['list', 'b'],
+        ]);
+      });
+
+      it('cannot add a part or a header through an item or the name of the field', async () => {
+        const item = 'a\r\n--BOUNDARY\r\nContent-Disposition: form-data; name="admin"\r\n\r\ntrue';
+        const name = 'l"\r\nX-Injected: 1';
+        const tool = [{ ...list[0], key: name }];
+
+        for (const input of [[item], [item, { item }]]) {
+          const { text, entries } = await received(build(tool, { list: input }));
+          expect(entries.map(([key]) => key)).toEqual(input.map(() => name));
+          expect(entries[0][1]).toBe(item);
+          expect(text).not.toMatch(/^X-Injected/m);
+        }
+      });
+
+      it.each([
+        ['texts', ['a', 'b\nc']],
+        ['objects', [{ a: 1 }, { a: 2 }]],
+        ['files', [new File(['x'], 'x.txt', { type: 'text/plain' }), new Uint8Array([1])]],
+        ['lists', [[1], [2]]],
+        ['a mixed list', ['a', { b: 1 }, new Blob(['c']), [1]]],
+        ['an empty list', []],
+      ])('sends %s as with an empty Encoding Object, which is the same thing', async (_label, items) => {
+        const without = await received(build(list, { list: items }));
+        const empty = await received(build([field('list', MULTIPART, {})], { list: items }));
+
+        expect(without.text).toBe(empty.text);
+      });
+
+      it('sends a list in a whole body, under a declared property or another one, beside fields with an Encoding Object', async () => {
+        const serialization = { contentType: MULTIPART, encoding: { csv: { style: 'form', explode: false } } };
+        const tool = formTool([{ inputKey: 'body', type: 'body', key: 'body', wholeBody: true, serialization }]);
+
+        expect(await partsOf(buildHttpRequest(tool, { body: { csv: ['a', 'b'], list: ['c', 'd'], one: { e: 1 } } }))).toEqual([
+          ['csv', 'a,b'],
+          ['list', 'c'],
+          ['list', 'd'],
+          ['one', '{"e":1}'],
+        ]);
+      });
+
+      it('refuses an item that has no JSON text, naming the field', () => {
+        const cyclic: unknown[] = [];
+        cyclic.push(cyclic);
+        const holder: Record<string, unknown> = {};
+        holder['self'] = holder;
+
+        for (const items of [cyclic, ['a', holder]]) {
+          const error = buildFailure(() => build([field('list', MULTIPART, undefined, { inputKey: 'L' })], { L: items }));
+          expect(error.message).toBe("body parameter 'list' cannot be serialized as JSON: it contains itself (a cycle)");
+          expect(error.context).toEqual({ param: 'list', location: 'body' });
+        }
+      });
     });
 
     it('refuses a cyclic object part with a RequestBuildError, with or without an Encoding Object (a TypeError before)', () => {
@@ -3561,7 +3903,7 @@ describe('allowReserved keeps only what cannot change the query string or the UR
 
     expect(buildHttpRequest(tool({ explode: false }), { p: ['a&b', 'c/d'] }).url).toBe('https://example.com/foo?p=a%26b,c/d');
     expect(buildHttpRequest(tool({}), { p: ['a=b', 'c#d'] }).url).toBe('https://example.com/foo?p=a%3Db&p=c%23d');
-    expect(buildHttpRequest(tool({ style: 'deepObject' }), { p: { k: 'v&w=x' } }).url).toBe('https://example.com/foo?p[k]=v%26w%3Dx');
+    expect(buildHttpRequest(tool({ style: 'deepObject' }), { p: { k: 'v&w=x' } }).url).toBe('https://example.com/foo?p%5Bk%5D=v%26w%3Dx');
   });
 
   it('is one definition: a query value and a form value keep the same reserved characters', () => {

@@ -57,8 +57,8 @@ describe('example: swagger-2.0', () => {
     expect(result).toEqual({ status: 200, body: '{"ok":true}' });
     const wire = loopback.requests.at(-1)!;
     expect(wire.method).toBe('GET');
-    // csv: one parameter, items joined by a comma (percent-encoded); multi: the parameter repeated
-    expect(wire.url).toBe('/v2/pets?tags=a%2Cb&status=sold&status=pending&fields=id%2Cname');
+    // csv: one parameter, items joined by a comma; multi: the parameter repeated
+    expect(wire.url).toBe('/v2/pets?tags=a,b&status=sold&status=pending&fields=id,name');
     const query = new URL(`http://x${wire.url}`).searchParams;
     expect(query.get('tags')).toBe('a,b');
     expect(query.getAll('status')).toEqual(['sold', 'pending']);
@@ -76,7 +76,7 @@ describe('example: swagger-2.0', () => {
     await callTool(tools.get('listPets')!, { tags: ['a', 'b'] }, { apiBaseUrl, auth: { apiKeys: { api_key: 'k-456' } } });
 
     const wire = loopback.requests.at(-1)!;
-    expect(wire.url).toBe('/v2/pets?tags=a%2Cb&api_key=k-456');
+    expect(wire.url).toBe('/v2/pets?tags=a,b&api_key=k-456');
     expect(wire.headers['x-api-key']).toBeUndefined();
   });
 

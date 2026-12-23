@@ -114,7 +114,7 @@ tools.forEach((tool) => {
 import { buildHttpRequest } from "mcp-from-openapi";
 
 const request = buildHttpRequest(tool, { id: "42", filter: { tag: "news" } });
-// { url: 'https://api.example.com/users/42?filter[tag]=news',
+// { url: 'https://api.example.com/users/42?filter%5Btag%5D=news',
 //   method: 'GET', headers: {...}, body: undefined, ... }
 
 await fetch(request.url, {
