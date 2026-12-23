@@ -123,7 +123,8 @@ describe('story: serialization on the wire', () => {
     expect(params.get('names')).toBe('x y');
     expect(params.getAll('tag')).toEqual(['red', 'blue']); // form + explode default
 
-    // raw wire form of the delimiters
+    // raw wire form of the names in brackets and of the delimiters
+    expect(captured.url).toContain('?filter%5Ba%5D=1&filter%5Bb%5D=2&');
     expect(captured.url).toContain('ids=1%7C2%7C3');
     expect(captured.url).toContain('names=x%20y');
   });

@@ -441,11 +441,9 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
  * an exploded object, which replace the parameter's own name on the wire,
  * and every `deepObject` name (`filter[a]`, `filter[a][b]`), which another
  * entry may be named literally. Names are compared unencoded: the query
- * string writes a name with every character percent-encoded but `[` and `]`
- * (kept for every name alike), so two names that differ unencoded differ on
- * the wire, and `filter[a]` is the same name as an entry literally named
- * `filter[a]` (both are sent as `filter[a]`, and `filter%5Ba%5D` decodes to
- * it too).
+ * string writes every name percent-encoded, one-to-one, so two names that
+ * differ unencoded differ on the wire, and `filter[a]` is the same name as an
+ * entry literally named `filter[a]` (both are sent as `filter%5Ba%5D`).
  */
 function serializeQueryPairs(
   mapper: Pick<ParameterMapper, 'key' | 'style' | 'explode'>,
@@ -1792,13 +1790,13 @@ export function buildHttpRequest(
       ? // A form-urlencoded whole query: every pair (credentials included)
         // encoded per the media type, as in a form body (space as `+`)
         formEncode(queryPairs, 'query')
-      : // Values encoded here; keys may carry deepObject brackets which stay
-        // readable, with only unsafe characters escaped
+      : // Names and values encoded here. A name is encoded in full, whatever
+        // `allowReserved` says, which is about values: the brackets of a
+        // deepObject name or of a name such as `ids[]` "MUST be
+        // percent-encoded to comply with RFC3986" (OpenAPI 3.0.4 and 3.1.1
+        // Appendix E.5, 3.2.0 E.6)
         queryPairs
-          .map(([k, v, allowReserved]) => {
-            const encodedKey = percentEncode(k, k, 'query').replace(/%5B/gi, '[').replace(/%5D/gi, ']');
-            return `${encodedKey}=${percentEncode(v, k, 'query', allowReserved)}`;
-          })
+          .map(([k, v, allowReserved]) => `${percentEncode(k, k, 'query')}=${percentEncode(v, k, 'query', allowReserved)}`)
           .join('&');
   }
 

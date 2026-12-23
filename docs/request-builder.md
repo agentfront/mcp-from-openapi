@@ -31,7 +31,7 @@ await fetch(request.url, {
 
 | Concern         | Coverage                                                                                                                         |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Query styles    | `form` (explode both ways), `spaceDelimited`, `pipeDelimited`, `deepObject` (recursive brackets)                                 |
+| Query styles    | `form` (explode both ways), `spaceDelimited`, `pipeDelimited`, `deepObject` (recursive percent-encoded brackets)                 |
 | Whole query     | An OpenAPI 3.2 `in: querystring` parameter: the value is the entire query string, serialized in its media type (`wholeQuery`)    |
 | `content`       | A parameter defined with `content` instead of `schema`, in a path, query, header or cookie, serialized in its media type         |
 | Path styles     | `simple`, `label`, `matrix` — primitives, arrays, and objects, explode both ways                                                 |
@@ -99,7 +99,7 @@ The base URL, the literal segments of the path template, and query, header, cook
 
 ## `allowReserved`
 
-`allowReserved: true` on a query parameter, or in the Encoding Object of a form field, keeps the characters OpenAPI calls reserved readable instead of percent-encoding them. It is not a way to send any character raw: a value is user data, so the characters that would change what the receiver reads as the query or the form are always encoded.
+`allowReserved: true` on a query parameter, or in the Encoding Object of a form field, keeps the characters OpenAPI calls reserved readable instead of percent-encoding them. It is not a way to send any character raw: a value is user data, so the characters that would change what the receiver reads as the query or the form are always encoded. It is about values: a name is percent-encoded in full, its brackets too (`filter%5Btag%5D`, `ids%5B%5D`).
 
 | Characters in the value | With `allowReserved: true` |
 | --- | --- |
@@ -291,7 +291,7 @@ function withExtraPair(request: BuiltHttpRequest, name: string, value: string): 
 }
 ```
 
-This is correct for every other query (and for a form whole query), where `url` is made of pairs. Even there, changing `new URL(request.url).searchParams` re-serializes the whole query: `filter[tag]=news&path=a/b:c&q=a%20b` becomes `filter%5Btag%5D=news&path=a%2Fb%3Ac&q=a+b` (`deepObject` brackets and `allowReserved` characters are escaped again, `%20` becomes `+`), so prefer the string form. Reading the URL does not change it: `new URL(request.url).href` equals `request.url`; only the pairs API rewrites the query.
+This is correct for every other query (and for a form whole query), where `url` is made of pairs. Even there, changing `new URL(request.url).searchParams` re-serializes the whole query: `filter%5Btag%5D=news&path=a/b:c&q=a%20b` becomes `filter%5Btag%5D=news&path=a%2Fb%3Ac&q=a+b` (`allowReserved` characters are escaped again, `%20` becomes `+`), so prefer the string form. Reading the URL does not change it: `new URL(request.url).href` equals `request.url`; only the pairs API rewrites the query.
 
 ## Form serialization
 
@@ -326,7 +326,7 @@ The `encoding` map of a form media type gives each field its own serialization. 
 
 Each cell was produced by `buildHttpRequest`. More rules:
 
-- **`deepObject`** writes one pair per property with the bracket name (`filter[a]`; in a form body the brackets are percent-encoded, `filter%5Ba%5D`, in a query they stay readable). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
+- **`deepObject`** writes one pair per property with the bracket name `filter[a]`, whose brackets are percent-encoded in a form body and in a query (`filter%5Ba%5D`). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
 - **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined (`filter=a,1,b,2`), as it is for a query parameter.
 - **`allowReserved`** follows [the table above](#allowreserved) in a form body and form whole query; a multipart part is never percent-encoded.
 - **Names the input chooses.** The names `deepObject` brackets and an exploded object put on the wire come from the input, so they are checked against the other fields of the body, the query pairs of the tool and its credentials like any other ([Names the input chooses](#names-the-input-chooses)): an exploded `meta` object with a property `token` in a form that also has a `token` field is a `RequestBuildError`, in a form body, a form whole query and a multipart body alike.

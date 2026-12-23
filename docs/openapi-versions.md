@@ -1002,6 +1002,18 @@ buildHttpRequest(tool, { meta: { title: "Q3" }, file });
 
 What to check: the body is a `Blob` instead of a `FormData`, as for every part with a `Content-Type`, so send `request.headers['content-type']`. For a server that takes only a text part, pass `JSON.stringify(meta)` as the value, and write `type: string` in the document.
 
+### The brackets of a query name are percent-encoded
+
+The name of a query pair is percent-encoded in full. The brackets of a `deepObject` parameter, and of a name the document writes with brackets, were sent raw; OpenAPI says they "MUST be percent-encoded to comply with RFC3986" (Appendix E.5 of 3.0.4 and 3.1.1, E.6 of 3.2.0), and some servers and proxies refuse a raw one. `allowReserved: true` is about values and does not change this. A form body always had them encoded.
+
+```typescript
+buildHttpRequest(tool, { filter: { status: "active" }, ids: [1, 2] }).url; // `ids` is named `ids[]` in the document
+// before: 'https://api.example.com/items?filter[status]=active&ids[]=1&ids[]=2'
+// after:  'https://api.example.com/items?filter%5Bstatus%5D=active&ids%5B%5D=1&ids%5B%5D=2'
+```
+
+What to check: a server decodes both to the same name, and `request.query` still has the decoded names. Tests, mocks, caches and request signatures that compare the URL as text need the encoded form.
+
 ### 3.2 fields honoured in a document that declares 3.1
 
 Generation follows features, not the declared version, apart from which operations exist. A document declaring 3.0 or 3.1 that uses a 3.2 field now gets it read:

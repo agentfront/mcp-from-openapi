@@ -149,15 +149,17 @@ describe('buildHttpRequest', () => {
       expect(result.url).toContain('?p=a%7Cb');
     });
 
-    it('deepObject: bracket notation, recursive', () => {
+    it('deepObject: percent-encoded bracket names, recursive', () => {
       const result = buildHttpRequest(queryTool({ style: 'deepObject', explode: true }), {
         id: '1',
         p: { author: { name: 'ada' }, years: [1815, 1852], active: true },
       });
 
-      expect(result.url).toContain('p[author][name]=ada');
-      expect(result.url).toContain('p[years]=1815&p[years]=1852');
-      expect(result.url).toContain('p[active]=true');
+      expect(result.url).toContain('p%5Bauthor%5D%5Bname%5D=ada');
+      expect(result.url).toContain('p%5Byears%5D=1815&p%5Byears%5D=1852');
+      expect(result.url).toContain('p%5Bactive%5D=true');
+      // the `query` record holds the decoded names
+      expect(result.query).toEqual({ 'p[author][name]': ['ada'], 'p[years]': ['1815', '1852'], 'p[active]': ['true'] });
     });
 
     it('form object + explode: fields become top-level pairs', () => {
@@ -206,8 +208,43 @@ describe('buildHttpRequest', () => {
         p: { keep: 1, drop: undefined },
       });
 
-      expect(result.url).toContain('p[keep]=1');
+      expect(result.url).toContain('p%5Bkeep%5D=1');
       expect(result.url).not.toContain('drop');
+    });
+
+    // "The [, ], |, and space characters, which are used as delimiters for the deepObject, pipeDelimited, and
+    // spaceDelimited styles, respectively, all MUST be percent-encoded to comply with [RFC3986]" (OpenAPI 3.0.4 and
+    // 3.1.1 Appendix E.5, 3.2.0 E.6). `allowReserved` is about values, and "[" and "]" are not allowed in a query.
+    describe('the brackets of a query name are percent-encoded', () => {
+      const urlOf = (mapper: Partial<ParameterMapper>, p: unknown) => buildHttpRequest(queryTool(mapper), { id: '1', p }).url;
+      const base = 'https://api.example.com/things/1';
+
+      it("writes the specification's deepObject example", () => {
+        // the style table of all three versions: color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150
+        expect(urlOf({ key: 'color', style: 'deepObject' }, { R: 100, G: 200, B: 150 })).toBe(
+          `${base}?color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150`,
+        );
+      });
+
+      it.each([[true], [false], [undefined]])('with allowReserved %s, which is about values', (allowReserved) => {
+        expect(urlOf({ style: 'deepObject', allowReserved }, { 'a/b': 'x' })).toBe(`${base}?p%5Ba%2Fb%5D=x`);
+        expect(urlOf({ key: 'ids[]', allowReserved }, ['x', 'y'])).toBe(`${base}?ids%5B%5D=x&ids%5B%5D=y`);
+      });
+
+      it('of a name written with brackets in the document, joined or not, and of a query credential', () => {
+        expect(urlOf({ key: 'page[size]' }, 5)).toBe(`${base}?page%5Bsize%5D=5`);
+        expect(urlOf({}, { 'a[b]': 1 })).toBe(`${base}?a%5Bb%5D=1`);
+        const tool = fooTool([{ inputKey: 'cred', type: 'query', key: 'auth[key]', security: { scheme: 'k', type: 'apiKey' } }]);
+        expect(buildHttpRequest(tool, { cred: 'K' }).url).toBe('https://example.com/foo?auth%5Bkey%5D=K');
+      });
+
+      it('decodes to the name, so a server reads what it read before', () => {
+        const url = new URL(urlOf({ style: 'deepObject' }, { a: { b: 'x y' }, '%5B': 1 }));
+        expect([...url.searchParams]).toEqual([
+          ['p[a][b]', 'x y'],
+          ['p[%5B]', '1'],
+        ]);
+      });
     });
   });
 
@@ -681,7 +718,7 @@ describe('buildHttpRequest', () => {
       const tool = await generator.generateTool('/users/{id}/posts', 'post');
       const result = buildHttpRequest(tool, { id: 'u1', filter: { tag: 'news' }, title: 'Hello' });
 
-      expect(result.url).toBe('https://api.example.com/users/u1/posts?filter[tag]=news');
+      expect(result.url).toBe('https://api.example.com/users/u1/posts?filter%5Btag%5D=news');
       expect(result.method).toBe('POST');
       expect(result.body).toBe('{"title":"Hello"}');
       expect(result.headers['content-type']).toBe('application/json');
@@ -798,7 +835,7 @@ describe('serialization defaults and hardening', () => {
   it('deepObject arrays default to exploded pairs', () => {
     const result = buildHttpRequest(queryTool({ style: 'deepObject' }), { id: '1', p: { tags: ['x', 'y'] } });
 
-    expect(result.url).toContain('p[tags]=x&p[tags]=y');
+    expect(result.url).toContain('p%5Btags%5D=x&p%5Btags%5D=y');
   });
 
   it('sends cookie values verbatim and rejects illegal cookie octets', () => {
@@ -1997,7 +2034,7 @@ describe('own-property reads and hostile names', () => {
     ]);
     const cookie = fooTool([{ inputKey: 'c', type: 'cookie', key: 'c', style: 'cookie' }]);
 
-    expect(buildHttpRequest(deep, { f: value }).url).toBe('https://api.example.com/t?f[__proto__]=x&f[constructor]=y');
+    expect(buildHttpRequest(deep, { f: value }).url).toBe('https://api.example.com/t?f%5B__proto__%5D=x&f%5Bconstructor%5D=y');
     expect(buildHttpRequest(whole, { q: value }).url).toBe('https://example.com/foo?__proto__=x&constructor=y');
     expect(buildHttpRequest(cookie, { c: value }).headers['Cookie']).toBe('__proto__=x; constructor=y');
   });
@@ -2261,7 +2298,7 @@ describe('names the input chooses cannot take a name the tool reserves', () => {
         buildHttpRequest(fooTool([{ ...explodedQuery, ...mapper }, credential('query', 'api_key')]), { o }).url;
 
       expect(call({ explode: false }, { api_key: 'x' })).toBe('https://example.com/foo?o=api_key%2Cx');
-      expect(call({ style: 'deepObject' }, { api_key: 'x' })).toBe('https://example.com/foo?o[api_key]=x');
+      expect(call({ style: 'deepObject' }, { api_key: 'x' })).toBe('https://example.com/foo?o%5Bapi_key%5D=x');
       expect(call({}, ['api_key'])).toBe('https://example.com/foo?o=api_key');
       expect(call({}, { o: 1, other: 2 })).toBe('https://example.com/foo?o=1&other=2');
     });
@@ -2309,10 +2346,12 @@ describe('names a deepObject query parameter generates cannot take a name the to
     const tool = fooTool([filter, credential('filter[a]'), { inputKey: 'fb', type: 'query', key: 'filter[B]' }]);
 
     const built = buildHttpRequest(tool, { filter: { b: 'x', a2: { a: 1 }, tags: [] }, cred: 'k', fb: 'y' });
-    expect(built.url).toBe('https://example.com/foo?filter[b]=x&filter[a2][a]=1&filter[a]=k&filter[B]=y');
+    expect(built.url).toBe('https://example.com/foo?filter%5Bb%5D=x&filter%5Ba2%5D%5Ba%5D=1&filter%5Ba%5D=k&filter%5BB%5D=y');
     // names compare unencoded, which is the decoded wire form: an entry named `filter%5Ba%5D` is another name
     const encoded = fooTool([filter, credential('filter%5Ba%5D')]);
-    expect(buildHttpRequest(encoded, { filter: { a: 'x' }, cred: 'k' }).url).toBe('https://example.com/foo?filter[a]=x&filter%255Ba%255D=k');
+    expect(buildHttpRequest(encoded, { filter: { a: 'x' }, cred: 'k' }).url).toBe(
+      'https://example.com/foo?filter%5Ba%5D=x&filter%255Ba%255D=k',
+    );
   });
 });
 
@@ -3784,7 +3823,7 @@ describe('allowReserved keeps only what cannot change the query string or the UR
 
     expect(buildHttpRequest(tool({ explode: false }), { p: ['a&b', 'c/d'] }).url).toBe('https://example.com/foo?p=a%26b,c/d');
     expect(buildHttpRequest(tool({}), { p: ['a=b', 'c#d'] }).url).toBe('https://example.com/foo?p=a%3Db&p=c%23d');
-    expect(buildHttpRequest(tool({ style: 'deepObject' }), { p: { k: 'v&w=x' } }).url).toBe('https://example.com/foo?p[k]=v%26w%3Dx');
+    expect(buildHttpRequest(tool({ style: 'deepObject' }), { p: { k: 'v&w=x' } }).url).toBe('https://example.com/foo?p%5Bk%5D=v%26w%3Dx');
   });
 
   it('is one definition: a query value and a form value keep the same reserved characters', () => {
