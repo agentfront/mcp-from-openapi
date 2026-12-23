@@ -1493,6 +1493,19 @@ describe('fromArazzo output schema derivation', () => {
     expect(props.pet.properties.id).toEqual({ type: 'string' });
   });
 
+  // the 404's schema used to be the type of the output
+  it('leaves an output open when the success response of its step has no schema', async () => {
+    const open = petstoreDoc();
+    open.paths['/pets/{petId}'].get.responses = {
+      '200': { description: 'Any JSON', content: { 'application/json': {} } },
+      '404': { description: 'Not found', content: { 'application/json': { schema: { type: 'object', properties: { id: { type: 'string' } } } } } },
+    };
+    const [tool] = await fromArazzo(flowWith({ id: '$steps.fetch.outputs.id' }, { id: '$response.body#/id' }), {
+      sources: { pets: open, orders: ordersDoc() },
+    });
+    expect((tool.outputSchema as any).properties.id).toEqual({ description: 'Arazzo output: $steps.fetch.outputs.id' });
+  });
+
   it('ignores outputs referencing nested workflow steps', async () => {
     const doc = arazzoWith([
       simpleWorkflow({ workflowId: 'inner', outputs: undefined }),

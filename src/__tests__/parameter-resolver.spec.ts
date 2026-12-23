@@ -29,6 +29,42 @@ describe('selectRequestMediaType', () => {
     expect(selectRequestMediaType({ 'text/csv': {}, 'application/json': null })).toBe('text/csv');
     expect(selectRequestMediaType({})).toBeUndefined();
   });
+
+  // buildHttpRequest writes an object as JSON text whatever the media type, so XML is only right for a caller's own text
+  describe('takes a JSON media type before XML, however it is written', () => {
+    it.each([
+      ['application/json; charset=utf-8'],
+      ['application/json;charset=utf-8'],
+      ['Application/JSON'],
+      ['application/vnd.api+json'],
+      ['application/problem+json; charset=utf-8'],
+    ])('%s', (json) => {
+      for (const xml of ['application/xml', 'text/xml', 'application/xml; charset=utf-8', 'application/soap+xml']) {
+        expect(selectRequestMediaType({ [xml]: {}, [json]: {} })).toBe(json);
+        expect(selectRequestMediaType({ [json]: {}, [xml]: {} })).toBe(json);
+      }
+    });
+
+    it('the first of several in the document, application/json itself still before them', () => {
+      const xml = { 'application/xml': {} };
+      expect(selectRequestMediaType({ ...xml, 'application/hal+json': {}, 'application/json; charset=utf-8': {} })).toBe('application/hal+json');
+      expect(selectRequestMediaType({ ...xml, 'application/hal+json': {}, 'application/json': {} })).toBe('application/json');
+    });
+
+    it('and changes nothing else', () => {
+      const json = { 'application/vnd.api+json': {} };
+      // a form comes before XML, so XML is not what is replaced
+      expect(selectRequestMediaType({ ...json, 'application/x-www-form-urlencoded': {}, 'application/xml': {} })).toBe('application/x-www-form-urlencoded');
+      expect(selectRequestMediaType({ ...json, 'multipart/form-data': {} })).toBe('multipart/form-data');
+      expect(selectRequestMediaType({ ...json, 'text/plain': {} })).toBe('text/plain');
+      expect(selectRequestMediaType({ 'text/csv': {}, ...json })).toBe('text/csv');
+      expect(selectRequestMediaType({ 'image/svg+xml': {}, ...json })).toBe('image/svg+xml');
+      // not JSON for the builder, a range, or no value
+      for (const other of [{ 'text/json': {} }, { 'application/jsonl': {} }, { 'application/*+json': {} }, { 'application/hal+json': null }]) {
+        expect(selectRequestMediaType({ 'application/xml': {}, ...other })).toBe('application/xml');
+      }
+    });
+  });
 });
 
 describe('isJsonMediaType', () => {
@@ -744,13 +780,107 @@ describe('ParameterResolver: boolean schemas', () => {
     expect(allOf.inputSchema.properties?.['body']).toMatchObject({ allOf: [{ not: {} }, expect.anything()] });
   });
 
-  it('still takes no body input for a media type without a schema, or one that is not a schema', () => {
+  it('takes any body for a media type without a schema, and none for one whose schema is not a schema', () => {
     for (const schema of [undefined, null, 0, '']) {
       const { inputSchema, mapper } = resolve({ requestBody: { content: { 'application/json': { schema } } } });
-      expect(inputSchema.properties).toEqual({});
-      expect(mapper).toEqual([]);
+      expect(inputSchema.properties).toEqual({ body: { 'x-parameter-location': 'body' } });
+      expect(mapper).toEqual([expect.objectContaining({ inputKey: 'body', type: 'body', wholeBody: true })]);
     }
     // A truthy value that is not a schema is passed over, as before
     expect(resolve({ requestBody: { content: { 'application/json': { schema: 'x' } } } }).mapper).toEqual([]);
+  });
+});
+
+// OpenAPI 3.1.1 4.8.14.3 and 3.2.0 4.14.7, "Considerations for File Uploads": "a PNG image as a binary file" is
+// `image/png: {}`, "arbitrary JSON without constraints beyond being syntactically valid" is `application/json: {}`; in
+// 3.0.4 (4.7.14.1) `schema` is not required.
+describe('ParameterResolver: a request body without a schema', () => {
+  const bodyOf = (content: unknown, extra: Record<string, unknown> = {}, options = {}) =>
+    resolve({ requestBody: { content, ...extra } }, undefined, options);
+  const inputOf = (content: unknown) => bodyOf(content).inputSchema.properties;
+
+  it.each([
+    ['application/json', {}],
+    ['application/vnd.api+json; ext=x', {}],
+    ['application/x-www-form-urlencoded', { type: 'object' }],
+    ['multipart/form-data', { type: 'object' }],
+    ['text/plain', { type: 'string' }],
+    ['application/xml', { type: 'string' }],
+    ['application/octet-stream', { type: 'string', format: 'binary' }],
+    ['image/png', { type: 'string', format: 'binary' }],
+  ])('is one input for %s', (contentType, schema: Record<string, unknown>) => {
+    const { inputSchema, mapper } = bodyOf({ [contentType]: {} });
+
+    expect(inputSchema).toEqual({
+      type: 'object',
+      properties: { body: { ...schema, 'x-parameter-location': 'body' } },
+      additionalProperties: false,
+    });
+    expect(mapper).toEqual([
+      {
+        inputKey: 'body',
+        type: 'body',
+        key: 'body',
+        required: false,
+        wholeBody: true,
+        serialization: { contentType, ...(schema['format'] === 'binary' && { binary: true }) },
+      },
+    ]);
+  });
+
+  it('is required when the request body is', () => {
+    const { inputSchema, mapper } = bodyOf({ 'image/png': {} }, { required: true });
+
+    expect(inputSchema.required).toEqual(['body']);
+    expect(mapper[0].required).toBe(true);
+  });
+
+  it('keeps the Encoding Objects and, when asked for, the examples of the media type', () => {
+    const encoding = { tags: { explode: false } };
+    expect(bodyOf({ 'application/x-www-form-urlencoded': { encoding } }).mapper[0].serialization).toEqual({
+      contentType: 'application/x-www-form-urlencoded',
+      encoding,
+    });
+
+    const media = { example: { a: 1 } };
+    expect(inputOf({ 'application/json': media })).toEqual({ body: { 'x-parameter-location': 'body' } });
+    expect(bodyOf({ 'application/json': media }, {}, { includeExamples: true }).inputSchema.properties).toEqual({
+      body: { examples: [{ a: 1 }], 'x-parameter-location': 'body' },
+    });
+  });
+
+  it('reads the media type that has a schema when there is one, whose properties are the inputs as ever', () => {
+    const schema = { type: 'object', properties: { name: { type: 'string' } } };
+    const { inputSchema, mapper } = bodyOf({ 'application/json': {}, 'application/xml': { schema } });
+
+    expect(Object.keys(inputSchema.properties!)).toEqual(['name']);
+    expect(mapper.map((entry) => entry.serialization)).toEqual([{ contentType: 'application/xml' }]);
+  });
+
+  it('is renamed, like any body, when a parameter is called body too', () => {
+    const { mapper } = resolve({
+      parameters: [{ name: 'body', in: 'query', schema: { type: 'string' } }],
+      requestBody: { content: { 'text/plain': {} } },
+    });
+
+    expect(mapper.map(({ inputKey, type, key }) => [inputKey, type, key])).toEqual([
+      ['queryBody', 'query', 'body'],
+      ['bodyBody', 'body', 'body'],
+    ]);
+  });
+
+  it.each([
+    ['only itemSchema', { 'application/jsonl': { itemSchema: { type: 'object' } } }],
+    ['an unresolved reference', { 'application/json': { $ref: '#/components/mediaTypes/Pet' } }],
+    ['a key that names no media type', { schema: { type: 'object' } }],
+    ['no media type', {}],
+    ['a content that is no map', 'text/plain'],
+  ])('takes no body input for %s, as before', (_label, content) => {
+    expect(bodyOf(content, { required: true })).toMatchObject({ inputSchema: { properties: {} }, mapper: [] });
+  });
+
+  it('reads a media type without a value (YAML `application/json:`) and an itemSchema of null as no schema', () => {
+    expect(inputOf({ 'application/json': null })).toEqual({ body: { 'x-parameter-location': 'body' } });
+    expect(inputOf({ 'text/plain': { itemSchema: null } })).toEqual({ body: { type: 'string', 'x-parameter-location': 'body' } });
   });
 });
