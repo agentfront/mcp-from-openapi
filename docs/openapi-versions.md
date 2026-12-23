@@ -966,6 +966,28 @@ buildHttpRequest(tool, { id: "group/project" }).url; // before: '.../projects/gr
 buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url; // '.../projects/group%2Fproject'
 ```
 
+### A list in a multipart body is one part per item
+
+A list in a `multipart/form-data` body whose field has no Encoding Object was sent as one part holding the JSON text of the list, and files in it were lost (`[{},{}]`). It is now one part per item, all with the name of the field, as OpenAPI says (3.0.4 and 3.1.1: "Array properties are handled by applying the same name to multiple parts", 3.2.0: "one encoded value per array item, each with the same `name`"). See [Request Builder](./request-builder.md#multipart-parts).
+
+```typescript
+// a multipart body with the fields `tags`, `files` and `addresses`, and no `encoding`
+buildHttpRequest(tool, { tags: ["a", "b"] });
+// before: tags = '["a","b"]'            after: tags = 'a', tags = 'b'
+buildHttpRequest(tool, { files: [new File(["x"], "x.png", { type: "image/png" })] });
+// before: files = '[{}]'                after: files = the file x.png (image/png)
+buildHttpRequest(tool, { addresses: [{ city: "Paris" }] });
+// before: addresses = '[{"city":"Paris"}]'   after: addresses = '{"city":"Paris"}' with Content-Type: application/json
+```
+
+What to check:
+
+- **A server that accepts only the JSON text of the whole list** does not follow its own document. To send it as before, pass `JSON.stringify(list)` as the value: a string is one part. The document should say `type: string` for such a field.
+- **An empty list has no part**; before, it was a part with the text `[]`.
+- **A list with an object or a list in it makes the body a `Blob`** instead of a `FormData`, with its boundary in `request.headers['content-type']`, because `FormData` cannot write the `Content-Type` of such a part.
+
+A field with an Encoding Object, a field that is no list, and a document converted from Swagger 2.0 (whose array fields always get an Encoding Object) are sent as before.
+
 ### 3.2 fields honoured in a document that declares 3.1
 
 Generation follows features, not the declared version, apart from which operations exist. A document declaring 3.0 or 3.1 that uses a 3.2 field now gets it read:
@@ -1549,7 +1571,8 @@ What the library does not do yet. These exist today and apply as stated; each is
 - A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), as is `form` with `explode: false`: the specification gives no delimiter form for them.
 - The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a form field, a `deepObject` or a query parameter is a `RequestBuildError`.
 - Only the `encoding` map of the media type is read. The OpenAPI 3.2 `prefixEncoding` and `itemEncoding`, and an Encoding Object's own nested `encoding` (for a multipart part that is itself multipart), are not.
-- Several files in one multipart field are sent as a single part of JSON text (`[{},{}]`) when the field has no Encoding Object: give it one with a `contentType` (each file is then its own part). With `explode` or another style, an array of files is a `RequestBuildError`.
+- Several files in one multipart field are a `RequestBuildError` when its Encoding Object has `style`, `explode` or `allowReserved`, which are for texts. Without an Encoding Object, or with one that has none of the three, each file is its own part.
+- Two default media types of a multipart part are not written: `application/json` for an object that is not in a list, when its field has no Encoding Object, and `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes them.
 - An Encoding Object `headers` entry is sent in a multipart part only when its `schema` fixes one value (`const`, or an `enum` of one member): a Header Object has no value of its own and the input has no place for one.
 - A document with no retrieval URI (`fromJSON` or `fromYAML` without `documentUri`) resolves a relative external `$ref` against an absolute `$self` when it has one, and otherwise against the process working directory. With a retrieval URI (`fromURL`, `fromFile`, `documentUri`) it resolves against that, whatever `$self` says.
 - A local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded (`#/components/schemas/My%20Pet` finds nothing), and a pointer that leads nowhere becomes `{}` without an error. Only a reference that names the document by its URI is decoded and checked (rule `missing-target`).

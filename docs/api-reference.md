@@ -286,7 +286,7 @@ interface BuiltHttpRequest {
 }
 ```
 
-Input values are read as own properties. It refuses a name the input chooses that the tool reserves for a credential or a sibling parameter, a header value or cookie value that cannot be sent, and a lone surrogate; it leaves a `null` property out of a form. It applies the Encoding Objects of form and multipart bodies and the `allowReserved` rules (`& = + # [ ]` are never left raw in a query value). A multipart body is a `FormData`, or a `Blob` the builder writes (with `content-type` and its boundary in `headers`) when a part needs a `Content-Type` or a header `FormData` cannot write. For `content` parameters, whole-query parameters (`wholeQuery`) and `style: cookie`, see [Request Builder](./request-builder.md). A `queryString` is never to be re-parsed as name/value pairs: [Do not rebuild the query string](./request-builder.md#do-not-rebuild-the-query-string).
+Input values are read as own properties. It refuses a name the input chooses that the tool reserves for a credential or a sibling parameter, a header value or cookie value that cannot be sent, and a lone surrogate; it leaves a `null` property out of a form. It applies the Encoding Objects of form and multipart bodies and the `allowReserved` rules (`& = + # [ ]` are never left raw in a query value). A list in a multipart body is one part per item. A multipart body is a `FormData`, or a `Blob` the builder writes (with `content-type` and its boundary in `headers`) when a part needs a `Content-Type` or a header `FormData` cannot write. For `content` parameters, whole-query parameters (`wholeQuery`) and `style: cookie`, see [Request Builder](./request-builder.md). A `queryString` is never to be re-parsed as name/value pairs: [Do not rebuild the query string](./request-builder.md#do-not-rebuild-the-query-string).
 
 ### applyClientTarget
 
@@ -759,7 +759,7 @@ interface SerializationInfo {
 }
 ```
 
-On a body entry, `contentType` is the request body's media type. On a `path`, `query`, `header` or `cookie` entry it is present only when the parameter is defined with `content` or is a whole-query parameter, and is then the media type of its `content`. `encoding` of a flattened body property holds that property's entry only; of a whole body, a `content` parameter or a whole query it is the media type's full map. `buildHttpRequest` applies it, field by field, in `application/x-www-form-urlencoded` and `multipart/form-data` bodies and in a form whole query or form `content` parameter: `style`, `explode`, `allowReserved`, and for multipart parts `contentType` and `headers` ([Encoding Objects](./request-builder.md#encoding-objects)). A tool without `encoding` is serialized as before.
+On a body entry, `contentType` is the request body's media type. On a `path`, `query`, `header` or `cookie` entry it is present only when the parameter is defined with `content` or is a whole-query parameter, and is then the media type of its `content`. `encoding` of a flattened body property holds that property's entry only; of a whole body, a `content` parameter or a whole query it is the media type's full map. `buildHttpRequest` applies it, field by field, in `application/x-www-form-urlencoded` and `multipart/form-data` bodies and in a form whole query or form `content` parameter: `style`, `explode`, `allowReserved`, and for multipart parts `contentType` and `headers` ([Encoding Objects](./request-builder.md#encoding-objects)). A field without one is serialized by the defaults of the Encoding Object.
 
 ---
 

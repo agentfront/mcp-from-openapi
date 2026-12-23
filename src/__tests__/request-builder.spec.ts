@@ -478,7 +478,7 @@ describe('buildHttpRequest', () => {
       expect(result.body).toBeInstanceOf(FormData);
       const form = result.body as FormData;
       expect(form.get('caption')).toBe('hello');
-      expect(form.get('tags')).toBe('["a","b"]');
+      expect(form.getAll('tags')).toEqual(['a', 'b']);
       expect(form.get('file')).toBeInstanceOf(Blob);
       expect(form.get('blob')).toBeInstanceOf(Blob);
       expect(result.headers['content-type']).toBeUndefined();
@@ -3122,16 +3122,16 @@ describe('form fields follow their Encoding Object', () => {
   });
 
   describe('multipart/form-data', () => {
-    it('keeps every field without an Encoding Object as it was: an array is ONE part of JSON text, null the text null', () => {
-      const built = build([field('tags', MULTIPART), field('meta', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
-        tags: ['a', 'b'],
+    it('keeps a field without an Encoding Object that is no list as it was: an object is ONE part of JSON text, null the text null', () => {
+      const built = build([field('text', MULTIPART), field('meta', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
+        text: 'a',
         meta: { a: 1 },
         n: null,
         file: new Uint8Array([1]),
       });
 
       expect(entriesOf(built.body)).toEqual([
-        ['tags', '["a","b"]'],
+        ['text', 'a'],
         ['meta', '{"a":1}'],
         ['n', 'null'],
         ['file', '<>'],
@@ -3389,8 +3389,174 @@ describe('form fields follow their Encoding Object', () => {
         ['meta', '{"a":1}'],
         ['tags', 'x'],
         ['tags', 'y'],
-        ['other', '["z"]'],
+        ['other', 'z'],
       ]);
+    });
+
+    // A list with no Encoding Object gets the Encoding Object's defaults (3.0.4 4.7.14.1, 3.1.1 4.8.14.1, 3.2.0 4.14.1),
+    // so it is one part per item, all with the name of the field (3.0.4 4.7.15.3, 3.1.1 4.8.15.3, 3.2.0 4.14.5.1,
+    // RFC 7578 4.3), each with the default Content-Type of the item (the tables of 4.7.15.1.1, 4.8.15.1.1, 4.15.1.1).
+    describe('a list without an Encoding Object: one part per item', () => {
+      const list = [field('list', MULTIPART)];
+      /** The request as a server gets it: the text on the wire, and what a multipart parser reads from it */
+      const received = async ({ body, headers }: BuiltHttpRequest) => {
+        // `fetch` names the boundary of a FormData itself, exactly as `Response` does
+        const response = new Response(body as FormData | Blob, { headers });
+        const contentType = response.headers.get('content-type')!;
+        const boundary = /^multipart\/form-data; boundary=(\S+)$/.exec(contentType)![1];
+        const text = (await response.clone().text()).split(boundary).join('BOUNDARY');
+        return { text, entries: [...(await response.formData()).entries()] };
+      };
+      const partsOf = async (built: BuiltHttpRequest) => (await received(built)).entries;
+
+      it.each([
+        ['texts', ['a', 'b c', ''], ['a', 'b c', '']],
+        ['numbers', [1, -2.5, 0], ['1', '-2.5', '0']],
+        ['booleans', [true, false], ['true', 'false']],
+        ['one item', ['only'], ['only']],
+        ['base64 texts, which are not decoded', ['aGk=', 'eW8='], ['aGk=', 'eW8=']],
+      ])('sends %s as text parts without a Content-Type (text/plain is the default)', async (_label, items, texts) => {
+        const built = build(list, { list: items });
+
+        expect(built.body).toBeInstanceOf(FormData);
+        expect(built.headers['content-type']).toBeUndefined();
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          texts.map((value) => `--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\n${value}\r\n`).join('') + '--BOUNDARY--\r\n',
+        );
+        expect(entries).toEqual(texts.map((value) => ['list', value]));
+      });
+
+      it('sends objects as JSON parts with Content-Type: application/json, so the builder writes the body', async () => {
+        const built = build([...list, field('id', MULTIPART)], { list: [{ city: 'Paris' }, {}], id: 7 });
+
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{"city":"Paris"}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="id"\r\n\r\n7\r\n--BOUNDARY--\r\n',
+        );
+        expect(entries).toEqual([
+          ['list', '{"city":"Paris"}'],
+          ['list', '{}'],
+          ['id', '7'],
+        ]);
+        expect(await writtenText(built)).toBe(text);
+        expect(built.contentType).toBe(MULTIPART);
+      });
+
+      it('sends each file as a file part with its own bytes, name and type, application/octet-stream when it has none', async () => {
+        const bytes = [new Uint8Array([0, 255]), new Uint8Array([13, 10]), new Uint8Array([1])];
+        const built = build(list, {
+          list: [new File([bytes[0]], 'a.png', { type: 'image/png' }), new Blob([bytes[1]], { type: 'text/csv' }), bytes[2]],
+        });
+
+        const { text, entries } = await received(built);
+        const files = entries.map(([name, value]) => [name, value] as [string, File]);
+        expect(files.map(([name, file]) => [name, file.name, file.type])).toEqual([
+          ['list', 'a.png', 'image/png'],
+          ['list', 'blob', 'text/csv'],
+          ['list', 'blob', 'application/octet-stream'],
+        ]);
+        expect(await Promise.all(files.map(([, file]) => file.arrayBuffer()))).toEqual(bytes.map(({ buffer }) => buffer));
+        expect(text).toContain('name="list"; filename="a.png"\r\nContent-Type: image/png\r\n');
+      });
+
+      it('sends each item of a mixed list by what it is', async () => {
+        const built = build(list, { list: ['a', 1, new File(['f'], 'f.txt', { type: 'text/plain' }), { b: 2 }] });
+
+        const { text, entries } = await received(built);
+        expect(text).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\na\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\n\r\n1\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nf\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="list"\r\nContent-Type: application/json\r\n\r\n{"b":2}\r\n' +
+            '--BOUNDARY--\r\n',
+        );
+        expect(entries.map(([name, value]) => [name, typeof value === 'string' ? value : (value as File).name])).toEqual([
+          ['list', 'a'],
+          ['list', '1'],
+          ['list', 'f.txt'],
+          ['list', '{"b":2}'],
+        ]);
+      });
+
+      it('sends a list in a list as one JSON part ("the entire value", 3.2.0 4.14.5.1)', async () => {
+        const { text, entries } = await received(build(list, { list: [[1, [2]], [], ['a', null]] }));
+
+        expect(entries).toEqual([
+          ['list', '[1,[2]]'],
+          ['list', '[]'],
+          ['list', '["a",null]'],
+        ]);
+        expect(text.match(/Content-Type: application\/json\r\n/g)).toHaveLength(3);
+      });
+
+      it('sends no part for an empty list, as a form does', async () => {
+        expect(await partsOf(build([...list, field('id', MULTIPART)], { list: [], id: 7 }))).toEqual([['id', '7']]);
+        // alone, it leaves a form without a part, which a parser reads
+        expect(await partsOf(build(list, { list: [] }))).toEqual([]);
+      });
+
+      it('sends a null item as the text null, as a null field, and leaves out an undefined one, as an undefined field', async () => {
+        expect(await partsOf(build(list, { list: ['a', null, undefined, 'b'] }))).toEqual([
+          ['list', 'a'],
+          ['list', 'null'],
+          ['list', 'b'],
+        ]);
+      });
+
+      it('cannot add a part or a header through an item or the name of the field', async () => {
+        const item = 'a\r\n--BOUNDARY\r\nContent-Disposition: form-data; name="admin"\r\n\r\ntrue';
+        const name = 'l"\r\nX-Injected: 1';
+        const tool = [{ ...list[0], key: name }];
+
+        for (const input of [[item], [item, { item }]]) {
+          const { text, entries } = await received(build(tool, { list: input }));
+          expect(entries.map(([key]) => key)).toEqual(input.map(() => name));
+          expect(entries[0][1]).toBe(item);
+          expect(text).not.toMatch(/^X-Injected/m);
+        }
+      });
+
+      it.each([
+        ['texts', ['a', 'b\nc']],
+        ['objects', [{ a: 1 }, { a: 2 }]],
+        ['files', [new File(['x'], 'x.txt', { type: 'text/plain' }), new Uint8Array([1])]],
+        ['lists', [[1], [2]]],
+        ['a mixed list', ['a', { b: 1 }, new Blob(['c']), [1]]],
+        ['an empty list', []],
+      ])('sends %s as with an empty Encoding Object, which is the same thing', async (_label, items) => {
+        const without = await received(build(list, { list: items }));
+        const empty = await received(build([field('list', MULTIPART, {})], { list: items }));
+
+        expect(without.text).toBe(empty.text);
+      });
+
+      it('sends a list in a whole body, under a declared property or another one, beside fields with an Encoding Object', async () => {
+        const serialization = { contentType: MULTIPART, encoding: { csv: { style: 'form', explode: false } } };
+        const tool = formTool([{ inputKey: 'body', type: 'body', key: 'body', wholeBody: true, serialization }]);
+
+        expect(await partsOf(buildHttpRequest(tool, { body: { csv: ['a', 'b'], list: ['c', 'd'], one: { e: 1 } } }))).toEqual([
+          ['csv', 'a,b'],
+          ['list', 'c'],
+          ['list', 'd'],
+          ['one', '{"e":1}'],
+        ]);
+      });
+
+      it('refuses an item that has no JSON text, naming the field', () => {
+        const cyclic: unknown[] = [];
+        cyclic.push(cyclic);
+        const holder: Record<string, unknown> = {};
+        holder['self'] = holder;
+
+        for (const items of [cyclic, ['a', holder]]) {
+          const error = buildFailure(() => build([field('list', MULTIPART, undefined, { inputKey: 'L' })], { L: items }));
+          expect(error.message).toBe("body parameter 'list' cannot be serialized as JSON: it contains itself (a cycle)");
+          expect(error.context).toEqual({ param: 'list', location: 'body' });
+        }
+      });
     });
 
     it('refuses a cyclic object part with a RequestBuildError, with or without an Encoding Object (a TypeError before)', () => {

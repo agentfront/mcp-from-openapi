@@ -95,9 +95,9 @@ export interface BuiltHttpRequest {
    * Serialized body ready for fetch: a JSON/form-urlencoded/text string, a
    * `FormData` for multipart, the raw value for binary bodies, or undefined.
    * A multipart body with a part header `FormData` cannot write (a text
-   * part's `Content-Type`, a header from an Encoding Object) is a `Blob`
-   * written by the builder, whose type and `headers['content-type']` are
-   * `multipart/form-data; boundary=...`.
+   * part's `Content-Type`, as that of an object in an array, or a header from
+   * an Encoding Object) is a `Blob` written by the builder, whose type and
+   * `headers['content-type']` are `multipart/form-data; boundary=...`.
    */
   body?: unknown;
 
@@ -1150,11 +1150,17 @@ function partHeaders(encoding: FieldEncoding, owner: ParameterMapper, field: str
  * The parts of a `multipart/form-data` object, in property order. An
  * undefined property is left out.
  *
- * A field WITHOUT an Encoding Object is sent as it always has been, which
- * predates Encoding Object support: a Blob or bytes as a file part, an object
- * or an array as ONE part holding its JSON text (OpenAPI would send an array
- * one part per item), `null` as the text `null`, any other value as its
- * string form.
+ * A field WITHOUT an Encoding Object: a Blob or bytes is a file part, an
+ * object ONE part holding its JSON text, `null` the text `null`, any other
+ * value its string form. An array is one part per item, each written like
+ * that and with the default `Content-Type` of the item: `application/json`
+ * for an object or an array ("If no Encoding Object is provided for a
+ * property, the behavior is determined by the default values documented for
+ * the Encoding Object"; the table in 3.2.0 gives `application/json` for an
+ * array in an array). So an empty array has no part, and an undefined item,
+ * like an undefined property, has none either. The JSON part of an object
+ * that is not in an array has no `Content-Type`: that predates Encoding
+ * Object support and is kept.
  *
  * A field WITH an Encoding Object follows it ("Encoding By Name", and OpenAPI
  * 3.2.1 Appendix C for `style`):
@@ -1186,15 +1192,18 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
     const owner = form.ownerFor(field);
     const encoding = fieldEncoding(owner, field);
     if (encoding === undefined) {
-      parts.push({
-        name: field,
-        value: isBinary(value)
-          ? fileBlob(value, undefined)
-          : isPlainObject(value) || Array.isArray(value)
-            ? jsonText(value, field, 'body')
-            : String(value),
-        headers: [],
-      });
+      const isList = Array.isArray(value);
+      for (const item of isList ? value : [value]) {
+        if (item === undefined) continue;
+        if (isBinary(item)) {
+          parts.push({ name: field, value: fileBlob(item, undefined), headers: [] });
+        } else if (item !== null && typeof item === 'object') {
+          const contentType = isList ? 'application/json' : undefined;
+          parts.push({ name: field, value: jsonText(item, field, 'body'), contentType, headers: [] });
+        } else {
+          parts.push({ name: field, value: String(item), headers: [] });
+        }
+      }
       continue;
     }
     if (value === null) continue;
