@@ -263,6 +263,29 @@ Bodies that cannot be flattened into named properties become a single `body` inp
 [{ inputKey: "body", type: "body", key: "body", wholeBody: true, serialization: { contentType: "application/json" } }]
 ```
 
+### Bodies without a schema
+
+OpenAPI does not require a `schema` in a media type: `application/octet-stream: {}` is any file, and `application/json: {}` any JSON value. Such a body is one whole-body parameter too, `body`, required when the request body is:
+
+| Media type | Input schema of `body` | Sent as |
+| --- | --- | --- |
+| `application/json`, `application/*+json` | `{}` (any value) | JSON text |
+| `application/x-www-form-urlencoded`, `multipart/form-data` | `{ type: "object" }` | A form of its properties |
+| `text/*`, `application/xml`, `application/*+xml` | `{ type: "string" }` | The text |
+| Any other (`application/octet-stream`, `image/png`, `application/pdf`, ...) | `{ type: "string", format: "binary" }`, with `serialization.binary: true` | The bytes (`Uint8Array`, `Blob`) or the string, untouched |
+
+```typescript
+// POST with a required request body, `content: { "image/png": {} }`:
+[{ inputKey: "body", type: "body", key: "body", required: true, wholeBody: true, serialization: { contentType: "image/png", binary: true } }]
+```
+
+The table holds for a media type without parameters. `buildHttpRequest` compares the media type of a body as it is written, so under `application/json; charset=utf-8` a string is sent without quotes, and under `application/x-www-form-urlencoded; charset=utf-8` an object is sent as JSON text ([Known gaps](./openapi-versions.md#known-gaps)).
+
+If a parameter is called `body` too, both are renamed as in any conflict (`queryBody`, `bodyBody`). There is no `body` input for:
+
+- a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [order below](#content-type-selection) has a schema, whatever the others have.
+- a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`), and a key of `content` that names no media type.
+
 ### Multipart and file uploads
 
 For `multipart/form-data` (and other) bodies, binary parts (`format: binary`, or OpenAPI 3.1 `contentMediaType` with no declared `type` and no `contentEncoding`) are marked with `serialization.binary: true`, and per-property `encoding` rules from the media type are attached to the matching mapper entries:
@@ -291,7 +314,7 @@ When the request body has multiple content types, the library selects one based 
 4. `application/xml`
 5. `text/plain`
 
-Falls back to the first available content type.
+Falls back to the first available content type. A content type with a `schema` comes before every one without: of `application/json: {}` and an `application/xml` that has a schema, it is `application/xml`. (For `GET` and `HEAD` operations a schema makes no difference to the order.)
 
 ---
 

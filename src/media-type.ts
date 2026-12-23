@@ -66,6 +66,25 @@ export function classifyMediaType(mediaType: unknown): MediaTypeClass {
   return essence === FORM_URLENCODED ? 'form' : 'other';
 }
 
+/** An XML media type of a document: `application/xml`, `text/xml`, `application/` + a name + `+xml` (`application/soap+xml`) */
+const XML_MEDIA_TYPE = /^(application\/(.+\+)?|text\/)xml$/;
+
+/**
+ * How a request body is read whose media type declares no schema: as
+ * `classifyMediaType` reads it (`json`, `form`), else a multipart form
+ * (`multipart`), text (`text/*` and XML) or bytes (`binary`: every other
+ * media type, a range such as `image/*` included). `undefined` for a key that
+ * names no media type (it has no `/`).
+ */
+export function classifyBodyMediaType(mediaType: string): 'json' | 'form' | 'multipart' | 'text' | 'binary' | undefined {
+  const essence = mediaTypeEssence(mediaType);
+  if (!essence.includes('/')) return undefined;
+  const mediaClass = classifyMediaType(essence);
+  if (mediaClass !== 'other') return mediaClass;
+  if (essence === 'multipart/form-data') return 'multipart';
+  return essence.startsWith('text/') || XML_MEDIA_TYPE.test(essence) ? 'text' : 'binary';
+}
+
 /**
  * The media types of an Encoding Object's `contentType`, in order: a
  * comma-separated list of media types and media ranges (OpenAPI 3.2

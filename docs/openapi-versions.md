@@ -987,6 +987,25 @@ tool.outputSchema; // the 204 variant
 
 The same holds for an `in: querystring` parameter, which used to skip its operation (`UNSUPPORTED_PARAMETER_LOCATION`) and now makes a whole-query tool, and for `dataValue` in an Example Object (preferred over `value` when `includeExamples` is on; an example with both used `value`).
 
+### A request body without a schema is an input
+
+A request body whose media type has no `schema` (`application/octet-stream: {}`, `image/png: {}`, `application/json: {}`), as OpenAPI allows, gave a tool without a body input, and its requests were sent without a body. It is one input now, `body`, required when the request body is: bytes for a binary type, any value for JSON, an object for a form, a string for text and XML.
+
+```typescript
+// POST /avatar with a required request body, content: { 'image/png': {} }
+tool.inputSchema;
+// before: { type: 'object', properties: {}, additionalProperties: false }
+// after:  { type: 'object', properties: { body: { type: 'string', format: 'binary', 'x-parameter-location': 'body' } },
+//           required: ['body'], additionalProperties: false }
+buildHttpRequest(tool, { body: bytes }).body; // before: undefined   after: bytes
+```
+
+What to check:
+
+- **The tool has a new input**, and a call without it fails when the document says the body is required. A parameter called `body` is renamed, with the default `conflictResolver`: `queryBody`, `bodyBody`.
+- **A media type with a schema is used before one without.** An operation with `application/json: {}` and an `application/xml` with a schema had no body input; it has the inputs of the XML schema now.
+- `GET` and `HEAD` operations are read as before: in the preferred media type of all, with no body input when that one has no schema. So is a body with only `itemSchema`. A Swagger 2.0 body always has a schema. See [Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema).
+
 ### A relative `$ref` resolves against the document's location
 
 A relative external `$ref` resolved against the process working directory, whatever the document was loaded from. It now resolves against the document's retrieval URI: the URL a `fromURL` document was finally read from, the file of a `fromFile` document, or `LoadOptions.documentUri`. A document with none of these (`fromJSON`, `fromYAML`) resolves against an absolute `$self` when it has one (3.2), and otherwise against the working directory as before.
@@ -1560,7 +1579,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 
 - In a response, a preferred media type that has no schema hides a sibling media type that does: with `application/json: {}` next to a `text/plain` schema, a success response accepts any value ([A success response without a schema](./response-schemas.md#a-success-response-without-a-schema)) and an error response gives no output schema.
 - A multipart part is marked as a file (`serialization.binary: true` on its mapper entry) for `format: binary` and for a schema with `contentMediaType` and no `type`, but not for the bare OpenAPI 3.1+ spelling of a binary part (`{}`, or a schema with only a `description`), nor for `type: string` with `contentMediaType` (read as an embedded string payload, not a file). With a `Blob` the request is the same under all five: each goes out as a file part with the `Blob`'s content type, because `buildHttpRequest` decides a file part from the value, so only what reads the mapper sees the difference. Write `type: string, format: binary` (the spelling the official 3.1 and 3.2 test document `media-type-examples.yaml` uses for a binary part) to have the part marked.
-- A whole request body of `application/octet-stream` whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
+- A whole request body of `application/octet-stream` with no `schema` is read as bytes ([Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema)), but one whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
 - In a document declaring OpenAPI 3.0, a tuple `items` (a list of schemas, the JSON Schema draft-04 form that 3.0 does not allow) and `additionalItems` are left as written in the tool's schema, with no diagnostic and no `validate()` warning, so the tool's JSON Schema 2020-12 schema is invalid there (Ajv's 2020 dialect refuses it: `items must be object,boolean`); the same happens in a 3.1 document that uses the draft-04 form instead of `prefixItems`. Only a Swagger 2.0 document is converted: its tuple `items` becomes `items: {}` and `additionalItems` is dropped (`SWAGGER_NOT_CONVERTED`).
 - Keywords beside a `$ref` inside a document the entry document references (another file or URL) are merged into the target by `$RefParser`, where a keyword beside the `$ref` replaces the target's. In the entry document they are read as the declared version says (see [`$ref` beside other keywords](#ref-beside-other-keywords)).
 - The delimiter of a non-exploded array is percent-encoded: `style: form` with `explode: false` is sent as `ids=1%2C2%2C3`, `pipeDelimited` as `ids=1%7C2%7C3` and `spaceDelimited` as `ids=1%202%203` in a query (`+` in a form). OpenAPI 3.2.1 says the delimiters are not percent-encoded; servers generally accept both. `allowReserved: true` keeps the comma raw (`ids=1,2,3`) but not `|`.

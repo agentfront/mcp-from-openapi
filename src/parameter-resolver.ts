@@ -28,6 +28,7 @@ import {
 } from 'openapi-spec';
 import { GenerationError } from './errors';
 import { classifyMediaType } from './media-type';
+import { describedMediaTypes, requestBodySchema } from './media-type-schema';
 
 /**
  * Request media types in order of preference: the one a request body is read
@@ -409,21 +410,21 @@ export class ParameterResolver {
 
     // Process request body
     // A content map with no media type is no body
-    if (requestBody?.content && Object.keys(requestBody.content).length > 0) {
-      // `content` holds a media type (checked above), so one is selected
-      const contentType = selectRequestMediaType(requestBody.content) as string;
+    const contentType = isSpecObject(requestBody?.content) ? selectRequestMediaType(describedMediaTypes(requestBody.content)) : undefined;
+    if (contentType !== undefined) {
       // 3.2 also allows a Reference Object here; like the rest of generation, read it as resolved
-      const mediaType = requestBody.content[contentType] as MediaTypeObject | undefined;
+      const mediaType = (requestBody!.content[contentType] ?? {}) as MediaTypeObject;
 
       // A media type with only `itemSchema` (a streamed body) is not read; the
       // generator records UNSUPPORTED_STREAMING_REQUEST_BODY for it. A boolean
       // schema is read: `true` is any body, `false` none
-      if (mediaType && isPresentSchema(mediaType.schema)) {
+      const schema = requestBodySchema(contentType, mediaType);
+      if (schema !== undefined) {
         const mediaExamples = this.includeExamples
           ? collectExampleValues(mediaType.example, mediaType.examples)
           : undefined;
         /* c8 ignore next -- both sides of ?? tested: true by required body tests, false by optional body tests */
-        this.extractBodyParameters(mediaType.schema!, parametersByName, requestBody.required ?? false, contentType, mediaExamples, mediaType.encoding);
+        this.extractBodyParameters(schema, parametersByName, requestBody!.required ?? false, contentType, mediaExamples, mediaType.encoding);
       }
     }
 
