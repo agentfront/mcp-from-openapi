@@ -35,6 +35,7 @@ const wireSpec: any = {
           { name: 'ids', in: 'query', style: 'pipeDelimited', explode: false, schema: { type: 'array', items: { type: 'integer' } } },
           { name: 'names', in: 'query', style: 'spaceDelimited', explode: false, schema: { type: 'array', items: { type: 'string' } } },
           { name: 'tag', in: 'query', schema: { type: 'array', items: { type: 'string' } } },
+          { name: 'joined', in: 'query', explode: false, schema: { type: 'array', items: { type: 'string' } } },
           { name: 'path', in: 'query', allowReserved: true, schema: { type: 'string' } },
           { name: 'quoted', in: 'query', schema: { type: 'string' } },
           { name: 'session', in: 'cookie', schema: { type: 'string' } },
@@ -127,6 +128,14 @@ describe('story: serialization on the wire', () => {
     expect(captured.url).toContain('?filter%5Ba%5D=1&filter%5Bb%5D=2&');
     expect(captured.url).toContain('ids=1%7C2%7C3');
     expect(captured.url).toContain('names=x%20y');
+  });
+
+  it('joins a non-exploded list with raw commas, so a server that splits before decoding reads every item', async () => {
+    const captured = await send('search', { joined: ['red', 'green,blue', 'a b'] });
+
+    expect(captured.url).toBe('/search?joined=red,green%2Cblue,a%20b');
+    const raw = captured.url.slice('/search?joined='.length);
+    expect(raw.split(',').map(decodeURIComponent)).toEqual(['red', 'green,blue', 'a b']);
   });
 
   it('honors allowReserved on the raw query string', async () => {
@@ -588,8 +597,8 @@ describe('story: Swagger 2.0 on the wire', () => {
   //   - an Operation Object's `consumes` overrides the Swagger Object's
   //   - the URL is scheme + host + basePath + the path
   //   - Security Scheme Object: `basic` (RFC 7617), `apiKey` named by `name`, in the header or in the query
-  // The specification says nothing about percent-encoding, so a query value is compared decoded (a space or a
-  // comma may travel as %20 or %2C); the raw request target is pinned only where the library's own choice is the point.
+  // The specification says nothing about percent-encoding, so a query value is compared decoded; the raw request
+  // target is pinned only where the library's own choice, which is OpenAPI 3's, is the point.
   let served: object | undefined;
   const loopback = createLoopbackServer(() => (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -768,8 +777,8 @@ describe('story: Swagger 2.0 on the wire', () => {
         ['multi', 'a'], // multi: one instance per item
         ['multi', 'b'],
       ]);
-      // the library's own choice of percent-encoding for the delimiters
-      expect(wire.url).toBe('/v2/search?omitted=a%2Cb&csv=a%2Cb&ssv=a%20b&pipes=a%7Cb&multi=a&multi=b');
+      // the delimiters as OpenAPI 3 writes them: the comma raw, the space and the pipe, not allowed in a query, encoded
+      expect(wire.url).toBe('/v2/search?omitted=a,b&csv=a,b&ssv=a%20b&pipes=a%7Cb&multi=a&multi=b');
     });
 
     it('keeps the items of a multi array apart whatever they contain', async () => {

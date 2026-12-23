@@ -188,10 +188,29 @@ function percentEncode(value: string, param: string, location: string, allowRese
 }
 
 /**
- * A name/value pair of a form. The third element is `allowReserved`, for a
- * value whose Encoding Object sets it (see {@link formReservedValue}).
+ * A name/value pair of the query string or of a form. The third element is
+ * `allowReserved`, for a value whose parameter or Encoding Object sets it
+ * (see {@link formReservedValue}); the fourth holds the texts a value was
+ * joined from with commas (see {@link queryText}).
  */
-type FormPair = readonly [name: string, value: string, allowReserved?: boolean];
+type FormPair = readonly [name: string, value: string, allowReserved?: boolean, joined?: readonly string[]];
+
+/**
+ * A value as the query string writes it. A list or object joined with commas
+ * (`style: form`, `explode: false`) has each of its texts encoded by itself,
+ * a comma in one as `%2C` whatever `allowReserved` says, and the commas that
+ * join them written raw, so a server can split before it decodes
+ * (`color=blue,black,brown` in the style table; "Reserved characters MUST
+ * NOT be percent-encoded when being used for reserved purposes such as ...
+ * `,` for delimiting non-exploded array and object values", OpenAPI 3.2.0
+ * 4.12.4; "first split values by delimiter before percent-decoding values
+ * that might contain the delimiter character", Appendix C.2). The space and
+ * the `|` of the other two styles are not allowed in a query and stay part of
+ * the encoded value (Appendix E).
+ */
+function queryText(value: string, joined: readonly string[] | undefined, encode: (text: string) => string): string {
+  return joined === undefined ? encode(value) : joined.map((text) => encode(text).replaceAll(',', '%2C')).join(',');
+}
 
 /** One name or value form-encoded exactly as `URLSearchParams` writes it (WHATWG, space as `+`) */
 function formComponent(text: string): string {
@@ -214,20 +233,24 @@ function formReservedValue(value: string): string {
 /**
  * Form-encode name/value pairs (WHATWG `application/x-www-form-urlencoded`:
  * space as `+`), a pair marked `allowReserved` with
- * {@link formReservedValue}.
+ * {@link formReservedValue}. `isQueryString` is set when the text is the
+ * query string of the URL (a whole query): a joined value is then written by
+ * {@link queryText}. A form body and the form text of a `content` parameter
+ * encode it as one value, its commas too.
  */
-function formEncode(pairs: ReadonlyArray<FormPair>, location: string): string {
-  let reservedKept = false;
-  for (const [name, value, allowReserved] of pairs) {
+function formEncode(pairs: ReadonlyArray<FormPair>, location: string, isQueryString = false): string {
+  let pairByPair = false;
+  for (const [name, value, allowReserved, joined] of pairs) {
     assertWellFormed(name, name, location);
     assertWellFormed(value, name, location);
-    if (allowReserved === true) reservedKept = true;
+    if (allowReserved === true || (isQueryString && joined !== undefined)) pairByPair = true;
   }
-  if (reservedKept) {
+  if (pairByPair) {
     return pairs
-      .map(([name, value, allowReserved]) =>
-        `${formComponent(name)}=${allowReserved === true ? formReservedValue(value) : formComponent(value)}`,
-      )
+      .map(([name, value, allowReserved, joined]) => {
+        const encode = allowReserved === true ? formReservedValue : formComponent;
+        return `${formComponent(name)}=${queryText(value, isQueryString ? joined : undefined, encode)}`;
+      })
       .join('&');
   }
   const params = new URLSearchParams();
@@ -419,7 +442,11 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
  * field is serialized exactly like a query parameter with the same
  * style/explode. Values are raw (unencoded); the caller encodes them for the
  * query string, the form body, or not at all (multipart parts). Names may
- * gain deepObject brackets.
+ * gain deepObject brackets. A value joined with commas comes with the texts
+ * it was joined from, which {@link queryText} encodes one by one; a value
+ * joined with a space or `|` does not, nor does an object of those two
+ * styles, which is joined with commas, not with the delimiter the table gives
+ * (a known gap, kept as it is on the wire).
  *
  * Where the OpenAPI style table gives a value, this is it. Its _n/a_ cells
  * are undefined by the specification; what this writes for them predates
@@ -451,12 +478,13 @@ function serializeQueryPairs(
   claimName: (name: string) => void,
   location = 'query',
   context: ErrorContext = {},
-): Array<[string, string]> {
+): Array<[name: string, value: string, joined?: string[]]> {
   const style = mapper.style ?? 'form';
   // OpenAPI explode default: true for `form`, false for every other style
   const explode = mapper.explode ?? style === 'form';
   const name = mapper.key;
   const str = (v: unknown) => primitiveString(v, name, location, context);
+  const delimiter = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
   // An array item: a primitive; with deepObject an object gets its own error
   const item = (v: unknown) => {
     if (style === 'deepObject' && isPlainObject(v)) {
@@ -473,8 +501,8 @@ function serializeQueryPairs(
     if ((style === 'deepObject' ? mapper.explode ?? true : explode) || value.length === 0) {
       return value.map((v) => [name, item(v)] as [string, string]);
     }
-    const delimiter = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
-    return [[name, value.map(item).join(delimiter)]];
+    const texts = value.map(item);
+    return [[name, texts.join(delimiter), delimiter === ',' ? texts : undefined]];
   }
 
   if (isPlainObject(value)) {
@@ -511,7 +539,8 @@ function serializeQueryPairs(
         return [k, str(v)] as [string, string];
       });
     }
-    return [[name, entries.map(([k, v]) => `${k},${str(v)}`).join(',')]];
+    const texts = entries.flatMap(([k, v]) => [k, str(v)]);
+    return [[name, texts.join(','), delimiter === ',' ? texts : undefined]];
   }
 
   return [[name, str(value)]];
@@ -978,8 +1007,8 @@ function formPairs(value: Record<string, unknown>, location: string, context?: F
       const errorContext: ErrorContext = { inputKey: owner!.inputKey };
       if (encoding.styled) {
         const styled = { key: k, style: encoding.style, explode: encoding.explode };
-        for (const [name, text] of serializeQueryPairs(styled, v, () => undefined, location, errorContext)) {
-          fieldPairs.push([name, text, encoding.allowReserved]);
+        for (const [name, text, joined] of serializeQueryPairs(styled, v, () => undefined, location, errorContext)) {
+          fieldPairs.push([name, text, encoding.allowReserved, joined]);
         }
       } else {
         for (const item of Array.isArray(v) ? v : [v]) {
@@ -1564,7 +1593,7 @@ export function buildHttpRequest(
 
   const allowPathSlashes = options.allowPathSlashes === true;
   let path = tool.metadata.path;
-  const queryPairs: Array<[key: string, value: string, allowReserved?: boolean]> = [];
+  const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
   // pairs are in queryPairs) or any other (its percent-encoded text)
   let formWholeQuery = false;
@@ -1658,7 +1687,7 @@ export function buildHttpRequest(
               );
             }
             const claim = nameClaimer(mapper, reserved.query);
-            for (const pair of formPairs(value, 'query', parameterForm(mapper, claim))) queryPairs.push([...pair]);
+            for (const pair of formPairs(value, 'query', parameterForm(mapper, claim))) queryPairs.push(pair);
             formWholeQuery = true;
           } else {
             // The serialized value IS the query string, percent-encoded
@@ -1667,8 +1696,8 @@ export function buildHttpRequest(
         } else if (mediaType !== undefined) {
           queryPairs.push([mapper.key, serializeContent(mapper.key, value, mediaType, 'query', parameterForm(mapper))]);
         } else {
-          for (const [k, v] of serializeQueryPairs(mapper, value, nameClaimer(mapper, reserved.query))) {
-            queryPairs.push([k, v, mapper.allowReserved]);
+          for (const [k, v, joined] of serializeQueryPairs(mapper, value, nameClaimer(mapper, reserved.query))) {
+            queryPairs.push([k, v, mapper.allowReserved, joined]);
           }
         }
         break;
@@ -1789,14 +1818,17 @@ export function buildHttpRequest(
     queryString = formWholeQuery
       ? // A form-urlencoded whole query: every pair (credentials included)
         // encoded per the media type, as in a form body (space as `+`)
-        formEncode(queryPairs, 'query')
+        formEncode(queryPairs, 'query', true)
       : // Names and values encoded here. A name is encoded in full, whatever
         // `allowReserved` says, which is about values: the brackets of a
         // deepObject name or of a name such as `ids[]` "MUST be
         // percent-encoded to comply with RFC3986" (OpenAPI 3.0.4 and 3.1.1
         // Appendix E.5, 3.2.0 E.6)
         queryPairs
-          .map(([k, v, allowReserved]) => `${percentEncode(k, k, 'query')}=${percentEncode(v, k, 'query', allowReserved)}`)
+          .map(([k, v, allowReserved, joined]) => {
+            const text = queryText(v, joined, (part) => percentEncode(part, k, 'query', allowReserved));
+            return `${percentEncode(k, k, 'query')}=${text}`;
+          })
           .join('&');
   }
 

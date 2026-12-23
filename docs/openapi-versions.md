@@ -1014,6 +1014,23 @@ buildHttpRequest(tool, { filter: { status: "active" }, ids: [1, 2] }).url; // `i
 
 What to check: a server decodes both to the same name, and `request.query` still has the decoded names. Tests, mocks, caches and request signatures that compare the URL as text need the encoded form.
 
+### The comma that joins a list in a query is raw
+
+A list in a query with `style: form` and `explode: false` is one value, joined with commas. The commas were percent-encoded with the rest of the value, so a server that splits before it decodes read one item, and nothing could tell them from a comma inside an item. They are now raw, as the style tables have them (`color=blue,black,brown`; OpenAPI 3.2.0 4.12.4: a delimiter "MUST NOT be percent-encoded"), and a comma inside an item is `%2C`. The same holds for an object (`o=a,1,b,2`), for `collectionFormat: csv` of a Swagger 2.0 query parameter, and for a list in a form-urlencoded whole query (`in: querystring`).
+
+```typescript
+buildHttpRequest(tool, { ids: ["a", "b"] }).url;
+// before: 'https://api.example.com/items?ids=a%2Cb'
+// after:  'https://api.example.com/items?ids=a,b'
+buildHttpRequest(tool, { ids: ["a,b", "c"] }).url;
+// before: 'https://api.example.com/items?ids=a%2Cb%2Cc'
+// after:  'https://api.example.com/items?ids=a%2Cb,c'
+```
+
+With `allowReserved: true` the joining comma was raw already, and a comma inside an item now is `%2C`. `spaceDelimited` and `pipeDelimited` keep `%20` and `%7C`, because a space and a `|` are not allowed in a query. Paths, headers, cookies and bodies are sent as before.
+
+What to check: a server that decodes the value and then splits it reads the same as before. Tests, mocks, caches and request signatures that compare the URL as text need the new form.
+
 ### 3.2 fields honoured in a document that declares 3.1
 
 Generation follows features, not the declared version, apart from which operations exist. A document declaring 3.0 or 3.1 that uses a 3.2 field now gets it read:
@@ -1593,8 +1610,8 @@ What the library does not do yet. These exist today and apply as stated; each is
 - A whole request body of `application/octet-stream` whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
 - In a document declaring OpenAPI 3.0, a tuple `items` (a list of schemas, the JSON Schema draft-04 form that 3.0 does not allow) and `additionalItems` are left as written in the tool's schema, with no diagnostic and no `validate()` warning, so the tool's JSON Schema 2020-12 schema is invalid there (Ajv's 2020 dialect refuses it: `items must be object,boolean`); the same happens in a 3.1 document that uses the draft-04 form instead of `prefixItems`. Only a Swagger 2.0 document is converted: its tuple `items` becomes `items: {}` and `additionalItems` is dropped (`SWAGGER_NOT_CONVERTED`).
 - Keywords beside a `$ref` inside a document the entry document references (another file or URL) are merged into the target by `$RefParser`, where a keyword beside the `$ref` replaces the target's. In the entry document they are read as the declared version says (see [`$ref` beside other keywords](#ref-beside-other-keywords)).
-- The delimiter of a non-exploded array is percent-encoded: `style: form` with `explode: false` is sent as `ids=1%2C2%2C3`, `pipeDelimited` as `ids=1%7C2%7C3` and `spaceDelimited` as `ids=1%202%203` in a query (`+` in a form). OpenAPI 3.2.1 says the delimiters are not percent-encoded; servers generally accept both. `allowReserved: true` keeps the comma raw (`ids=1,2,3`) but not `|`.
-- A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), as is `form` with `explode: false`: the specification gives no delimiter form for them.
+- In a form body the comma that joins a non-exploded array or object is percent-encoded (`ids=1%2C2%2C3`), where a query string has it raw (`ids=1,2,3`); a server that decodes the form reads the same text. `allowReserved: true` keeps it raw, but then a comma inside an item too.
+- A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), not joined with the delimiter of its style, as the specification's style table has it (`o=a%201%20b%202`, `o=a%7C1%7Cb%7C2`).
 - The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a form field, a `deepObject` or a query parameter is a `RequestBuildError`.
 - Only the `encoding` map of the media type is read. The OpenAPI 3.2 `prefixEncoding` and `itemEncoding`, and an Encoding Object's own nested `encoding` (for a multipart part that is itself multipart), are not.
 - Several files in one multipart field are a `RequestBuildError` when its Encoding Object has `style`, `explode` or `allowReserved`, which are for texts. Without an Encoding Object, or with one that has none of the three, each file is its own part.

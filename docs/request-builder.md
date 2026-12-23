@@ -125,7 +125,7 @@ Where it applies:
 
 | Destination | Effect of `allowReserved` |
 | --- | --- |
-| A query parameter (any style; each item of an array and each value of an object) | As in the table. With `explode: false` a comma inside an item stays raw and cannot be told from the delimiter |
+| A query parameter (any style; each item of an array and each value of an object) | As in the table, with one exception: in a value joined with commas (`style: form`, `explode: false`) a comma inside an item is `%2C`, so that it can be told from the commas that join the items (`p=a%2Cb,c`) |
 | A field of an `application/x-www-form-urlencoded` body, form whole query or form `content` parameter whose Encoding Object sets it | The same characters, with a space as `+` |
 | A `multipart/form-data` part | None: parts are not percent-encoded |
 | A path parameter | None: `?`, `#` and `%` are always encoded and a `/` is refused, or sent as `%2F` with `allowPathSlashes` ([Path values](#path-values)), so a value stays one path segment |
@@ -256,7 +256,7 @@ request.queryString; // '%7B%22q%22%3A%22a%20b%26c%22%2C%22limit%22%3A5%7D'
 
 An optional whole-query parameter that is absent adds nothing (no `?`). A value that serializes to an empty string (`''` as `text/plain`, an empty object as a form) gives a `url` without `?`; for a non-form media type `queryString` is then `''`.
 
-A form-urlencoded whole query applies the media type's Encoding Objects (`serialization.encoding`), field by field, as a form body does: `?ids=1%2C2` for `encoding: { ids: { style: "form", explode: false } }`. See [Encoding Objects](#encoding-objects).
+A form-urlencoded whole query applies the media type's Encoding Objects (`serialization.encoding`), field by field, as a form body does: `?ids=1,2` for `encoding: { ids: { style: "form", explode: false } }`. See [Encoding Objects](#encoding-objects).
 
 **Query credentials.** A security `apiKey` entry `in: query` is added to a form whole query as one more `name=value` pair, in mapper order. A JSON or other whole query has no pairs to add it to, so a credential value in the input is a `RequestBuildError`: send the credential in a header or a cookie. When the whole-query value is absent, the credential is sent as an ordinary pair. A form whole query may not name a pair after a credential either ([Names the input chooses](#names-the-input-chooses)). The generator warns about the JSON or other case before any call is made (`QUERYSTRING_WITH_QUERY_CREDENTIAL`, one per scheme).
 
@@ -295,7 +295,7 @@ This is correct for every other query (and for a form whole query), where `url` 
 
 ## Form serialization
 
-One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike. A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (each item a primitive), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
+One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike, but for the comma that joins a list, which is raw only in a query string ([Delimiters](#encoding-objects)). A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (each item a primitive), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
 
 Only the form serializers drop `null`. A JSON body keeps it (`{"a":"1","z":null}`), and a `multipart/form-data` part without an Encoding Object with a `null` value is still sent as the text `null`, as is a `null` item of a list there (a field with an Encoding Object leaves `null` out, like a form).
 
@@ -316,7 +316,7 @@ The `encoding` map of a form media type gives each field its own serialization. 
 | --- | --- | --- |
 | none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts `1`, `2` and `3`; `filter`: one part `{"a":1,"b":2}` with `Content-Type: application/json` |
 | `style: form` (exploded by default) | `ids=1&ids=2&ids=3`, `a=1&b=2` | `ids`: three parts; `a` and `b`: one part each |
-| `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
+| `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` (in a query: `ids=1,2,3`, `filter=a,1,b,2`) | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
 | `style: spaceDelimited` | `ids=1+2+3`; an object is comma-joined: `filter=a%2C1%2Cb%2C2` | `ids`: one part `1 2 3` |
 | `style: pipeDelimited` | `ids=1%7C2%7C3`; an object is comma-joined | `ids`: one part `1\|2\|3` |
 | `style: deepObject` | `filter%5Ba%5D=1&filter%5Bb%5D=2`; an array is `ids=1&ids=2&ids=3` | `filter[a]` and `filter[b]`: one part each |
@@ -327,7 +327,7 @@ The `encoding` map of a form media type gives each field its own serialization. 
 Each cell was produced by `buildHttpRequest`. More rules:
 
 - **`deepObject`** writes one pair per property with the bracket name `filter[a]`, whose brackets are percent-encoded in a form body and in a query (`filter%5Ba%5D`). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
-- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined (`filter=a,1,b,2`), as it is for a query parameter.
+- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In the query string (a query parameter or a form whole query) the comma that joins the items of a list, or the names and values of an object, is raw, and a comma inside one of them is `%2C`: `['a,b', 'c']` is `ids=a%2Cb,c`, which a server can split before it decodes. A space and a `|` are not allowed in a query, so these delimiters are always percent-encoded (`%20`, `%7C`) and cannot be told from the same character in an item. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined, with the commas percent-encoded in a query too (`filter=a%2C1%2Cb%2C2`).
 - **`allowReserved`** follows [the table above](#allowreserved) in a form body and form whole query; a multipart part is never percent-encoded.
 - **Names the input chooses.** The names `deepObject` brackets and an exploded object put on the wire come from the input, so they are checked against the other fields of the body, the query pairs of the tool and its credentials like any other ([Names the input chooses](#names-the-input-chooses)): an exploded `meta` object with a property `token` in a form that also has a `token` field is a `RequestBuildError`, in a form body, a form whole query and a multipart body alike.
 - **`null`** is left out of a field that has an Encoding Object, in a multipart body as in a form (a field without one keeps `null` as the text `null` in multipart). A `null` item of a list with an Encoding Object is a `RequestBuildError`, unless its `contentType` is JSON.

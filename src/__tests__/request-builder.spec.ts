@@ -127,7 +127,7 @@ describe('buildHttpRequest', () => {
     it('form + explode=false: comma-joins array items', () => {
       const result = buildHttpRequest(queryTool({ explode: false }), { id: '1', p: ['a', 'b'] });
 
-      expect(result.url).toContain('?p=a%2Cb');
+      expect(result.url).toContain('?p=a,b');
       expect(result.query['p']).toEqual(['a,b']);
     });
 
@@ -171,7 +171,7 @@ describe('buildHttpRequest', () => {
     it('form object + explode=false: single comma-joined pair', () => {
       const result = buildHttpRequest(queryTool({ explode: false }), { id: '1', p: { x: 1, y: 2 } });
 
-      expect(result.url).toContain('?p=x%2C1%2Cy%2C2');
+      expect(result.url).toContain('?p=x,1,y,2');
     });
 
     it('skips undefined object fields', () => {
@@ -210,6 +210,67 @@ describe('buildHttpRequest', () => {
 
       expect(result.url).toContain('p%5Bkeep%5D=1');
       expect(result.url).not.toContain('drop');
+    });
+
+    // "Reserved characters MUST NOT be percent-encoded when being used for reserved purposes such as ... `,` for
+    // delimiting non-exploded array and object values in RFC6570 expansions" (OpenAPI 3.2.0 4.12.4); "users must take
+    // care to first split values by delimiter before percent-decoding values that might contain the delimiter
+    // character" (Appendix C.2 of 3.0.4, 3.1.1 and 3.2.0). The style tables of all three versions write
+    // color=blue,black,brown and color=R,100,G,200,B,150, but color=blue%20black%20brown and color=blue%7Cblack%7Cbrown.
+    describe('the comma that joins a list or an object is raw, a comma in an item is not', () => {
+      const queryOf = (mapper: Partial<ParameterMapper>, p: unknown) =>
+        buildHttpRequest(queryTool(mapper), { id: '1', p }).url.replace('https://api.example.com/things/1?', '');
+      /** What a server reads that splits a value before it decodes the items, as Appendix C.2 asks */
+      const split = (query: string) => query.slice('p='.length).split(',').map(decodeURIComponent);
+      const ITEMS = ['a,b', 'c d', 'e|f', '', 'é&=#+', '%2C', 'g[h]'];
+
+      it.each([
+        ['form', ['blue', 'black', 'brown'], 'color=blue,black,brown'],
+        ['form', { R: 100, G: 200, B: 150 }, 'color=R,100,G,200,B,150'],
+        ['spaceDelimited', ['blue', 'black', 'brown'], 'color=blue%20black%20brown'],
+        ['pipeDelimited', ['blue', 'black', 'brown'], 'color=blue%7Cblack%7Cbrown'],
+      ])('writes the style table: %s, explode false, %j', (style, value, expected) => {
+        expect(queryOf({ key: 'color', style, explode: false }, value)).toBe(expected);
+      });
+
+      it('sends every item so that a server gets it back, whatever it contains', () => {
+        expect(queryOf({ explode: false }, ['a,b', 'c'])).toBe('p=a%2Cb,c');
+        expect(split(queryOf({ explode: false }, ITEMS))).toEqual(ITEMS);
+        // the names and the values of an object are items alike
+        expect(queryOf({ explode: false }, { 'x,y': 'a,b', z: 1 })).toBe('p=x%2Cy,a%2Cb,z,1');
+      });
+
+      it('with allowReserved too: a comma is raw only where it joins, the other reserved characters are kept', () => {
+        expect(queryOf({ explode: false, allowReserved: true }, ['a,b/c', 'd;e'])).toBe('p=a%2Cb/c,d;e');
+        expect(queryOf({ explode: false, allowReserved: true }, { 'k,1': 'v,1' })).toBe('p=k%2C1,v%2C1');
+        // a comma the caller encoded passes as it is, like every percent-encoded triple
+        expect(queryOf({ explode: false, allowReserved: true }, ['a%2Cb', 'c'])).toBe('p=a%2Cb,c');
+        // nothing is joined in an exploded list or a text
+        expect(queryOf({ allowReserved: true }, ['a,b', 'c'])).toBe('p=a,b&p=c');
+        expect(queryOf({ explode: false, allowReserved: true }, 'a,b')).toBe('p=a,b');
+      });
+
+      it('leaves alone what is not joined with commas by form', () => {
+        expect(queryOf({ explode: false }, ['a,b'])).toBe('p=a%2Cb');
+        expect(queryOf({ explode: false }, [])).toBe('https://api.example.com/things/1');
+        expect(queryOf({ explode: false }, 'a,b')).toBe('p=a%2Cb');
+        expect(queryOf({}, ['a,b', 'c'])).toBe('p=a%2Cb&p=c');
+        expect(queryOf({ style: 'pipeDelimited' }, ['a,b', 'c|d'])).toBe('p=a%2Cb%7Cc%7Cd');
+        expect(queryOf({ style: 'spaceDelimited' }, ['a,b', 'c d'])).toBe('p=a%2Cb%20c%20d');
+        // the known gap: these two styles have a delimiter of their own for an object
+        expect(queryOf({ style: 'spaceDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
+        expect(queryOf({ style: 'pipeDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
+      });
+
+      it('names the parameter for an item that is not well-formed text', () => {
+        const error = buildFailure(() => queryOf({ explode: false }, ['a', '\ud800']));
+        expect(error.context).toEqual({ param: 'p', location: 'query' });
+      });
+
+      it('joins 200,000 items', () => {
+        const many = Array.from({ length: 200_000 }, (_, i) => i);
+        expect(queryOf({ explode: false }, many)).toBe(`p=${many.join(',')}`);
+      });
     });
 
     // "The [, ], |, and space characters, which are used as delimiters for the deepObject, pipeDelimited, and
@@ -823,7 +884,7 @@ describe('serialization defaults and hardening', () => {
   it('deepObject top-level arrays honor an explicit explode=false', () => {
     const result = buildHttpRequest(queryTool({ style: 'deepObject', explode: false }), { id: '1', p: ['a', 'b'] });
 
-    expect(result.url).toContain('?p=a%2Cb');
+    expect(result.url).toContain('?p=a,b');
   });
 
   it('empty arrays with explode=false emit no pairs', () => {
@@ -1581,8 +1642,28 @@ describe('whole-query parameters (OpenAPI 3.2 in: querystring)', () => {
       ]);
 
       const built = buildHttpRequest(tool, { q: { id: 'x', list: ['a', 'b'], other: ['c', 'd'] } });
-      expect(built.url).toBe('https://example.com/foo?id=%22x%22&list=a%2Cb&other=c&other=d');
+      expect(built.url).toBe('https://example.com/foo?id=%22x%22&list=a,b&other=c&other=d');
       expect(built.query).toEqual({ id: ['"x"'], list: ['a,b'], other: ['c', 'd'] });
+    });
+
+    it('writes the comma that joins a list or an object raw, as a query parameter does, and one in an item encoded', () => {
+      const tool = (allowReserved?: boolean) =>
+        fooTool([
+          {
+            inputKey: 'q',
+            type: 'query',
+            key: 'q',
+            wholeQuery: true,
+            serialization: {
+              contentType: 'application/x-www-form-urlencoded',
+              encoding: { list: { explode: false, allowReserved }, o: { explode: false }, pipes: { style: 'pipeDelimited' } },
+            },
+          },
+        ]);
+      const q = { list: ['a,b/', 'c d'], o: { k: 'x,y' }, pipes: ['1', '2'], text: 'm,n' };
+
+      expect(buildHttpRequest(tool(), { q }).url).toBe('https://example.com/foo?list=a%2Cb%2F,c+d&o=k,x%2Cy&pipes=1%7C2&text=m%2Cn');
+      expect(buildHttpRequest(tool(true), { q }).url).toBe('https://example.com/foo?list=a%2Cb/,c+d&o=k,x%2Cy&pipes=1%7C2&text=m%2Cn');
     });
 
     it('serializes a large object without recursion or argument spreading', () => {
@@ -2297,7 +2378,7 @@ describe('names the input chooses cannot take a name the tool reserves', () => {
       const call = (mapper: Partial<ParameterMapper>, o: unknown) =>
         buildHttpRequest(fooTool([{ ...explodedQuery, ...mapper }, credential('query', 'api_key')]), { o }).url;
 
-      expect(call({ explode: false }, { api_key: 'x' })).toBe('https://example.com/foo?o=api_key%2Cx');
+      expect(call({ explode: false }, { api_key: 'x' })).toBe('https://example.com/foo?o=api_key,x');
       expect(call({ style: 'deepObject' }, { api_key: 'x' })).toBe('https://example.com/foo?o%5Bapi_key%5D=x');
       expect(call({}, ['api_key'])).toBe('https://example.com/foo?o=api_key');
       expect(call({}, { o: 1, other: 2 })).toBe('https://example.com/foo?o=1&other=2');
@@ -2745,7 +2826,7 @@ describe('form fields follow their Encoding Object', () => {
   // (the 3.0.4 table agrees on every cell used here). Each row: the cell as the specification writes it, then the
   // bytes the builder sends in a form body (WHATWG form encoding: `+` for a space, `,` written `%2C`), which decode
   // to the same pairs. A form field with an Encoding Object is serialized like a query parameter with that
-  // style/explode (one serializer), so the query parameter gets the same pairs.
+  // style/explode (one serializer), so the query parameter gets the same pairs (its joining comma is written raw).
   const VALUES = { string: 'blue', array: ['blue', 'black', 'brown'], object: { R: 100, G: 200, B: 150 } };
   type Kind = keyof typeof VALUES;
   const STYLE_EXAMPLES: Array<[style: string, explode: boolean | undefined, kind: Kind, spec: string, sent: string]> = [
@@ -2778,8 +2859,7 @@ describe('form fields follow their Encoding Object', () => {
       expect(pairsOf(built.url.split('?')[1])).toEqual(pairsOf(spec));
     });
 
-    // KNOWN GAP, shared with query parameters (one serializer, whose output for them predates this change and is
-    // kept byte for byte): a spaceDelimited or pipeDelimited OBJECT is written comma-separated, not with the
+    // KNOWN GAP, shared with query parameters (one serializer): a spaceDelimited or pipeDelimited OBJECT is written comma-separated, not with the
     // style's delimiter as the table gives it. Each row is expected to fail until the serializer is changed.
     it.failing.each([
       ['spaceDelimited', 'color=R%20100%20G%20200%20B%20150'],
