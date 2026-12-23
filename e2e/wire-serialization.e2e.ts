@@ -140,8 +140,23 @@ describe('story: serialization on the wire', () => {
   });
 
   it('encodes path parameters exactly once', async () => {
-    const captured = await send('uploadFile', { fileId: 'a b/c', file: new Uint8Array([1]) });
-    expect(captured.url.split('?')[0]).toBe('/files/a%20b%2Fc');
+    const captured = await send('uploadFile', { fileId: 'a b:c', file: new Uint8Array([1]) });
+    expect(captured.url.split('?')[0]).toBe('/files/a%20b%3Ac');
+  });
+
+  it('sends nothing for a path value with a slash, and %2F with allowPathSlashes', async () => {
+    const upload = byName.get('uploadFile')!;
+    for (const fileId of ['docs/a b', 'docs\\a b']) {
+      expect(() => buildHttpRequest(upload, { fileId }, { baseUrl })).toThrow(RequestBuildError);
+    }
+    for (const fileId of ['docs/../a', 'docs//a', 'docs\\a b']) {
+      expect(() => buildHttpRequest(upload, { fileId }, { baseUrl, allowPathSlashes: true })).toThrow(RequestBuildError);
+    }
+    expect(loopback.requests).toHaveLength(0);
+
+    const response = await sendBuiltRequest(buildHttpRequest(upload, { fileId: 'docs/a b' }, { baseUrl, allowPathSlashes: true }));
+    expect(response.status).toBe(200);
+    expect(loopback.requests.map(({ url }) => url)).toEqual(['/files/docs%2Fa%20b']);
   });
 
   it('uploads multipart bodies with exact binary bytes and an undici boundary', async () => {
@@ -331,9 +346,10 @@ describe('story: OpenAPI 3.2 parameter serialization on the wire', () => {
       ['page', '2'],
     ]);
 
-    // a path value stays percent-encoded whatever allowReserved says (path templating forbids unescaped / ? #)
+    // a path value stays percent-encoded whatever allowReserved says (path templating forbids unescaped / ? #), and
+    // holds a `/` only with allowPathSlashes
     const file = tool('/files/{id}', [{ inputKey: 'id', type: 'path', key: 'id', required: true, allowReserved: true }]);
-    const path = await send(buildHttpRequest(file, { id: 'a/b?c#d%e' }, { baseUrl }));
+    const path = await send(buildHttpRequest(file, { id: 'a/b?c#d%e' }, { baseUrl, allowPathSlashes: true }));
     expect(`${path.method} ${path.url}`).toBe('GET /files/a%2Fb%3Fc%23d%25e');
   });
 

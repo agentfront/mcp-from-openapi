@@ -295,6 +295,12 @@ This is useful when callers provide auth values directly (e.g., in testing or wh
 
 ---
 
+## Input values in the request path
+
+`buildHttpRequest` keeps the value of a path parameter in the one segment its template gives it: a value that is empty, `.` or `..`, or that contains `/` or `\`, is a `RequestBuildError` and no request is built. For an API whose ids contain a slash, `allowPathSlashes: true` sends it as `%2F`; set it only for the tools that need it. See [Request Builder](./request-builder.md#path-values). If you build requests yourself from the mapper, make the same check.
+
+---
+
 ## Identifying Security Mappers
 
 Security mapper entries have a `security` field:

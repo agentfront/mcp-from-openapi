@@ -268,6 +268,11 @@ Build a ready-to-send HTTP request from a tool and its input values — the full
 ```typescript
 buildHttpRequest(tool: McpOpenAPITool, input: Record<string, unknown>, options?: BuildHttpRequestOptions): BuiltHttpRequest
 
+interface BuildHttpRequestOptions {
+  baseUrl?: string; // overrides metadata.servers[0].url; empty (relative request) or http(s)
+  allowPathSlashes?: boolean; // default false: a path value with a `/` is refused; true sends it as %2F
+}
+
 interface BuiltHttpRequest {
   url: string; // base + expanded path + encoded query; authoritative: send this
   method: string; // standard methods upper-case; additionalOperations methods as written

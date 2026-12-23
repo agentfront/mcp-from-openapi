@@ -45,7 +45,7 @@ await fetch(request.url, {
 | `requiredBody`  | A required flattened body is sent empty (`{}`, or an empty form) when the input gives none of its properties                     |
 | Security        | Values applied only when present in `input`, and only a string, number or boolean; `bearer`/`basic` get prefixes, structured schemes (digest) pass through verbatim |
 | Methods         | A standard method is sent upper-case (`GET`, `QUERY`); an OpenAPI 3.2 `additionalOperations` method is sent exactly as written in the document (`LINK`, `M-SEARCH`) because HTTP methods are case-sensitive. The method must be an RFC 9110 token, and `CONNECT` is refused                                    |
-| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template (`.`, `..` and empty values are refused), http(s)-only base URLs, unresolved path/server-template detection |
+| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template (`.`, `..`, empty values and values with a `/` or `\` are refused, see [Path values](#path-values)), http(s)-only base URLs, unresolved path/server-template detection |
 
 ## Result shape
 
@@ -73,6 +73,25 @@ Things to know:
 ## Server URLs
 
 The tool's first server URL is used as the base, with `{variable}` templates substituted from their spec-declared defaults. Templates without defaults throw a `RequestBuildError` — pass an explicit `baseUrl` in that case (it always wins over the spec's servers).
+
+## Path values
+
+A path parameter's value fills one segment of the path, so it cannot contain `/` or `\`. This holds for every style, for each item of an array, for the property names and values of an object, and for the text of a parameter defined with `content`. Such a value is a `RequestBuildError` that names the parameter. An empty value, `.` and `..` are refused too.
+
+For an API whose ids contain a slash (`group/project`, `@scope/name`), set `allowPathSlashes`, which sends it as `%2F`:
+
+```typescript
+// a tool for GET /projects/{id}
+buildHttpRequest(tool, { id: "group/project" }); // RequestBuildError
+buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url;
+// 'https://api.example.com/projects/group%2Fproject'
+```
+
+- A `\` is still refused, and so is a value with an empty, `.` or `..` segment when it is split at `/` (`a//b`, `/a`, `../a`), also written with `%2e` (`a/%2e%2e`, `%2e%2e`). Each item, property name and property value is checked on its own; one that is empty is sent as before.
+- The option applies to every path parameter of the call, so pass it only for the tools that need it.
+- JSON text writes `"`, `\` and control characters inside a string with a `\`, so a path parameter with `content: application/json` cannot carry them. It cannot carry a URL such as `https://host/x` either, because `//` holds an empty segment.
+
+The base URL, the literal segments of the path template, and query, header, cookie and body values are not affected.
 
 ## Explode defaults
 
@@ -109,7 +128,7 @@ Where it applies:
 | A query parameter (any style; each item of an array and each value of an object) | As in the table. With `explode: false` a comma inside an item stays raw and cannot be told from the delimiter |
 | A field of an `application/x-www-form-urlencoded` body, form whole query or form `content` parameter whose Encoding Object sets it | The same characters, with a space as `+` |
 | A `multipart/form-data` part | None: parts are not percent-encoded |
-| A path parameter | None: `/`, `?`, `#` and `%` are always encoded, so a value stays one path segment |
+| A path parameter | None: `?`, `#` and `%` are always encoded and a `/` is refused, or sent as `%2F` with `allowPathSlashes` ([Path values](#path-values)), so a value stays one path segment |
 | A header or a cookie parameter | None: the mapper keeps the flag, the builder does not read it |
 | A parameter defined with `content`, a non-form whole query | None: OpenAPI says it does not apply, and the mapper entry has no `allowReserved` |
 
@@ -136,7 +155,7 @@ Each of these cases, and three more, records an `INVALID_PARAMETER_CONTENT` warn
 
 | Location | What is sent |
 | --- | --- |
-| `path` | The text, percent-encoded, in place of `{name}` |
+| `path` | The text, percent-encoded, in place of `{name}`. It cannot contain `/` or `\` ([Path values](#path-values)) |
 | `query` | One `name=value` pair with the text percent-encoded; `query[name]` holds the unencoded text |
 | `header` | The text unchanged (no percent-encoding), which must be a valid header value ([Header and cookie values](#header-and-cookie-values)). JSON text is written in ASCII: every character from U+007F up becomes `\uXXXX`, so JSON is always sendable |
 | `cookie` | The text unchanged, which must hold only RFC 6265 cookie-octets. JSON strings and objects are refused (they contain `"`), and so is any text with whitespace, a comma, `;`, `\` or a non-ASCII character. A JSON number or boolean passes. The generator warns about a JSON cookie whose schema allows a string, object or array (`COOKIE_CONTENT_NOT_SENDABLE`) |
@@ -531,6 +550,7 @@ All failures throw `RequestBuildError` (with a `context` object): missing requir
 - **`CONNECT`**, in any case: it opens a tunnel instead of sending a request, so the builder never sends it. The generator already ignores a `CONNECT` operation (`REFUSED_METHOD`); this guards tools built by hand.
 - **An unknown mapper `type`** (anything but `path`, `query`, `header`, `cookie`, `body`), checked before the entry's value is read, so an entry without a value is rejected too. `context` holds `param`, `inputKey` and `location`.
 - **A security entry whose `type` is `body` or `path`**: credentials go in a header, the query string or a cookie.
+- **A path value that is not one segment**: one with a `/` (unless `allowPathSlashes` is set) or a `\`, or, with `allowPathSlashes`, one with an empty, `.` or `..` segment (also written with `%2e`). The message names the parameter, not the value; `context` holds `param`, `inputKey` and `location`. See [Path values](#path-values).
 - **A whole-query entry that is not allowed** (checked first, whatever the input): `wholeQuery` on an entry that is not a non-security `query` entry, a second whole-query entry, one without a media type, or a whole-query entry next to another non-security `query` entry. `context` holds `param`, `inputKey` and `location` (`conflictsWith` for the last).
 - **A missing or invalid media type**: a whole-query entry whose `serialization.contentType` is missing or is not a non-empty string (reported whatever the input holds), or a `content` entry whose `serialization.contentType` is not a non-empty string (reported when its value is given). `context` holds `param`, `inputKey` and `location`.
 - **A value its media type cannot carry**: an `application/x-www-form-urlencoded` parameter that is not an object, or any other media type given something that is not a string, number, boolean or bigint (`context.contentType` holds the media type); an array item in a form that is not a primitive.
