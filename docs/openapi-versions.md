@@ -986,7 +986,21 @@ What to check:
 - **An empty list has no part**; before, it was a part with the text `[]`.
 - **A list with an object or a list in it makes the body a `Blob`** instead of a `FormData`, with its boundary in `request.headers['content-type']`, because `FormData` cannot write the `Content-Type` of such a part.
 
-A field with an Encoding Object, a field that is no list, and a document converted from Swagger 2.0 (whose array fields always get an Encoding Object) are sent as before.
+A field with an Encoding Object and a document converted from Swagger 2.0 (whose array fields always get an Encoding Object) are sent as before.
+
+### An object in a multipart body is a JSON part
+
+The part of an object in a `multipart/form-data` body whose field has no Encoding Object had no `Content-Type`, so a server read it as text. It now has `Content-Type: application/json`, the default OpenAPI gives an object (the Encoding Object's `contentType` table in 3.0.4, 3.1.1 and 3.2.0). The text of the part is the same.
+
+```typescript
+// a multipart body with the fields `meta` and `file`, and no `encoding`
+buildHttpRequest(tool, { meta: { title: "Q3" }, file });
+// before: a FormData, meta = '{"title":"Q3"}' without a Content-Type
+// after:  a Blob the builder wrote, meta = '{"title":"Q3"}' with Content-Type: application/json,
+//         and headers['content-type'] = 'multipart/form-data; boundary=mcp-from-openapi-<random>'
+```
+
+What to check: the body is a `Blob` instead of a `FormData`, as for every part with a `Content-Type`, so send `request.headers['content-type']`. For a server that takes only a text part, pass `JSON.stringify(meta)` as the value, and write `type: string` in the document.
 
 ### 3.2 fields honoured in a document that declares 3.1
 
@@ -1572,7 +1586,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 - The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a form field, a `deepObject` or a query parameter is a `RequestBuildError`.
 - Only the `encoding` map of the media type is read. The OpenAPI 3.2 `prefixEncoding` and `itemEncoding`, and an Encoding Object's own nested `encoding` (for a multipart part that is itself multipart), are not.
 - Several files in one multipart field are a `RequestBuildError` when its Encoding Object has `style`, `explode` or `allowReserved`, which are for texts. Without an Encoding Object, or with one that has none of the three, each file is its own part.
-- Two default media types of a multipart part are not written: `application/json` for an object that is not in a list, when its field has no Encoding Object, and `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes them.
+- One default media type of a multipart part is not written: `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes it.
 - An Encoding Object `headers` entry is sent in a multipart part only when its `schema` fixes one value (`const`, or an `enum` of one member): a Header Object has no value of its own and the input has no place for one.
 - A document with no retrieval URI (`fromJSON` or `fromYAML` without `documentUri`) resolves a relative external `$ref` against an absolute `$self` when it has one, and otherwise against the process working directory. With a retrieval URI (`fromURL`, `fromFile`, `documentUri`) it resolves against that, whatever `$self` says.
 - A local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded (`#/components/schemas/My%20Pet` finds nothing), and a pointer that leads nowhere becomes `{}` without an error. Only a reference that names the document by its URI is decoded and checked (rule `missing-target`).

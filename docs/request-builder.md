@@ -314,7 +314,7 @@ The `encoding` map of a form media type gives each field its own serialization. 
 
 | Encoding of `ids: [1, 2, 3]` and `filter: { a: 1, b: 2 }` | `application/x-www-form-urlencoded` body | `multipart/form-data` parts |
 | --- | --- | --- |
-| none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts `1`, `2` and `3`; `filter`: one part `{"a":1,"b":2}` (JSON text, no `Content-Type`) |
+| none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts `1`, `2` and `3`; `filter`: one part `{"a":1,"b":2}` with `Content-Type: application/json` |
 | `style: form` (exploded by default) | `ids=1&ids=2&ids=3`, `a=1&b=2` | `ids`: three parts; `a` and `b`: one part each |
 | `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
 | `style: spaceDelimited` | `ids=1+2+3`; an object is comma-joined: `filter=a%2C1%2Cb%2C2` | `ids`: one part `1 2 3` |
@@ -381,10 +381,10 @@ buildHttpRequest(tool, { ids: [1, 2, 3], metadata: { plan: "pro" }, next: "/orde
 
 A `multipart/form-data` field follows its Encoding Object the same way, and a body with parts that need a header is written by the builder:
 
-- **A field without an Encoding Object**: a `Blob` or `Uint8Array` is a file part, an object one part holding its JSON text, any other value its string form.
+- **A field without an Encoding Object**: a `Blob` or `Uint8Array` is a file part, an object one part holding its JSON text with `Content-Type: application/json`, any other value its string form.
 - **A list** is one part per item, all with the name of the field, unless its Encoding Object joins the items (`explode: false`, or a style such as `pipeDelimited`). Without an Encoding Object each item is sent by what it is: a file as a file part, an object or a list inside the list as a JSON part with `Content-Type: application/json`, any other item as its string form. An empty list has no part, so the API sees no difference from a field that is not given.
 - **A file part** (a `Blob`, a `File` or bytes) keeps its own type; one that has none takes the `contentType` of its Encoding Object. `contentType` may list several media types (`image/png, image/jpeg`): the first is used. A range such as `image/*` names no one type, so it writes no `Content-Type` and a file part keeps its own.
-- **Part `Content-Type`.** A field with a `contentType` (and no style) writes it on each of its parts. An object (or an object item of an array) with an Encoding Object and no `contentType` gets `Content-Type: application/json`; a primitive gets none (`text/plain` is the multipart default), so an array of primitives is one part per item without a `Content-Type`.
+- **Part `Content-Type`.** A field with a `contentType` (and no style) writes it on each of its parts. Without one, with or without an Encoding Object, an object (or an object item of an array) gets `Content-Type: application/json`, its default in OpenAPI; a primitive gets none (`text/plain` is the multipart default), so an array of primitives is one part per item without a `Content-Type`.
 - **Part `headers`.** A header of the Encoding Object is sent only when its `schema` fixes exactly one value (`const`, or an `enum` with one member that is a string, number or boolean): a Header Object describes a header without giving its value, and the input has no place for one, so a header whose value is open is left out. `Content-Type` and `Content-Disposition` are ignored there (the first has its own field, the second is the builder's). The name and value are checked like any header (RFC 7230 token, no CR or LF, sendable characters). RFC 7578 tells receivers to ignore part headers other than those three; the builder sends the ones the document asks for all the same.
 - **The body.** When any part has a `Content-Type` of its own or a header, `FormData` cannot write it, so the builder writes the body: `request.body` is a `Blob`, `request.headers['content-type']` is `multipart/form-data; boundary=mcp-from-openapi-<random>` and `contentType` still says `multipart/form-data`. Otherwise the body is `FormData` and `content-type` is left for your HTTP client, as before.
 

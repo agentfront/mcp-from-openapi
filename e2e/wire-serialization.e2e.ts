@@ -1635,14 +1635,40 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
       ['tuple', '{"u":1}', 'application/json'],
     ]);
 
-    // the other branch of each schema is no list, so it is one part as before
+    // the other branch of each schema is no list, so it is one part, an object with the default Content-Type of one
     const single = await send(tool, { either: 'e', any: { a: 1 }, maybe: null });
     expect(await readParts(single)).toEqual([
       ['either', 'e', undefined],
-      ['any', '{"a":1}', undefined],
+      ['any', '{"a":1}', 'application/json'],
       ['maybe', 'null', undefined],
     ]);
   });
+
+  it.each(['3.0.4', '3.1.1', '3.2.0'])(
+    'sends an object without an Encoding Object as a part with Content-Type: application/json, its default (OpenAPI %s)',
+    async (openapi) => {
+      const tool = await uploadTool(openapi, {
+        type: 'object',
+        properties: {
+          title: string,
+          meta: { type: 'object', properties: { city: string, tags: { type: 'array', items: string } } },
+          file: openapi === '3.0.4' ? { type: 'string', format: 'binary' } : {},
+        },
+      });
+
+      const wire = await send(tool, {
+        title: 'T',
+        meta: { city: 'Paris', tags: ['x'] },
+        file: new File(['one'], 'one.txt', { type: 'text/csv' }),
+      });
+
+      expect(await readParts(wire)).toEqual([
+        ['title', 'T', undefined],
+        ['meta', '{"city":"Paris","tags":["x"]}', 'application/json'],
+        ['file', '<one.txt text/csv one>', 'text/csv'],
+      ]);
+    },
+  );
 
   it('sends a list under a property the document does not name one part per item too (additionalProperties)', async () => {
     const tool = await uploadTool('3.1.1', {

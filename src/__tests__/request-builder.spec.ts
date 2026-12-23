@@ -3122,21 +3122,78 @@ describe('form fields follow their Encoding Object', () => {
   });
 
   describe('multipart/form-data', () => {
-    it('keeps a field without an Encoding Object that is no list as it was: an object is ONE part of JSON text, null the text null', () => {
-      const built = build([field('text', MULTIPART), field('meta', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
+    it('writes a text, a number, null (as the text null) and a file without an Encoding Object as FormData, which sets the boundary', () => {
+      const built = build([field('text', MULTIPART), field('count', MULTIPART), field('n', MULTIPART), field('file', MULTIPART)], {
         text: 'a',
-        meta: { a: 1 },
+        count: 2,
         n: null,
         file: new Uint8Array([1]),
       });
 
       expect(entriesOf(built.body)).toEqual([
         ['text', 'a'],
-        ['meta', '{"a":1}'],
+        ['count', '2'],
         ['n', 'null'],
         ['file', '<>'],
       ]);
       expect(built.headers['content-type']).toBeUndefined();
+    });
+
+    // The default Content-Type of an object is application/json (the tables of 3.0.4 4.7.15.1.1, 3.1.1 4.8.15.1.1 and
+    // 3.2.0 4.15.1.1), and a field without an Encoding Object gets the defaults (3.0.4 4.7.14.1, 3.1.1 4.8.14.1,
+    // 3.2.0 4.14.1).
+    describe('an object without an Encoding Object: one JSON part', () => {
+      it('is one part of JSON text with Content-Type: application/json, so the builder writes the body', async () => {
+        const built = build([field('text', MULTIPART), field('meta', MULTIPART), field('file', MULTIPART)], {
+          text: 'a',
+          meta: { title: 'Q3', tags: ['x', { y: null }], none: undefined },
+          file: new File(['f'], 'f.txt', { type: 'text/plain' }),
+        });
+
+        expect(await writtenText(built)).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="text"\r\n\r\na\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="meta"\r\nContent-Type: application/json\r\n\r\n' +
+            '{"title":"Q3","tags":["x",{"y":null}]}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="file"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nf\r\n' +
+            '--BOUNDARY--\r\n',
+        );
+        expect(await parsed(built)).toEqual([
+          ['text', 'a'],
+          ['meta', '{"title":"Q3","tags":["x",{"y":null}]}'],
+          ['file', '<text/plain>'],
+        ]);
+        expect(built.contentType).toBe(MULTIPART);
+      });
+
+      it.each([
+        ['an object', { a: 1 }],
+        ['an empty object', {}],
+        ['a nested object', { a: { b: [1, 2] } }],
+      ])('sends %s as with an empty Encoding Object, which is the same thing', async (_label, value) => {
+        const without = await writtenText(build([field('m', MULTIPART)], { m: value }));
+
+        expect(without).toBe(await writtenText(build([field('m', MULTIPART, {})], { m: value })));
+        expect(without).toContain('Content-Type: application/json\r\n');
+      });
+
+      it('is the same part under a property of a whole body, declared or not', async () => {
+        const tool = formTool([{ inputKey: 'body', type: 'body', key: 'body', wholeBody: true, serialization: { contentType: MULTIPART } }]);
+
+        expect(await writtenText(buildHttpRequest(tool, { body: { m: { a: 1 }, t: 'x' } }))).toBe(
+          '--BOUNDARY\r\nContent-Disposition: form-data; name="m"\r\nContent-Type: application/json\r\n\r\n{"a":1}\r\n' +
+            '--BOUNDARY\r\nContent-Disposition: form-data; name="t"\r\n\r\nx\r\n--BOUNDARY--\r\n',
+        );
+      });
+
+      it('leaves the content type of a field with an Encoding Object to that', async () => {
+        const typed = await writtenText(build([field('m', MULTIPART, { contentType: 'application/ld+json' })], { m: { a: 1 } }));
+        expect(typed.match(/Content-Type: .+/g)).toEqual(['Content-Type: application/ld+json']);
+
+        // a style sends an object as pairs, which have no Content-Type
+        const styled = build([field('m', MULTIPART, { style: 'deepObject' })], { m: { a: 1 } });
+        expect(entriesOf(styled.body)).toEqual([['m[a]', '1']]);
+        expect(styled.headers['content-type']).toBeUndefined();
+      });
     });
 
     it.each(STYLE_EXAMPLES)(
