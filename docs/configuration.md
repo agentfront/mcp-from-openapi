@@ -245,7 +245,7 @@ When set to a **string array**, only the named schemes appear in the `inputSchem
 
 When `true` (default), the output schema is an `anyOf` union of all response status codes (`anyOf`, as a result can match more than one response). Each variant includes an `x-status-code` annotation.
 
-When `false`, only the single preferred response is used. It is the first of these that finds a response with a schema:
+When `false`, only the single preferred response is used. It is the first of these that finds a response with a schema (a success response without one counts as accepting any value, and gives no `outputSchema`):
 
 1. an explicit status code in `preferredStatusCodes`, in its order;
 2. any explicit 2xx code;

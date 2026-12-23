@@ -8,6 +8,7 @@
 import { OpenAPIToolGenerator, SecurityResolver, buildHttpRequest, createSecurityContext } from '../src';
 import type { McpOpenAPITool } from '../src';
 import { createLoopbackServer, type LoopbackHandler } from '../src/__tests__/helpers/loopback';
+import { accepts } from './helpers/ajv';
 import { loadFixture } from './helpers/fixtures';
 import { sendBuiltRequest } from './helpers/http';
 import { startMcpPair, type McpPair } from './helpers/mcp';
@@ -111,5 +112,53 @@ describe('story: spec → running MCP server', () => {
 
     const result = await pair.client.callTool({ name: 'getPetById', arguments: { petId: 999 } });
     expect(result.isError).toBe(true);
+  });
+});
+
+/**
+ * An API that documents its errors and leaves the schema of its success open,
+ * as OpenAPI allows. Each real answer is checked against the output schema of
+ * its tool, as an MCP client checks structured content.
+ */
+describe('story: a success response without a schema', () => {
+  const problem = {
+    description: 'Problem',
+    content: { 'application/json': { schema: { type: 'object', required: ['title'], properties: { title: { type: 'string' } } } } },
+  };
+  let answer: { status: number; body?: unknown };
+  const loopback = createLoopbackServer(() => (_req, res) => {
+    res.writeHead(answer.status, { 'content-type': 'application/json' });
+    res.end(answer.body === undefined ? undefined : JSON.stringify(answer.body));
+  });
+  let baseUrl: string;
+  beforeAll(async () => {
+    baseUrl = await loopback.listen();
+  });
+  afterAll(() => loopback.close());
+
+  it.each(['3.0.4', '3.1.1', '3.2.0'])('describes every answer the API gives, not only the errors (OpenAPI %s)', async (openapi) => {
+    const responses = { '200': { description: 'Any JSON', content: { 'application/json': {} } }, '204': { description: 'Nothing' }, '404': problem };
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi,
+      info: { title: 'Open', version: '1' },
+      paths: { '/state': { get: { operationId: 'state', responses } } },
+    });
+    const [tool] = await generator.generateTools();
+
+    expect(tool.metadata.responseStatusCodes).toEqual([200, 204, 404]);
+    for (const given of [
+      { status: 200, body: { counts: [1, 2] } },
+      { status: 200, body: ['a'] },
+      { status: 200, body: 'text' },
+      { status: 404, body: { title: 'Gone' } },
+      { status: 204 },
+    ]) {
+      answer = given;
+      const response = await sendBuiltRequest(buildHttpRequest(tool, {}, { baseUrl }));
+      const text = await response.text();
+
+      expect(response.status).toBe(given.status);
+      expect({ given, accepted: accepts(tool.outputSchema, text === '' ? null : JSON.parse(text)) }).toEqual({ given, accepted: true });
+    }
   });
 });

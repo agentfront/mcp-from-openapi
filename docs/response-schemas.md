@@ -93,7 +93,7 @@ const tools = await generator.generateTools({
 });
 ```
 
-The preferred response is selected from `preferredStatusCodes` (default `[200, 201, 204, 202, 203, 206]`), by the first of these rules that finds a response with a schema.
+The preferred response is selected from `preferredStatusCodes` (default `[200, 201, 204, 202, 203, 206]`), by the first of these rules that finds a response with a schema. A success response without a schema counts as one that accepts any value ([below](#a-success-response-without-a-schema)): when it is the preferred one, the tool has no `outputSchema`.
 
 ### Selection Priority
 
@@ -162,6 +162,41 @@ responses:
 
 ---
 
+## A Success Response Without a Schema
+
+OpenAPI does not require a `schema`: `application/json: {}` is any JSON value, and `image/png: {}` is a binary response. A success response (a `2xx` code or the `2XX` range) whose selected media type has no schema accepts any value. Beside other responses it is a variant without constraints, so the output schema does not describe only the errors:
+
+```yaml
+responses:
+  '200':
+    description: The state
+    content:
+      application/json: {}
+  '404':
+    description: Not found
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            error:
+              type: string
+```
+
+```typescript
+tool.outputSchema.anyOf;
+// [
+//   { description: "The state", "x-status-code": 200, "x-content-type": "application/json" },
+//   { type: "object", properties: { error: ... }, description: "Not found", "x-status-code": 404, ... }
+// ]
+```
+
+- **When nothing else is described** the tool has no `outputSchema`: a single success response like that, or several, or the preferred one with `includeAllResponses: false`. A `default` response is not used in its place, since the operation has a numbered one.
+- **An error response without a schema** is left out, as is a `default` one: its variant would accept every success too.
+- **A media type with only `itemSchema`** is a stream, not a response without a schema ([Streaming Responses](#streaming-responses)), and a media type left as an unresolved `$ref` (`dereference: false`) is left out, since it may have a schema.
+
+---
+
 ## Default Response
 
 The `default` response is used as a fallback only when no other status codes are defined:
@@ -176,7 +211,7 @@ responses:
           type: object
 ```
 
-If any numbered status code exists, `default` is ignored.
+`default` is ignored when any numbered status code gives an output schema or is a [success response without a schema](#a-success-response-without-a-schema).
 
 ---
 

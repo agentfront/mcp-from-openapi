@@ -1309,6 +1309,24 @@ What to check:
 - **`metadata.responseStatusCodes` no longer holds `2`, `4` and so on** for range keys; read `metadata.responseStatusRanges`.
 - **The tool a range key selects can change** for `includeAllResponses: false` and for streams, as the table shows.
 
+### A success response without a schema accepts any value
+
+A success response (a `2xx` code or `2XX`) whose media type has no `schema`, such as `application/json: {}` or `image/png: {}`, was left out of the output schema. Beside an error response with a schema, the output schema then described only the error, and a client that checks structured content refused the right answer. It is now a variant that accepts any value.
+
+```typescript
+// 200: { application/json: {} } and 404 with a schema { type: 'object', properties: { error } }
+tool.outputSchema;
+// before: { type: 'object', properties: { error }, 'x-status-code': 404, ... }
+// after:  { anyOf: [{ 'x-status-code': 200, ... }, { type: 'object', properties: { error }, 'x-status-code': 404, ... }], ... }
+tool.metadata.responseStatusCodes; // before: [404]   after: [200, 404]
+```
+
+What to check:
+
+- **A tool that had the schema of another response as its `outputSchema`** (an error's, `null`, that of a `201`) has an `anyOf` now, or none: with `includeAllResponses: false`, when the success response without a schema is the preferred one, and when the schema was that of `default`.
+- **A tool made from an Arazzo workflow** changes the same way: an output read from the body of such a step (`$response.body#/id`) had the type the error's schema gave it, and is unconstrained now.
+- **A tool without an `outputSchema`** still has none, an error response without a schema is still left out, and a media type with only `itemSchema` is still a stream (`metadata.responseStream`).
+
 ### Swagger constructs honoured in OpenAPI 3 documents
 
 `x-nullable`, `type: file` and a string `discriminator` are read by `toJsonSchema` in every version (see [Swagger constructs in any document](#swagger-constructs-in-any-document)). A 3.0 or 3.1 document that carries them (a converter's output often does) used to keep them verbatim, which is not valid JSON Schema:
@@ -1540,7 +1558,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 
 **Every version**
 
-- A preferred media type that has no schema hides a sibling media type that does: `application/json: {}` next to a `text/plain` schema produces no output schema.
+- In a response, a preferred media type that has no schema hides a sibling media type that does: with `application/json: {}` next to a `text/plain` schema, a success response accepts any value ([A success response without a schema](./response-schemas.md#a-success-response-without-a-schema)) and an error response gives no output schema.
 - A multipart part is marked as a file (`serialization.binary: true` on its mapper entry) for `format: binary` and for a schema with `contentMediaType` and no `type`, but not for the bare OpenAPI 3.1+ spelling of a binary part (`{}`, or a schema with only a `description`), nor for `type: string` with `contentMediaType` (read as an embedded string payload, not a file). With a `Blob` the request is the same under all five: each goes out as a file part with the `Blob`'s content type, because `buildHttpRequest` decides a file part from the value, so only what reads the mapper sees the difference. Write `type: string, format: binary` (the spelling the official 3.1 and 3.2 test document `media-type-examples.yaml` uses for a binary part) to have the part marked.
 - A whole request body of `application/octet-stream` whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
 - In a document declaring OpenAPI 3.0, a tuple `items` (a list of schemas, the JSON Schema draft-04 form that 3.0 does not allow) and `additionalItems` are left as written in the tool's schema, with no diagnostic and no `validate()` warning, so the tool's JSON Schema 2020-12 schema is invalid there (Ajv's 2020 dialect refuses it: `items must be object,boolean`); the same happens in a 3.1 document that uses the draft-04 form instead of `prefixItems`. Only a Swagger 2.0 document is converted: its tuple `items` becomes `items: {}` and `additionalItems` is dropped (`SWAGGER_NOT_CONVERTED`).

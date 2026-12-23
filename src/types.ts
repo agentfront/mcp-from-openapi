@@ -1308,8 +1308,8 @@ export interface ToolMetadata {
    * The stream is not part of `outputSchema`: an MCP tool that declares an
    * output schema must return its complete result as structured content,
    * which an unbounded stream is not. A media type with only `itemSchema`
-   * therefore contributes nothing to `outputSchema` (which is absent when no
-   * other media type or response has a schema); one with both `schema` and
+   * therefore contributes nothing to `outputSchema` (which is absent when
+   * nothing else describes a response); one with both `schema` and
    * `itemSchema` gives `outputSchema` from `schema` and this from
    * `itemSchema`. The stream's media type is chosen apart from the output
    * schema's, so a response offering `application/json` (with `schema`) and

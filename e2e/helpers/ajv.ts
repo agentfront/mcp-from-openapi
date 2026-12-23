@@ -8,6 +8,11 @@
  */
 import Ajv2020 from 'ajv/dist/2020';
 
+/** Whether `value` is valid against a generated schema. */
+export function accepts(schema: unknown, value: unknown): boolean {
+  return new Ajv2020({ strict: false, validateFormats: false }).validate(schema as object, value);
+}
+
 /** Compile every schema; returns human-readable failures (empty = all valid). */
 export function compileAll(schemas: Array<{ label: string; schema: unknown }>): string[] {
   const failures: string[] = [];
