@@ -2,7 +2,16 @@
  * The one classification of a media type shared by generation
  * (`ParameterResolver`) and request assembly (`buildHttpRequest`).
  */
-import { FORM_URLENCODED, JSON_MEDIA_TYPE, classifyMediaType, isMediaRange, mediaTypeEssence, mediaTypeList } from '../media-type';
+import {
+  FORM_URLENCODED,
+  JSON_MEDIA_TYPE,
+  classifyBodyMediaType,
+  classifyMediaType,
+  isMediaRange,
+  isXmlMediaType,
+  mediaTypeEssence,
+  mediaTypeList,
+} from '../media-type';
 
 describe('mediaTypeEssence', () => {
   it('drops the parameters, the surrounding space and the case', () => {
@@ -60,6 +69,36 @@ describe('classifyMediaType', () => {
   it('reads a string object, which is not a string either, as other', () => {
     // eslint-disable-next-line no-new-wrappers
     expect(classifyMediaType(new String('application/json'))).toBe('other');
+  });
+});
+
+describe('classifyBodyMediaType', () => {
+  it.each([
+    ['json', ['application/json', 'Application/JSON; charset=utf-8', 'application/vnd.api+json', 'application/*+json']],
+    ['form', ['application/x-www-form-urlencoded', 'application/x-www-form-urlencoded; charset=utf-8']],
+    ['multipart', ['multipart/form-data', 'Multipart/Form-Data']],
+    ['text', ['text/plain', 'text/csv; header=present', 'text/xml', 'text/json', 'text/*', 'application/xml', 'application/soap+xml; charset=utf-8']],
+    [
+      'binary',
+      ['application/octet-stream', 'image/png', 'image/svg+xml', 'image/*', '*/*', 'application/pdf', 'application/zip', 'application/jsonl', 'application/+xml', 'multipart/mixed'],
+    ],
+    // a key that names no media type
+    [undefined, ['', 'schema', 'json', 'x-note', '; charset=utf-8']],
+  ])('reads a body without a schema as %s', (expected, mediaTypes) => {
+    expect(mediaTypes.map((mediaType) => [mediaType, classifyBodyMediaType(mediaType)])).toEqual(
+      mediaTypes.map((mediaType) => [mediaType, expected]),
+    );
+  });
+});
+
+describe('isXmlMediaType', () => {
+  it('recognises application/xml, text/xml and application/*+xml, ignoring parameters and case, but no image', () => {
+    for (const mediaType of ['application/xml', 'text/xml', 'Application/XML; charset=utf-8', 'application/soap+xml', 'application/*+xml']) {
+      expect([mediaType, isXmlMediaType(mediaType)]).toEqual([mediaType, true]);
+    }
+    for (const mediaType of ['image/svg+xml', 'application/+xml', 'application/xml-dtd', 'text/html', 'xml', '']) {
+      expect([mediaType, isXmlMediaType(mediaType)]).toEqual([mediaType, false]);
+    }
   });
 });
 

@@ -139,6 +139,7 @@ import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-c
 import { parseYamlText } from './yaml-document';
 import { copyReferenceSites, recordReferenceSite } from './reference-sites';
 import { classifyMediaType } from './media-type';
+import { describedMediaTypes, preferredMediaType } from './media-type-schema';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -197,6 +198,38 @@ function matchesMethodFilter(filter: readonly string[], method: string, addition
   );
 }
 
+/** Whether `fetch` refuses a request of this method that has a body. */
+function refusesBody(method: string): boolean {
+  return method === 'get' || method === 'head';
+}
+
+/**
+ * The media type of a request body's `content` that a tool reads: the one
+ * `selectRequestMediaType` picks of those with a schema
+ * (`describedMediaTypes`), and for GET and HEAD the preferred one of all, XML
+ * before `application/hal+json` too (see `requestBodyInput`).
+ */
+function requestBodyMediaType(method: string, content: Record<string, unknown>): string | undefined {
+  return refusesBody(method) ? preferredMediaType(content) : selectRequestMediaType(describedMediaTypes(content));
+}
+
+/**
+ * The request body a tool of this method takes as input. OpenAPI gives the
+ * body of a GET or HEAD request no defined meaning (3.0.4: it SHALL be
+ * ignored), and `fetch` refuses it. So theirs is an input only when its
+ * preferred media type has a schema: one without is not replaced by another
+ * media type or read as an open body, which would add a (required) input to a
+ * tool that can be called without.
+ */
+function requestBodyInput(method: string, requestBody: OperationObject['requestBody']): OperationObject['requestBody'] {
+  const content = ownProperty(requestBody, 'content');
+  if (!refusesBody(method) || !isSpecObject(content)) return requestBody;
+  const mediaType = requestBodyMediaType(method, content);
+  if (mediaType === undefined) return undefined;
+  const media = ownProperty(content, mediaType);
+  if (!isPresentSchema(ownProperty(media, 'schema'))) return undefined;
+  return { ...requestBody, content: { [mediaType]: media } } as OperationObject['requestBody'];
+}
 
 /** A validation warning as a diagnostic. */
 function fromValidationWarning(warning: ValidationWarning): SpecDiagnostic {
@@ -2752,7 +2785,7 @@ export class OpenAPIToolGenerator {
   private ignoredRequestBodyDiagnostic(pathStr: string, entry: OperationEntry): SpecDiagnostic | undefined {
     const content = ownProperty(ownProperty(entry.operation, 'requestBody'), 'content');
     if (!isSpecObject(content)) return undefined;
-    const mediaType = selectRequestMediaType(content);
+    const mediaType = requestBodyMediaType(entry.method, content);
     // A Swagger 2.0 body always converts with a media type, so this is a 3.x document's
     if (mediaType === undefined) {
       return {
@@ -2764,7 +2797,7 @@ export class OpenAPIToolGenerator {
         path: appendPointer(operationPointer(pathStr, entry), 'requestBody', 'content'),
       };
     }
-    // The resolver reads the body when its media type has a schema (`false` included)
+    // The resolver reads the body when its media type has a schema (`false` included), or neither it nor `itemSchema`
     const media = ownProperty(content, mediaType);
     if (!isSpecObject(media) || isPresentSchema(media['schema'])) return undefined;
     const itemSchema = ownProperty(media, 'itemSchema');
@@ -2925,10 +2958,12 @@ export class OpenAPIToolGenerator {
         : pathItem.parameters;
       pathParameters = list.filter((p): p is ParameterObject => !isReferenceObject(p));
     }
-    const resolvedOperation =
+    const checkedOperation =
       Array.isArray(operation.parameters) && parameterCheck.operationLevel !== operation.parameters
         ? { ...operation, parameters: parameterCheck.operationLevel as typeof operation.parameters }
         : operation;
+    const requestBody = requestBodyInput(method, operation.requestBody);
+    const resolvedOperation = requestBody === operation.requestBody ? checkedOperation : { ...checkedOperation, requestBody };
 
     // Resolve parameters
     const input = fit(

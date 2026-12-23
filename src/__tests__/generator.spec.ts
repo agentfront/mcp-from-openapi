@@ -7083,6 +7083,17 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
       expect(generator.getDiagnostics().filter((d) => d.code === 'UNSUPPORTED_STREAMING_REQUEST_BODY')).toEqual([]);
     });
 
+    it('reads a sibling media type that has a schema instead of a streamed one, with no diagnostic', async () => {
+      const content = { 'application/json': { itemSchema: {} }, 'text/plain': { schema: { type: 'string' } } };
+      const generator = await OpenAPIToolGenerator.fromJSON(
+        clean('3.2.0', { '/a': { post: op({ operationId: 'a', requestBody: { content } }) } }),
+      );
+      const [tool] = await generator.generateTools();
+
+      expect(tool.mapper).toEqual([expect.objectContaining({ inputKey: 'body', serialization: { contentType: 'text/plain' } })]);
+      expect(generator.getDiagnostics()).toEqual([]);
+    });
+
     it('reads a request body with an empty content map as no body, with a diagnostic', async () => {
       const generator = await OpenAPIToolGenerator.fromJSON(
         clean('3.2.0', { '/a': { post: op({ operationId: 'a', requestBody: { content: {} } }) } }),
@@ -7097,6 +7108,77 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
           path: '/paths/~1a/post/requestBody/content',
         }),
       ]);
+    });
+  });
+
+  describe('request bodies without a schema', () => {
+    const inputsOf = async (method: string, media: unknown, version = '3.1.0') => {
+      const requestBody = { required: true, content: { 'application/json': media } };
+      const generator = await OpenAPIToolGenerator.fromJSON(clean(version, { '/a': { [method]: op({ operationId: 'a', requestBody }) } }));
+      const [tool] = await generator.generateTools();
+      expect(generator.getDiagnostics()).toEqual([]);
+      return tool.inputSchema.required ?? [];
+    };
+
+    it.each(['3.0.4', '3.1.1', '3.2.0'])('are a required input when the body is required (OpenAPI %s)', async (version) => {
+      for (const method of ['post', 'put', 'patch', 'delete']) expect([method, await inputsOf(method, {}, version)]).toEqual([method, ['body']]);
+    });
+
+    // fetch refuses a GET or HEAD request with a body: a tool that could be called without one stays so
+    it.each(['get', 'head'])('are no input of a %s operation, whose described body is still one', async (method) => {
+      expect(await inputsOf(method, {})).toEqual([]);
+      expect(await inputsOf(method, { schema: {} })).toEqual(['body']);
+    });
+
+    // Its body is what the preferred media type of all says: another one that has a schema adds no input
+    it.each(['get', 'head'])('are no input of a %s operation that lists another media type with a schema', async (method) => {
+      const named = { schema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } } };
+      const read = async (httpMethod: string, content: object) => {
+        const generator = await OpenAPIToolGenerator.fromJSON(
+          clean('3.2.0', { '/a': { [httpMethod]: op({ operationId: 'a', requestBody: { required: true, content } }) } }),
+        );
+        const [tool] = await generator.generateTools();
+        return { tool, codes: generator.getDiagnostics().map((d) => d.code) };
+      };
+      for (const [content, codes] of [
+        [{ 'application/json': {}, 'application/xml': named }, []],
+        [{ 'multipart/form-data': named, 'application/json': { example: 1 } }, []],
+        [{ 'image/png': {}, 'text/csv': { schema: { type: 'string' } } }, []],
+        [{ 'application/json': { itemSchema: {} }, 'application/xml': named }, ['UNSUPPORTED_STREAMING_REQUEST_BODY']],
+        // JSON written in another way is chosen before XML for a body that is sent, not here
+        [{ 'application/xml': {}, 'application/hal+json': named }, []],
+        [{ 'application/json; charset=utf-8': named, 'text/plain': {}, 'application/xml': {} }, []],
+        [{ 'application/xml': { itemSchema: {} }, 'application/hal+json': named }, ['UNSUPPORTED_STREAMING_REQUEST_BODY']],
+      ] as Array<[object, string[]]>) {
+        const { tool, codes: found } = await read(method, content);
+        expect({ content, required: tool.inputSchema.required, mapper: tool.mapper, codes: found }).toEqual({
+          content,
+          required: undefined,
+          mapper: [],
+          codes,
+        });
+        // the request fetch takes, as before
+        const { url, body } = buildHttpRequest(tool, {}, { baseUrl: 'https://api.example.com' });
+        expect(() => new Request(url, { method, body: body as undefined })).not.toThrow();
+        // the same body is an input of an operation that sends one
+        expect((await read('post', content)).tool.inputSchema.required).toHaveLength(1);
+      }
+      // the preferred one has a schema: its properties are the inputs, as before
+      const { tool } = await read(method, { 'application/xml': {}, 'application/json': named, 'image/png': {} });
+      expect(tool.mapper).toEqual([expect.objectContaining({ inputKey: 'name', type: 'body', serialization: { contentType: 'application/json' } })]);
+      for (const media of [{}, { schema: { type: 'string' } }]) {
+        const { tool: xml } = await read(method, { 'application/hal+json': media, 'application/xml': named });
+        expect(xml.mapper).toEqual([expect.objectContaining({ inputKey: 'name', type: 'body', serialization: { contentType: 'application/xml' } })]);
+      }
+    });
+
+    it('are no input of a GET operation whatever its body is', async () => {
+      for (const requestBody of [null, 'junk', { content: 'junk' }, { content: {} }]) {
+        const generator = await OpenAPIToolGenerator.fromJSON(clean('3.1.0', { '/a': { get: op({ operationId: 'a', requestBody }) } }), {
+          validate: false,
+        });
+        expect((await generator.generateTools())[0].mapper).toEqual([]);
+      }
     });
   });
 
