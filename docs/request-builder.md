@@ -31,7 +31,7 @@ await fetch(request.url, {
 
 | Concern         | Coverage                                                                                                                         |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Query styles    | `form` (explode both ways), `spaceDelimited`, `pipeDelimited`, `deepObject` (recursive brackets)                                 |
+| Query styles    | `form` (explode both ways), `spaceDelimited`, `pipeDelimited`, `deepObject` (recursive percent-encoded brackets)                 |
 | Whole query     | An OpenAPI 3.2 `in: querystring` parameter: the value is the entire query string, serialized in its media type (`wholeQuery`)    |
 | `content`       | A parameter defined with `content` instead of `schema`, in a path, query, header or cookie, serialized in its media type         |
 | Path styles     | `simple`, `label`, `matrix` — primitives, arrays, and objects, explode both ways                                                 |
@@ -99,7 +99,7 @@ The base URL, the literal segments of the path template, and query, header, cook
 
 ## `allowReserved`
 
-`allowReserved: true` on a query parameter, or in the Encoding Object of a form field, keeps the characters OpenAPI calls reserved readable instead of percent-encoding them. It is not a way to send any character raw: a value is user data, so the characters that would change what the receiver reads as the query or the form are always encoded.
+`allowReserved: true` on a query parameter, or in the Encoding Object of a form field, keeps the characters OpenAPI calls reserved readable instead of percent-encoding them. It is not a way to send any character raw: a value is user data, so the characters that would change what the receiver reads as the query or the form are always encoded. It is about values: a name is percent-encoded in full, its brackets too (`filter%5Btag%5D`, `ids%5B%5D`).
 
 | Characters in the value | With `allowReserved: true` |
 | --- | --- |
@@ -125,7 +125,7 @@ Where it applies:
 
 | Destination | Effect of `allowReserved` |
 | --- | --- |
-| A query parameter (any style; each item of an array and each value of an object) | As in the table. With `explode: false` a comma inside an item stays raw and cannot be told from the delimiter |
+| A query parameter (any style; each item of an array and each value of an object) | As in the table, with one exception: in a value joined with commas (`style: form`, `explode: false`) a comma inside an item is `%2C`, so that it can be told from the commas that join the items (`p=a%2Cb,c`) |
 | A field of an `application/x-www-form-urlencoded` body, form whole query or form `content` parameter whose Encoding Object sets it | The same characters, with a space as `+` |
 | A `multipart/form-data` part | None: parts are not percent-encoded |
 | A path parameter | None: `?`, `#` and `%` are always encoded and a `/` is refused, or sent as `%2F` with `allowPathSlashes` ([Path values](#path-values)), so a value stays one path segment |
@@ -256,7 +256,7 @@ request.queryString; // '%7B%22q%22%3A%22a%20b%26c%22%2C%22limit%22%3A5%7D'
 
 An optional whole-query parameter that is absent adds nothing (no `?`). A value that serializes to an empty string (`''` as `text/plain`, an empty object as a form) gives a `url` without `?`; for a non-form media type `queryString` is then `''`.
 
-A form-urlencoded whole query applies the media type's Encoding Objects (`serialization.encoding`), field by field, as a form body does: `?ids=1%2C2` for `encoding: { ids: { style: "form", explode: false } }`. See [Encoding Objects](#encoding-objects).
+A form-urlencoded whole query applies the media type's Encoding Objects (`serialization.encoding`), field by field, as a form body does: `?ids=1,2` for `encoding: { ids: { style: "form", explode: false } }`. See [Encoding Objects](#encoding-objects).
 
 **Query credentials.** A security `apiKey` entry `in: query` is added to a form whole query as one more `name=value` pair, in mapper order. A JSON or other whole query has no pairs to add it to, so a credential value in the input is a `RequestBuildError`: send the credential in a header or a cookie. When the whole-query value is absent, the credential is sent as an ordinary pair. A form whole query may not name a pair after a credential either ([Names the input chooses](#names-the-input-chooses)). The generator warns about the JSON or other case before any call is made (`QUERYSTRING_WITH_QUERY_CREDENTIAL`, one per scheme).
 
@@ -291,13 +291,13 @@ function withExtraPair(request: BuiltHttpRequest, name: string, value: string): 
 }
 ```
 
-This is correct for every other query (and for a form whole query), where `url` is made of pairs. Even there, changing `new URL(request.url).searchParams` re-serializes the whole query: `filter[tag]=news&path=a/b:c&q=a%20b` becomes `filter%5Btag%5D=news&path=a%2Fb%3Ac&q=a+b` (`deepObject` brackets and `allowReserved` characters are escaped again, `%20` becomes `+`), so prefer the string form. Reading the URL does not change it: `new URL(request.url).href` equals `request.url`; only the pairs API rewrites the query.
+This is correct for every other query (and for a form whole query), where `url` is made of pairs. Even there, changing `new URL(request.url).searchParams` re-serializes the whole query: `filter%5Btag%5D=news&path=a/b:c&q=a%20b` becomes `filter%5Btag%5D=news&path=a%2Fb%3Ac&q=a+b` (`allowReserved` characters are escaped again, `%20` becomes `+`), so prefer the string form. Reading the URL does not change it: `new URL(request.url).href` equals `request.url`; only the pairs API rewrites the query.
 
 ## Form serialization
 
-One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike. A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (each item a primitive), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
+One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike, but for the comma that joins a list, which is raw only in a query string ([Delimiters](#encoding-objects)). A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (each item a primitive), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
 
-Only the form serializers drop `null`. A JSON body keeps it (`{"a":"1","z":null}`), and a `multipart/form-data` part without an Encoding Object with a `null` value is still sent as the text `null` (one with an Encoding Object leaves it out, like a form).
+Only the form serializers drop `null`. A JSON body keeps it (`{"a":"1","z":null}`), and a `multipart/form-data` part without an Encoding Object with a `null` value is still sent as the text `null`, as is a `null` item of a list there (a field with an Encoding Object leaves `null` out, like a form).
 
 ```typescript
 // a form body { a: '1', z: null }
@@ -306,7 +306,7 @@ buildHttpRequest(tool, { a: "1", z: null }).body; // 'a=1'
 
 ## Encoding Objects
 
-The `encoding` map of a form media type gives each field its own serialization. The generator puts it on the mapper (`serialization.encoding`: a flattened body property carries its own field's entry, a whole body, a whole query or a `content` parameter the full map), and `buildHttpRequest` applies it in `application/x-www-form-urlencoded` bodies, form whole queries and form `content` parameters, and in `multipart/form-data` bodies. A field with no entry is written as described above, and a tool without `encoding` produces exactly what it always did. An Encoding Object or a map of the wrong shape (a string, a `style` that is not a string, a `contentType` that names no media type) is a `RequestBuildError`.
+The `encoding` map of a form media type gives each field its own serialization. The generator puts it on the mapper (`serialization.encoding`: a flattened body property carries its own field's entry, a whole body, a whole query or a `content` parameter the full map), and `buildHttpRequest` applies it in `application/x-www-form-urlencoded` bodies, form whole queries and form `content` parameters, and in `multipart/form-data` bodies. A field with no entry is written by the defaults of the Encoding Object: as described above in a form, and as described in [Multipart parts](#multipart-parts) in a multipart body. An Encoding Object or a map of the wrong shape (a string, a `style` that is not a string, a `contentType` that names no media type) is a `RequestBuildError`.
 
 **Styled fields.** An Encoding Object that gives `style`, `explode` or `allowReserved` makes its field serialize like a query parameter with the same values ("the behavior follows the same values as `query` parameters, including default values"): `style` is `form` (the default), `spaceDelimited`, `pipeDelimited` or `deepObject`, and `explode` defaults to `true` for `form` and `deepObject`, `false` for the others. Giving only `allowReserved` is enough: an object field then becomes exploded `form` pairs, not JSON text. **`contentType` is ignored for a styled field**, as OpenAPI 3.2 specifies (3.0.4 recommends it).
 
@@ -314,9 +314,9 @@ The `encoding` map of a form media type gives each field its own serialization. 
 
 | Encoding of `ids: [1, 2, 3]` and `filter: { a: 1, b: 2 }` | `application/x-www-form-urlencoded` body | `multipart/form-data` parts |
 | --- | --- | --- |
-| none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: one part `[1,2,3]`; `filter`: one part `{"a":1,"b":2}` (both JSON text, no `Content-Type`) |
+| none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts `1`, `2` and `3`; `filter`: one part `{"a":1,"b":2}` with `Content-Type: application/json` |
 | `style: form` (exploded by default) | `ids=1&ids=2&ids=3`, `a=1&b=2` | `ids`: three parts; `a` and `b`: one part each |
-| `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
+| `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` (in a query: `ids=1,2,3`, `filter=a,1,b,2`) | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
 | `style: spaceDelimited` | `ids=1+2+3`; an object is comma-joined: `filter=a%2C1%2Cb%2C2` | `ids`: one part `1 2 3` |
 | `style: pipeDelimited` | `ids=1%7C2%7C3`; an object is comma-joined | `ids`: one part `1\|2\|3` |
 | `style: deepObject` | `filter%5Ba%5D=1&filter%5Bb%5D=2`; an array is `ids=1&ids=2&ids=3` | `filter[a]` and `filter[b]`: one part each |
@@ -326,11 +326,11 @@ The `encoding` map of a form media type gives each field its own serialization. 
 
 Each cell was produced by `buildHttpRequest`. More rules:
 
-- **`deepObject`** writes one pair per property with the bracket name (`filter[a]`; in a form body the brackets are percent-encoded, `filter%5Ba%5D`, in a query they stay readable). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
-- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined (`filter=a,1,b,2`), as it is for a query parameter.
+- **`deepObject`** writes one pair per property with the bracket name `filter[a]`, whose brackets are percent-encoded in a form body and in a query (`filter%5Ba%5D`). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
+- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In the query string (a query parameter or a form whole query) the comma that joins the items of a list, or the names and values of an object, is raw, and a comma inside one of them is `%2C`: `['a,b', 'c']` is `ids=a%2Cb,c`, which a server can split before it decodes. A space and a `|` are not allowed in a query, so these delimiters are always percent-encoded (`%20`, `%7C`) and cannot be told from the same character in an item. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined, with the commas percent-encoded in a query too (`filter=a%2C1%2Cb%2C2`).
 - **`allowReserved`** follows [the table above](#allowreserved) in a form body and form whole query; a multipart part is never percent-encoded.
 - **Names the input chooses.** The names `deepObject` brackets and an exploded object put on the wire come from the input, so they are checked against the other fields of the body, the query pairs of the tool and its credentials like any other ([Names the input chooses](#names-the-input-chooses)): an exploded `meta` object with a property `token` in a form that also has a `token` field is a `RequestBuildError`, in a form body, a form whole query and a multipart body alike.
-- **`null`** is left out of a field that has an Encoding Object, in a multipart body as in a form (a field without one keeps `null` as the text `null` in multipart).
+- **`null`** is left out of a field that has an Encoding Object, in a multipart body as in a form (a field without one keeps `null` as the text `null` in multipart). A `null` item of a list with an Encoding Object is a `RequestBuildError`, unless its `contentType` is JSON.
 
 ```typescript
 import { OpenAPIToolGenerator, buildHttpRequest } from "mcp-from-openapi";
@@ -381,9 +381,10 @@ buildHttpRequest(tool, { ids: [1, 2, 3], metadata: { plan: "pro" }, next: "/orde
 
 A `multipart/form-data` field follows its Encoding Object the same way, and a body with parts that need a header is written by the builder:
 
-- **A field without an Encoding Object** is sent as it always was: a `Blob` or `Uint8Array` as a file part, an object or array as one part holding its JSON text, any other value as its string form.
+- **A field without an Encoding Object**: a `Blob` or `Uint8Array` is a file part, an object one part holding its JSON text with `Content-Type: application/json`, any other value its string form.
+- **A list** is one part per item, all with the name of the field, unless its Encoding Object joins the items (`explode: false`, or a style such as `pipeDelimited`). Without an Encoding Object each item is sent by what it is: a file as a file part, an object or a list inside the list as a JSON part with `Content-Type: application/json`, any other item as its string form. An empty list has no part, so the API sees no difference from a field that is not given.
 - **A file part** (a `Blob`, a `File` or bytes) keeps its own type; one that has none takes the `contentType` of its Encoding Object. `contentType` may list several media types (`image/png, image/jpeg`): the first is used. A range such as `image/*` names no one type, so it writes no `Content-Type` and a file part keeps its own.
-- **Part `Content-Type`.** A field with a `contentType` (and no style) writes it on each of its parts. An object (or an object item of an array) with an Encoding Object and no `contentType` gets `Content-Type: application/json`; a primitive gets none (`text/plain` is the multipart default), so an array of primitives is one part per item without a `Content-Type`.
+- **Part `Content-Type`.** A field with a `contentType` (and no style) writes it on each of its parts. Without one, with or without an Encoding Object, an object (or an object item of an array) gets `Content-Type: application/json`, its default in OpenAPI; a primitive gets none (`text/plain` is the multipart default), so an array of primitives is one part per item without a `Content-Type`.
 - **Part `headers`.** A header of the Encoding Object is sent only when its `schema` fixes exactly one value (`const`, or an `enum` with one member that is a string, number or boolean): a Header Object describes a header without giving its value, and the input has no place for one, so a header whose value is open is left out. `Content-Type` and `Content-Disposition` are ignored there (the first has its own field, the second is the builder's). The name and value are checked like any header (RFC 7230 token, no CR or LF, sendable characters). RFC 7578 tells receivers to ignore part headers other than those three; the builder sends the ones the document asks for all the same.
 - **The body.** When any part has a `Content-Type` of its own or a header, `FormData` cannot write it, so the builder writes the body: `request.body` is a `Blob`, `request.headers['content-type']` is `multipart/form-data; boundary=mcp-from-openapi-<random>` and `contentType` still says `multipart/form-data`. Otherwise the body is `FormData` and `content-type` is left for your HTTP client, as before.
 

@@ -777,10 +777,10 @@ describe('story: one API in five spellings gives one tool contract', () => {
     it('is the request the specifications describe, written out for the tools that use the 2.0 constructs', async () => {
       const requests = await buildAll(EQUIVALENT_FORMS[0]);
       // collectionFormat csv, pipes and multi on a query; a header parameter; an API key in a header
-      // (delimiters are percent-encoded, as for any style: see e2e/wire-serialization.e2e.ts)
+      // (delimiters as for any style, the comma raw and the pipe percent-encoded: see e2e/wire-serialization.e2e.ts)
       expect(requests['listBooks']).toEqual({
         method: 'GET',
-        url: `${BASE}/books?limit=5&offset=10&genres=sci-fi%2Cfantasy&statuses=available%7Clost&tags=new&tags=staff%20pick`,
+        url: `${BASE}/books?limit=5&offset=10&genres=sci-fi,fantasy&statuses=available%7Clost&tags=new&tags=staff%20pick`,
         headers: { 'X-API-Key': 'key-1', 'X-Request-Id': UUID },
         contentType: undefined,
         body: undefined,
@@ -1238,12 +1238,12 @@ describe('story: collectionFormat in every location', () => {
     expect([...(multipart.body as FormData)].map(([name, value]) => [name, String(value)])).toEqual(expected);
   });
 
-  it('sends the formats that have a style the way their style says (the delimiters percent-encoded, as for any style)', async () => {
+  it('sends the formats that have a style the way their style says (the comma raw, the other delimiters percent-encoded)', async () => {
     const { tools } = await convert(document());
     const query = tools.find(({ name }) => name === 'inQuery')!;
     const input = Object.fromEntries(FORMATS.map((name) => [name, ['a', 'b']]));
     expect(buildHttpRequest(query, input).url).toBe(
-      'https://formats.example.com/query?csv=a%2Cb&ssv=a%20b&tsv=a%2Cb&pipes=a%7Cb&multi=a&multi=b&omitted=a%2Cb',
+      'https://formats.example.com/query?csv=a,b&ssv=a%20b&tsv=a,b&pipes=a%7Cb&multi=a&multi=b&omitted=a,b',
     );
   });
 });

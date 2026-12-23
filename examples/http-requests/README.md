@@ -4,7 +4,7 @@ The request pipeline with no framework at all: `tool input → buildHttpRequest 
 
 ## What it demonstrates
 
-- `buildHttpRequest` applying the mapper with the full OpenAPI serialization table — the test asserts `deepObject` (`filter[status]=active`) and `pipeDelimited` (`ids=1|2|3`) exactly as they hit the wire
+- `buildHttpRequest` applying the mapper with the full OpenAPI serialization table — the test asserts `deepObject` (`filter%5Bstatus%5D=active`) and `pipeDelimited` (`ids=1%7C2`) exactly as they hit the wire
 - `SecurityResolver` + `createSecurityContext` resolving a bearer scheme into an `Authorization` header
 - Credentials handed to `buildHttpRequest` as input, under each security mapper entry's `inputKey`, so it places them in the right header, query pair or cookie. The example never appends to `url.searchParams`: that rewrites the whole query and corrupts one that is not name=value pairs (an OpenAPI 3.2 `in: querystring` JSON value becomes `?%7B%22a%22%3A1%7D=&api_key=k`). With the builder, a query credential joins form-encoded pairs, and a query string it cannot join is refused with a `RequestBuildError` (nothing is sent) — send that credential in a header or a cookie
 - Cookies in the security context that no mapper entry names (`auth: { cookies: { session: '...' } }`) are not placed by `buildHttpRequest`: the example joins them to the `Cookie` header it built, never to the URL, and refuses a name or value that is not valid RFC 6265 (a `;` would forge a second cookie)
