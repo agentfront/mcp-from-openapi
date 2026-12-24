@@ -25,7 +25,7 @@ const generator = await OpenAPIToolGenerator.fromURL(url, {
 
 | Option            | Type                                   | Default | Description                                                                                                                                                                                         |
 | ----------------- | -------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dereference`     | `boolean`                              | `true`  | Resolve all `$ref` pointers in the spec. A Swagger 2.0 document needs it: it is converted to OpenAPI 3.0 once dereferenced, so `false` is refused (`DEREFERENCE_REQUIRED`: `generateTools()`, `generateTool()` and `lint()` throw a `ParseError`, `validate()` returns the error). To read no other document, keep it `true` and use `secureDefaults` or `refResolution.allowedProtocols: []` |
+| `dereference`     | `boolean`                              | `true`  | Resolve all `$ref` pointers in the spec; `false` keeps those of schemas (see [Without dereferencing](#without-dereferencing)). A Swagger 2.0 document needs it: it is converted to OpenAPI 3.0 once dereferenced, so `false` is refused (`DEREFERENCE_REQUIRED`: `generateTools()`, `generateTool()` and `lint()` throw a `ParseError`, `validate()` returns the error). To read no other document, keep it `true` and use `secureDefaults` or `refResolution.allowedProtocols: []` |
 | `baseUrl`         | `string`                               | `''`    | Override server URLs from the spec (each server keeps its `name` and `description`)                                                                                                                 |
 | `documentUri`     | `string`                               | -       | Where the document was retrieved from: what its relative `$ref`s are read against, and one of the URIs that name it. An absolute `http`, `https` or `file` URI of at most 2,048 characters without user information, fragment or (for `file:`) host, else `LoadError` before anything is fetched or read. Replaces the URL or file `fromURL` / `fromFile` read. Not `baseUrl`: it never changes `servers` of an OpenAPI 3 document; for a Swagger 2.0 document with no `host` it is where the server's host and scheme come from. See [Document URI](#document-uri) |
 | `headers`         | `Record<string, string>`               | `{}`    | Custom HTTP headers for URL loading. Sent only to the spec URL's origin: dropped once a redirect leaves it, and never sent to external `$ref` hosts                                                 |
@@ -78,6 +78,22 @@ For a Swagger 2.0 document the retrieval URI has a second use: when the document
 The base changes which URL a relative reference becomes, never which URLs may be read: the result passes `allowedProtocols`, `allowedHosts`, `blockedHosts` and the internal-address check like an absolute reference. A `documentUri`, a `$self` and a retrieval URI each have at most 2,048 characters. `documentUri` is checked first, so a bad value costs no request and no file read. The messages, the limits and what counts as the same document are in [SSRF Prevention](./ssrf-prevention.md#base-uris-and-relative-references).
 
 ---
+
+### Without dereferencing
+
+With `dereference: false`, nothing is fetched and the schemas of a tool keep their `$ref`s as the document has them (`{ $ref: '#/components/schemas/Order' }`), so the client has to know the components. `getDocument()` returns the document as it was loaded.
+
+What is no schema is still read, as a tool cannot be made without it: a parameter (of an operation or a path item), a request body, a response and a security scheme that is a reference is replaced by what it names in the document. The reference is a fragment with a JSON Pointer (`#/components/parameters/Limit`; `~1`, `~0` and percent-encoding work), or the URI of the document (its [`documentUri`](#document-uri) or `$self`) with one, and can lead to another reference. Keywords beside the `$ref` are not used, as with `dereference: true`.
+
+A reference that cannot be read (it names another document, points to nothing or leads round in a circle) has the same effect as one that `dereference: true` leaves unread under `secureDefaults`:
+
+| Reference | Effect | Diagnostic |
+| --- | --- | --- |
+| Parameter, request body | The operation makes no tool | `UNRESOLVED_REFERENCE` |
+| Response | The response is ignored | `UNRESOLVED_REFERENCE` |
+| Security scheme | The requirement that names it is dropped; an operation left with none makes no tool | `UNRESOLVED_SECURITY_SCHEME`, `UNSATISFIABLE_SECURITY` |
+
+A path item that is a reference makes no tools (`UNRESOLVED_REFERENCE`), also when it stays in the document.
 
 ## GenerateOptions
 

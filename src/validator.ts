@@ -276,7 +276,8 @@ function parameterText(parameter: Record<string, unknown>): string {
  * one it reads unresolved).
  */
 export function parameterContentDiagnostics(parameter: unknown, pointer: string): SpecDiagnostic[] {
-  if (!isSpecObject(parameter) || isReferenceObject(parameter)) return [];
+  /* c8 ignore next -- both callers pass parameters whose references are read */
+  if (!isSpecObject(parameter)) return [];
   const content = readParameterContent(parameter);
   if (content.kind === 'absent') return [];
   const querystring = parameter['in'] === 'querystring';

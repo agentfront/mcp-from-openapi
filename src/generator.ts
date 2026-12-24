@@ -128,6 +128,7 @@ import {
   findRelativeReference,
   findSelfReferences,
   fragmentPointerTokens,
+  localReferenceReader,
   normalizeEscapes,
   parseDocumentUri,
   pointerTargetProblem,
@@ -175,14 +176,9 @@ type FoundSecurityScheme =
   | { name: string; scheme: Record<string, unknown> }
   | { problem: string; code?: typeof DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
 
-/**
- * `scheme` as found, or why it cannot be sent: generation sends every version's scheme types. A Reference Object
- * left by `dereference: false` is read as before (`toSecurityRequirement`).
- */
+/** `scheme` as found, or why it cannot be sent: generation sends every version's scheme types. */
 function sendableScheme(name: string, scheme: Record<string, unknown>): FoundSecurityScheme {
-  const found = isReferenceObject(scheme)
-    ? undefined
-    : securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
+  const found = securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
   return found === undefined
     ? { name, scheme }
     : { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
@@ -914,14 +910,15 @@ function onlyScalarJson(schema: unknown): boolean {
   );
 }
 
-/** The `UNRESOLVED_REFERENCE` warning for a Reference Object at `pointer` that generation needs resolved */
-function unresolvedReference(method: string, path: string, pointer: string, consequence: string): SpecDiagnostic {
-  return {
-    severity: 'warning',
-    code: DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
-    message: `${operationLabel(method, path)}: a reference at ${describeValue(pointer)} was not resolved (secureDefaults does not read external references); ${consequence}`,
-    path: pointer,
-  };
+/**
+ * An object with each Reference Object among its values replaced by what
+ * `read` gives; any other value as it is
+ */
+function withValuesRead<T>(map: T, read: (value: unknown) => unknown): T {
+  if (!isSpecObject(map)) return map;
+  const values: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(map)) setOwnProperty(values, key, read(value));
+  return values as T;
 }
 
 /**
@@ -1208,6 +1205,10 @@ export class OpenAPIToolGenerator {
   private upgradeError?: ParseError;
   /** What `apiKeyHeaders` found: the document never changes after load */
   private apiKeyHeaderNames?: ReadonlySet<string>;
+  /** With `dereference: false`: what a Reference Object of the document names (`readReference`) */
+  private readonly localReference: ReturnType<typeof localReferenceReader>;
+  /** With `dereference: false`: each path item with the references of its parameters read */
+  private readonly readPathItems = new WeakMap<object, PathItemObject>();
   /** Paths (`pathKey`) whose Path Item diagnostics are recorded */
   private readonly walkedPaths = new Set<string>();
 
@@ -1261,6 +1262,7 @@ export class OpenAPIToolGenerator {
     // retrieval URI; why `$self` is not used, when it is not
     const base = resolveDocumentBase(this.document, this.specVersion, documentUri);
     this.documentBase = base.base;
+    this.localReference = localReferenceReader(this.document, base.base);
     for (const diagnostic of base.diagnostics) this.addDiagnostic(diagnostic);
   }
 
@@ -2433,20 +2435,90 @@ export class OpenAPIToolGenerator {
     };
   }
 
+  /**
+   * `value`, or what it names when it is a Reference Object that `dereference: false` left and that stays inside the
+   * document: only schemas keep theirs. One that names nothing, or another document, comes back as it is, and is
+   * reported like one dereferencing could not read.
+   */
+  private readonly readReference = <T>(value: T): T => {
+    if (this.options.dereference || !isReferenceObject(value)) return value;
+    const found = this.localReference(value);
+    return 'value' in found ? (found.value as T) : value;
+  };
+
+  /** The operation and its path-level parameters with their references read (`readReference`) */
+  private withReferencesRead(
+    pathItem: PathItemObject,
+    entry: OperationEntry,
+  ): { pathItem: PathItemObject; entry: OperationEntry } {
+    if (this.options.dereference) return { pathItem, entry };
+    // Once for all operations of the path item
+    let readPathItem = this.readPathItems.get(pathItem);
+    if (readPathItem === undefined) {
+      readPathItem = this.withParametersRead(pathItem);
+      this.readPathItems.set(pathItem, readPathItem);
+    }
+    const operation = this.withParametersRead(entry.operation);
+    const { requestBody, responses } = operation;
+    return {
+      pathItem: readPathItem,
+      entry: {
+        ...entry,
+        operation: {
+          ...operation,
+          ...(requestBody !== undefined && { requestBody: this.readReference(requestBody) }),
+          ...(responses !== undefined && { responses: withValuesRead(responses, this.readReference) }),
+        },
+      },
+    };
+  }
+
+  /** `holder` (a path item or an operation) with the references of its `parameters` list read */
+  private withParametersRead<T extends PathItemObject | OperationObject>(holder: T): T {
+    const { parameters } = holder;
+    return Array.isArray(parameters) ? { ...holder, parameters: parameters.map(this.readReference) } : holder;
+  }
+
+  /** The `UNRESOLVED_REFERENCE` warning for `reference`, at `pointer`, which generation needs resolved */
+  private unresolvedReference(
+    { method }: OperationEntry,
+    path: string,
+    reference: ReferenceObject,
+    pointer: string,
+    consequence: string,
+  ): SpecDiagnostic {
+    return {
+      severity: 'warning',
+      code: DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
+      message:
+        `${operationLabel(method, path)}: a reference at ${describeValue(pointer)} was not resolved ` +
+        `(${this.referenceProblem(reference)}); ${consequence}`,
+      path: pointer,
+    };
+  }
+
+  /** Why a Reference Object is still one when a tool is made */
+  private referenceProblem(reference: ReferenceObject): string {
+    const found = this.options.dereference ? undefined : this.localReference(reference);
+    if (found !== undefined && 'problem' in found) return found.problem;
+    return 'secureDefaults does not read external references';
+  }
+
   /** Skips an operation whose request body is an unresolved reference, and reports each unresolved response */
   private checkUnresolvedReferences(pathStr: string, entry: OperationEntry): void {
     const pointer = operationPointer(pathStr, entry);
     const { method, operation } = entry;
     if (isReferenceObject(operation.requestBody)) {
       const at = appendPointer(pointer, 'requestBody');
-      throw this.skipOperation(unresolvedReference(method, pathStr, at, 'the operation makes no tool'), {
-        path: pathStr,
-        method,
-      });
+      throw this.skipOperation(
+        this.unresolvedReference(entry, pathStr, operation.requestBody, at, 'the operation makes no tool'),
+        { path: pathStr, method },
+      );
     }
     for (const [status, response] of isSpecObject(operation.responses) ? Object.entries(operation.responses) : []) {
       if (isReferenceObject(response)) {
-        this.addDiagnostic(unresolvedReference(method, pathStr, appendPointer(pointer, 'responses', status), 'the response is ignored'));
+        const at = appendPointer(pointer, 'responses', status);
+        this.addDiagnostic(this.unresolvedReference(entry, pathStr, response, at, 'the response is ignored'));
       }
     }
   }
@@ -2504,9 +2576,9 @@ export class OpenAPIToolGenerator {
   /**
    * The first parameter of an operation (path-level ones first, as merged)
    * that cannot be mapped to a request, as a diagnostic; `undefined` when
-   * every one can. Reference Objects (left by `dereference: false`) are not
-   * checked, as the resolver has always passed them through.
+   * every one can.
    *
+   * - `UNRESOLVED_REFERENCE`: it is a Reference Object that was not resolved.
    * - `UNSUPPORTED_PARAMETER_LOCATION`: its location is not mapped.
    *   Feature-driven: a `querystring` parameter is mapped whatever version
    *   the document declares.
@@ -2525,8 +2597,7 @@ export class OpenAPIToolGenerator {
         const parameter: unknown = parameters[index];
         const at = appendPointer(pointer, this.sourceIndex(parameters, index));
         if (isReferenceObject(parameter)) {
-          if (this.options.dereference) return unresolvedReference(entry.method, pathStr, at, 'the operation makes no tool');
-          continue;
+          return this.unresolvedReference(entry, pathStr, parameter, at, 'the operation makes no tool');
         }
         const name = ownProperty(parameter, 'name');
         if (unnamed === undefined && readParameterName(name).kind === 'invalid') {
@@ -2563,7 +2634,8 @@ export class OpenAPIToolGenerator {
   private withTextNames(list: unknown[], pointer: string): unknown[] {
     let changed = false;
     const named = list.map((parameter, index) => {
-      if (!isSpecObject(parameter) || isReferenceObject(parameter)) return parameter;
+      /* c8 ignore next -- `unmappableParameter` skipped an operation with any other parameter */
+      if (!isSpecObject(parameter)) return parameter;
       const name = readParameterName(parameter['name']);
       if (name.kind !== 'coerced') return parameter;
       changed = true;
@@ -2584,8 +2656,8 @@ export class OpenAPIToolGenerator {
    * Returns the diagnostic of a reason to skip the operation, `undefined`
    * when it can be built:
    *
-   * - `UNSUPPORTED_PARAMETER_LOCATION`, `INVALID_PARAMETER_NAME` (see
-   *   `unmappableParameter`);
+   * - `UNRESOLVED_REFERENCE`, `UNSUPPORTED_PARAMETER_LOCATION`,
+   *   `INVALID_PARAMETER_NAME` (see `unmappableParameter`);
    * - the OpenAPI 3.2 querystring rules the validator enforces, for
    *   `validate: false` (a mapper breaking one could not be serialized): more
    *   than one `in: querystring` parameter (`MULTIPLE_QUERYSTRING_PARAMETERS`),
@@ -2684,7 +2756,8 @@ export class OpenAPIToolGenerator {
    *   booleans and `null` can be sent. The tool is still made.
    */
   private parameterUseDiagnostic(parameter: unknown, pointer: string): SpecDiagnostic | undefined {
-    if (!isSpecObject(parameter) || isReferenceObject(parameter)) return undefined;
+    /* c8 ignore next -- `unmappableParameter` skipped an operation with any other parameter */
+    if (!isSpecObject(parameter)) return undefined;
     // Read from `content` only without `schema`, or in the query string
     const schema = parameter['schema'];
     if (parameter['in'] !== 'querystring' && schema !== undefined && schema !== null) return undefined;
@@ -2849,11 +2922,12 @@ export class OpenAPIToolGenerator {
    */
   private buildTool(
     pathStr: string,
-    pathItem: PathItemObject,
-    entry: OperationEntry,
+    loadedPathItem: PathItemObject,
+    loadedEntry: OperationEntry,
     options: GenerateOptions,
   ): McpOpenAPITool {
     const document = this.getDocument();
+    const { pathItem, entry } = this.withReferencesRead(loadedPathItem, loadedEntry);
     // The canonical method from here on: lowercase for a fixed field, the
     // additionalOperations key as written
     const { method, operation } = entry;
@@ -2862,8 +2936,7 @@ export class OpenAPIToolGenerator {
     if (parameterCheck.skip !== undefined) {
       throw this.skipOperation(parameterCheck.skip, { path: pathStr, method });
     }
-    // After dereferencing, a reference left is an external one that was not read (secureDefaults)
-    if (this.options.dereference) this.checkUnresolvedReferences(pathStr, entry);
+    this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);
     if (ignoredBody !== undefined) this.addDiagnostic(ignoredBody);
 
@@ -3627,9 +3700,9 @@ export class OpenAPIToolGenerator {
   ): FoundSecurityScheme {
     // Own properties only: a scheme named `constructor` is not Object's
     const schemeNamed = (name: string): FoundSecurityScheme | undefined => {
-      const value = ownProperty(schemes, name);
-      if (this.options.dereference && isReferenceObject(value)) {
-        return { problem: 'is a reference that was not resolved' };
+      const value = this.readReference(ownProperty(schemes, name));
+      if (isReferenceObject(value)) {
+        return { problem: `is a reference that was not resolved (${this.referenceProblem(value)})` };
       }
       return isSpecObject(value) ? sendableScheme(name, value) : undefined;
     };
@@ -3659,7 +3732,8 @@ export class OpenAPIToolGenerator {
     if (this.apiKeyHeaderNames === undefined) {
       const names = new Set<string>();
       const schemes: unknown = this.getDocument().components?.securitySchemes;
-      for (const scheme of isSpecObject(schemes) ? Object.values(schemes) : []) {
+      for (const declared of isSpecObject(schemes) ? Object.values(schemes) : []) {
+        const scheme = this.readReference(declared);
         if (isSpecObject(scheme) && scheme['type'] === 'apiKey' && scheme['in'] === 'header') {
           names.add(String(scheme['name']).toLowerCase());
         }
@@ -3671,12 +3745,7 @@ export class OpenAPIToolGenerator {
 
   /** One resolved scheme of a Security Requirement, as tool metadata. */
   private toSecurityRequirement(scheme: string, scopes: string[], found: Record<string, unknown>): SecurityRequirement {
-    const securityScheme = found as unknown as SecuritySchemeObject | ReferenceObject;
-
-    // With dereference: false, a scheme left as a reference is read as HTTP bearer, as before
-    if (isReferenceObject(securityScheme)) {
-      return { scheme, type: 'http', scopes };
-    }
+    const securityScheme = found as SecuritySchemeObject;
 
     // Typed as a plain string so the equality checks below narrow it to the known locations
     const apiKeyIn: string | undefined = 'in' in securityScheme ? securityScheme.in : undefined;

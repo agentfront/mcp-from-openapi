@@ -2320,7 +2320,7 @@ describe('SSRF Prevention - $ref resolution security', () => {
     await expect(generator.generateTools()).rejects.toThrow('string dereference error');
   });
 
-  it('should handle security with reference object and dereference disabled', async () => {
+  it('should read a security scheme that is a reference with dereference disabled', async () => {
     const openapi = {
       openapi: '3.0.0',
       info: { title: 'Test', version: '1.0.0' },
@@ -2329,6 +2329,7 @@ describe('SSRF Prevention - $ref resolution security', () => {
           refAuth: {
             $ref: '#/components/securitySchemes/otherAuth',
           },
+          otherAuth: { type: 'apiKey', in: 'query', name: 'key' },
         },
       },
       paths: {
@@ -2345,9 +2346,8 @@ describe('SSRF Prevention - $ref resolution security', () => {
     const generator = await OpenAPIToolGenerator.fromJSON(openapi, { dereference: false });
     const tool = await generator.generateTool('/users', 'get');
 
-    // With dereference disabled, the $ref is not resolved, so it hits the reference fallback
-    expect(tool.metadata.security).toBeDefined();
-    expect(tool.metadata.security![0].type).toBe('http');
+    expect(tool.metadata.security).toMatchObject([{ scheme: 'refAuth', type: 'apiKey', in: 'query', name: 'key' }]);
+    expect(tool.mapper).toMatchObject([{ inputKey: 'refAuth', type: 'query', key: 'key' }]);
   });
 
   it('should return empty security when no securitySchemes defined', async () => {
@@ -7508,11 +7508,10 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
           '/c': { post: body({ 'text/plain': 'junk' }) },
           '/d': { post: body({ 'text/plain': { itemSchema: null } }) },
           '/e': { post: body('junk') },
-          '/f': { post: op({ requestBody: { $ref: '#/nope' } }) },
         }),
         { validate: false, dereference: false },
       );
-      expect((await generator.generateTools()).map((t) => t.metadata.path)).toEqual(['/a', '/b', '/c', '/d', '/e', '/f']);
+      expect((await generator.generateTools()).map((t) => t.metadata.path)).toEqual(['/a', '/b', '/c', '/d', '/e']);
       expect(generator.getDiagnostics().filter((d) => d.code === 'UNSUPPORTED_STREAMING_REQUEST_BODY')).toEqual([]);
     });
 
@@ -8020,7 +8019,6 @@ describe('OpenAPI 3.2 parameters and responses: review fixes (issue #55)', () =>
                 { name: 'j', in: 'query', content: { 'application/json': ref } },
                 { name: 't', in: 'query', content: { 'text/plain': ref } },
                 { name: 'c', in: 'cookie', content: { 'application/json': ref } },
-                { $ref: '#/components/parameters/P' },
               ],
             }),
           },

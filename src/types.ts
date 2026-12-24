@@ -1608,7 +1608,11 @@ export const DEFAULT_MAX_REFERENCED_BYTES = 100 * 1024 * 1024;
  */
 export interface LoadOptions {
   /**
-   * Whether to dereference $refs in schemas
+   * Whether to dereference the document. With `false`, schemas keep their
+   * `$ref`s and nothing is fetched; a parameter, request body, response or
+   * security scheme that is a reference is still read when it stays inside
+   * the document, and otherwise reported (`UNRESOLVED_REFERENCE`,
+   * `UNRESOLVED_SECURITY_SCHEME`). A Swagger 2.0 document needs `true`.
    * @default true
    */
   dereference?: boolean;

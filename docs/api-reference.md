@@ -923,7 +923,7 @@ Options for loading OpenAPI specifications. See [Configuration](./configuration.
 
 ```typescript
 interface LoadOptions {
-  dereference?: boolean; // default: true; a Swagger 2.0 document needs it (DEREFERENCE_REQUIRED)
+  dereference?: boolean; // default: true; false keeps the $refs of schemas; a Swagger 2.0 document needs it (DEREFERENCE_REQUIRED)
   baseUrl?: string; // replaces the API's server URLs; not the document's own URI
   documentUri?: string; // where the document was retrieved from: what its relative $refs are read against (absolute http, https or file URI, at most 2,048 characters)
   headers?: Record<string, string>;
