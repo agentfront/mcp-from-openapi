@@ -99,7 +99,7 @@ import {
 import { applyClientTarget } from './client-targets';
 import { applyOverlay } from './overlay';
 import { removeInvalidMcpHeaders } from './mcp-header';
-import { lintDocument, PAGINATION_PARAM, type LintResult } from './lint';
+import { lintDocument, paginationParameters, type LintResult } from './lint';
 import {
   Validator,
   duplicateParameterDiagnostic,
@@ -886,16 +886,15 @@ function detectResponseHints(
   outputSchema: JsonSchema | undefined,
   statuses: ResponseStatus[],
   mapper: McpOpenAPITool['mapper'],
+  inputSchema: JsonSchema,
   streaming: boolean,
 ): ToolMetadata['responseHints'] {
   // A whole-query parameter's key is not sent, so it never names a pagination control
-  const paginationParams = [
-    ...new Set(
-      mapper
-        .filter((m) => m.type === 'query' && !m.security && !m.wholeQuery && PAGINATION_PARAM.test(m.key))
-        .map((m) => m.key),
-    ),
-  ];
+  const paginationParams = paginationParameters(
+    mapper
+      .filter((m) => m.type === 'query' && !m.security && !m.wholeQuery)
+      .map((m) => ({ name: m.key, schema: ownProperty(inputSchema.properties, m.inputKey) })),
+  );
   const unboundedArray =
     outputSchema !== undefined &&
     successSchemas(outputSchema, statuses).some((response) => hasUnboundedArray(response));
@@ -3252,6 +3251,7 @@ export class OpenAPIToolGenerator {
       resolvedOutputSchema,
       responseStatuses,
       mapper,
+      inputSchema,
       responseStream !== undefined,
     );
     if (responseHints) {

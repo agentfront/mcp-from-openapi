@@ -103,6 +103,17 @@ tool.metadata.responseHints;
 
 `unboundedArray` and `largeResponseRisk` are about the success responses that `outputSchema` describes: a list in an error response does not set them. A `default` response counts only when the output schema is its schema, which it is only when no response with a status of its own is described. The hints are the same with and without a client `target`.
 
+### Pagination parameters
+
+`paginationParams` and the lint finding `unpaginated-list` find a query parameter by its name, in lower case and with its letters and digits only, so `page_size`, `pageSize` and `page[size]` are one name. `paginationParams` holds the names as the document writes them. These count:
+
+- `page`, `page_number`, `page_token`, and the `page[...]` parameters of JSON:API (`page[number]`, `page[size]`, `page[limit]`, `page[offset]`, `page[cursor]`, `page[after]`, `page[before]`)
+- `page_size`, `per_page`, `limit`, `$top`, `max_results`
+- `offset`, `start_index`, `start_at`, `cursor`, `marker`, `after`, `before`, `starting_after`, `ending_before`, `next_token`, `$skiptoken`, `continuation_token`
+- `skip`, `take`, `first` and `last`, only beside another parameter of these lists: `skip` with `take`, `first` with `after`. Alone they can mean something else (`?last=7d`)
+
+`token` does not count, as APIs also use that name for a credential, nor does a `start_at` whose schema is a date, which is a filter.
+
 ---
 
 **Related:** [Configuration](./configuration.md) | [Client Targets](./client-targets.md) | [API Reference](./api-reference.md)

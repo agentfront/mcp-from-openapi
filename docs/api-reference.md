@@ -682,7 +682,7 @@ interface ToolMetadata {
 ```typescript
 interface ResponseHints {
   unboundedArray?: boolean; // A success response in the output schema holds an array with no maxItems (an error's does not count)
-  paginationParams?: string[]; // Query parameters that look like pagination controls (a whole-query parameter never counts)
+  paginationParams?: string[]; // Query parameters that look like pagination controls (see Curation), named as the document names them; a whole-query parameter never counts
   largeResponseRisk?: boolean; // Unbounded array and no pagination controls
   streaming?: boolean; // The operation streams its response: `responseStream` describes the items
 }

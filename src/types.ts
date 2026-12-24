@@ -1351,7 +1351,7 @@ export interface ResponseHints {
    */
   unboundedArray?: boolean;
 
-  /** Query parameters that look like pagination controls (limit, cursor, ...) */
+  /** Query parameters that look like pagination controls (`limit`, `pageToken`, `$skip`, ...), named as the document names them */
   paginationParams?: string[];
 
   /** Unbounded array AND no pagination controls: truncate or shape server-side */

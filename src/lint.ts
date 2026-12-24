@@ -39,8 +39,74 @@ export interface LintResult {
   counts: { error: number; warning: number; info: number };
 }
 
-/** Query-parameter names that read as pagination controls (shared with response hints) */
-export const PAGINATION_PARAM = /^(page|limit|offset|cursor|per_page|pagesize|page_size|after|before)$/i;
+/**
+ * Query parameters that page a list, by their simplified name (`simplifiedName`),
+ * so `pagesize` stands for `pageSize`, `page_size` and `page[size]`. The name
+ * must be one of these as a whole: `created_after` is a filter, and `token` is
+ * not here, as APIs use it for a credential.
+ */
+const PAGING_NAMES = new Set([
+  // The page itself, also as JSON:API's `page[...]` family
+  'page',
+  'pagenumber',
+  'pagetoken',
+  'pageoffset',
+  'pagecursor',
+  'pageafter',
+  'pagebefore',
+  // How much of the list
+  'pagesize',
+  'pagelimit',
+  'perpage',
+  'limit',
+  'top',
+  'maxresults',
+  // Where to go on
+  'offset',
+  'startindex',
+  'startat',
+  'cursor',
+  'marker',
+  'after',
+  'before',
+  'startingafter',
+  'endingbefore',
+  'nexttoken',
+  'skiptoken',
+  'continuationtoken',
+]);
+
+/**
+ * Simplified names that page a list only beside another paging parameter, as
+ * `skip` with `take` and `first` with `last` or `after` do. Alone they are as
+ * likely to mean something else: `?last=7d`, `?first=Ada`.
+ */
+const PAIRED_PAGING_NAMES = new Set(['skip', 'take', 'first', 'last']);
+
+/** A name in lower case with its letters and digits only, of any script: `$top` is `top`, and `limité` is not `limit` */
+function simplifiedName(name: string): string {
+  return name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/** Whether a schema is that of a date, also as a member of a composition: OpenAPI 3.1 writes "or null" as an `anyOf` */
+function isDate(schema: unknown): boolean {
+  return composedSchemas([schema]).some(({ format }) => format === 'date' || format === 'date-time');
+}
+
+/**
+ * The names, as the document writes them, of the query parameters that page a
+ * list. A `start_at` that is a date is a filter, not the index `startAt` is.
+ * Shared with the response hints. Internal.
+ */
+export function paginationParameters(queryParameters: Array<{ name: string; schema: unknown }>): string[] {
+  const known = queryParameters
+    .map(({ name, schema }) => ({ name, simplified: simplifiedName(name), schema }))
+    .filter(({ simplified }) => PAGING_NAMES.has(simplified) || PAIRED_PAGING_NAMES.has(simplified))
+    .filter(({ simplified, schema }) => simplified !== 'startat' || !isDate(schema));
+  const names = new Set(known.map(({ simplified }) => simplified));
+  const paged = names.size > 1 || [...names].some((simplified) => PAGING_NAMES.has(simplified));
+  return paged ? [...new Set(known.map(({ name }) => name))] : [];
+}
 
 /** Nesting depth beyond which schemas measurably hurt agent accuracy */
 const DEEP_SCHEMA_THRESHOLD = 8;
@@ -259,7 +325,10 @@ export function lintDocument(document: object): LintResult {
     const summary: ParameterSummary = {
       pathLevel,
       undescribed: parameters.filter((param) => !param.description).map((param) => param.name),
-      paginated: parameters.some((param) => param.in === 'query' && PAGINATION_PARAM.test(param.name)),
+      paginated:
+        paginationParameters(
+          parameters.filter((param) => param.in === 'query').map(({ name, schema }) => ({ name, schema })),
+        ).length > 0,
     };
     parameterSummaries.set(operation, summary);
     return summary;

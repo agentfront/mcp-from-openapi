@@ -927,3 +927,87 @@ describe('lintDocument on a Swagger 2.0 document', () => {
     await expect(generator.lint()).rejects.toMatchObject({ context: { code: 'SWAGGER_CONVERSION_TOO_LARGE' } });
   });
 });
+
+describe('the parameters that page a list (issue #118)', () => {
+  const string = { type: 'string' };
+  const date = { type: 'string', format: 'date' };
+  const pets = { 'application/json': { schema: { type: 'array', items: string } } };
+  // Each name the library knew before, and each one the issue lists that needs no second beside it
+  const alone = (names: string): Array<[string[]]> => names.split(' ').map((name) => [[name]]);
+
+  /** Whether lint warns, and the hint of the tool: both read the names in one way */
+  const paging = async (parameters: Array<string | { name: string; schema?: object; in?: string }>) => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 'Pets', version: '1' },
+      paths: {
+        '/pets': {
+          get: {
+            operationId: 'listPets',
+            parameters: parameters.map((parameter) => ({
+              in: 'query',
+              schema: string,
+              ...(typeof parameter === 'string' ? { name: parameter } : parameter),
+            })),
+            responses: { 200: { description: 'Pets', content: pets } },
+          },
+        },
+      },
+    } as any);
+    const [tool] = await generator.generateTools();
+    const { paginationParams, largeResponseRisk } = tool.metadata.responseHints!;
+    const warned = (await generator.lint()).findings.some(({ code }) => code === 'unpaginated-list');
+    // A tool is a risk exactly when lint warns about it
+    expect(largeResponseRisk ?? false).toBe(warned);
+    return { warned, paginationParams };
+  };
+
+  it.each([
+    [['limit', 'offset']],
+    [['pageToken', 'maxResults']],
+    [['$top', '$skip']],
+    [['page[number]', 'page[size]']],
+    [['page[cursor]', 'page[limit]']],
+    [['page[offset]', 'page[after]', 'page[before]']],
+    [['perPage', 'pageNumber']],
+    [['per-page', 'page_number']],
+    [['limit', 'starting_after', 'ending_before']],
+    [['startIndex', 'Marker']],
+    [['skip', 'take']],
+    [['limit', 'skip']],
+    [['first', 'last']],
+    [['first', 'after']],
+    [['PAGE', 'Per_Page', 'PageSize']],
+    ...alone('page limit offset cursor per_page pagesize page_size after before'),
+    ...alone('pageToken maxResults $top page[number] page[size] perPage pageNumber starting_after'),
+    ...alone('$skiptoken nextToken next_token continuationToken marker per-page page_number startIndex startAt'),
+  ])('reads %p as paging, and keeps the names as written', async (names) => {
+    expect(await paging(names)).toEqual({ warned: false, paginationParams: names });
+  });
+
+  it.each([
+    ['a credential', ['token']],
+    ['a filter whose name only holds one', ['created_after', 'filter[before]', 'rate_limit', 'homepage', 'page_title']],
+    ['another word of letters outside ASCII', ['limité', 'página', 'ページpage']],
+    ['one that needs a second beside it', ['skip']],
+    ['one that needs a second beside it', ['take']],
+    ['one that needs a second beside it', ['first']],
+    ['one that needs a second beside it', ['last']],
+    ['two spellings of one name', ['last', 'Last']],
+    ['a date to start at', [{ name: 'start_at', schema: date }, 'end_at']],
+    ['a moment to start at', [{ name: 'startAt', schema: { type: 'string', format: 'date-time', nullable: true } }]],
+    ['a date or null to start at', [{ name: 'start_at', schema: { anyOf: [date, { type: 'null' }] } }]],
+    ['a header', [{ name: 'pageToken', in: 'header' }]],
+  ])('does not read %s as paging: %j', async (_label, parameters) => {
+    expect(await paging(parameters)).toEqual({ warned: true, paginationParams: undefined });
+  });
+
+  it('leaves the other parameters out of the hint', async () => {
+    const parameters = ['q', 'pageToken', 'token', 'sort', 'take', { name: 'start_at', schema: date }];
+    expect(await paging(parameters)).toEqual({ warned: false, paginationParams: ['pageToken', 'take'] });
+  });
+
+  it('still reads `after` and `before` as paging when they are dates: a list can go on from the date of its last item', async () => {
+    expect(await paging([{ name: 'before', schema: date }])).toEqual({ warned: false, paginationParams: ['before'] });
+  });
+});
