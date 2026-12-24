@@ -11,7 +11,7 @@ import { createLoopbackServer, type LoopbackHandler } from '../src/__tests__/hel
 import { accepts } from './helpers/ajv';
 import { loadFixture } from './helpers/fixtures';
 import { sendBuiltRequest } from './helpers/http';
-import { startMcpPair, type McpPair } from './helpers/mcp';
+import { startMcpPair, type CallOutcome, type McpPair } from './helpers/mcp';
 
 describe('story: spec → running MCP server', () => {
   let tools: McpOpenAPITool[];
@@ -161,4 +161,52 @@ describe('story: a success response without a schema', () => {
       expect({ given, accepted: accepts(tool.outputSchema, text === '' ? null : JSON.parse(text)) }).toEqual({ given, accepted: true });
     }
   });
+});
+
+/**
+ * An operation whose success has nothing to return: the document describes a
+ * body for the error only, and the SDK client must not hold the success to it.
+ */
+describe('story: a success without a body beside a described error', () => {
+  const schema = { type: 'object', required: ['title'], properties: { title: { type: 'string' } } };
+  const problem = { description: 'Problem', content: { 'application/json': { schema } } };
+  const document = {
+    openapi: '3.2.0',
+    info: { title: 'Pets', version: '1' },
+    servers: [{ url: 'https://api.example.com' }],
+    paths: {
+      '/pets': {
+        get: {
+          operationId: 'watchPets',
+          responses: {
+            '200': { description: 'Events', content: { 'text/event-stream': { itemSchema: { type: 'object' } } } },
+            '400': problem,
+          },
+        },
+        delete: { operationId: 'deletePets', responses: { '204': { description: 'Deleted' }, '404': problem } },
+        put: { operationId: 'resetPets', responses: { '4XX': problem, '2XX': { description: 'Reset' } } },
+      },
+    },
+  };
+
+  it.each([undefined, 'claude', 'openai', 'gemini', 'strict'] as const)(
+    'accepts the results of calls that succeed, and those of calls that fail (target %s)',
+    async (target) => {
+      const generator = await OpenAPIToolGenerator.fromJSON(document);
+      const tools = await generator.generateTools({ target });
+      let outcome: CallOutcome;
+      const pair = await startMcpPair(tools, async () => outcome);
+      try {
+        expect((await pair.client.listTools()).tools).toHaveLength(3);
+        for (const { name } of tools) {
+          outcome = { content: [] };
+          expect(await pair.client.callTool({ name })).toEqual({ content: [] });
+          outcome = { content: [{ type: 'text', text: '{"title":"No pets"}' }], isError: true };
+          expect(await pair.client.callTool({ name })).toMatchObject({ isError: true });
+        }
+      } finally {
+        await pair.shutdown();
+      }
+    },
+  );
 });

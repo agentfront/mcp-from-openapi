@@ -1343,10 +1343,15 @@ export interface ToolMetadata {
  * truncation before the first oversized response happens.
  */
 export interface ResponseHints {
-  /** The success response contains an array without `maxItems` */
+  /**
+   * The success response contains an array without `maxItems`. Read from the
+   * success responses `outputSchema` describes (2xx, or `default` when it
+   * describes no other response), as they are before a client `target`
+   * rewrites them; a list in an error response does not count
+   */
   unboundedArray?: boolean;
 
-  /** Query parameters that look like pagination controls (limit, cursor, ...) */
+  /** Query parameters that look like pagination controls (`limit`, `pageToken`, `$skip`, ...), named as the document names them */
   paginationParams?: string[];
 
   /** Unbounded array AND no pagination controls: truncate or shape server-side */

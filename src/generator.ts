@@ -80,7 +80,7 @@ import {
   withoutBodyExamples,
 } from './parameter-resolver';
 import { hasLostExamples } from './marked-values';
-import { ResponseBuilder, readStatusKey, type ResponseStatus } from './response-builder';
+import { ResponseBuilder, isSuccessStatus, readStatusKey, type ResponseStatus } from './response-builder';
 import {
   SchemaBuilder,
   fitSchemaDepth,
@@ -99,7 +99,7 @@ import {
 import { applyClientTarget } from './client-targets';
 import { applyOverlay } from './overlay';
 import { removeInvalidMcpHeaders } from './mcp-header';
-import { lintDocument, PAGINATION_PARAM, type LintResult } from './lint';
+import { lintDocument, paginationParameters, type LintResult } from './lint';
 import {
   Validator,
   duplicateParameterDiagnostic,
@@ -865,23 +865,39 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
 }
 
 /**
+ * The schemas of the success responses in an output schema as `ResponseBuilder`
+ * makes it: that of one response, or the `anyOf` of several. `statuses`: the
+ * status of each, in its order. `default` (0) counts: it is there only when no
+ * other response is described.
+ */
+function successSchemas(outputSchema: JsonSchema, statuses: ResponseStatus[]): JsonSchema[] {
+  const responses = statuses.length === 1 ? [outputSchema] : outputSchema.anyOf!;
+  return responses.filter((_, index) => isSuccessStatus(statuses[index]) || statuses[index] === 0);
+}
+
+/**
  * Compute response-shaping hints; undefined when there is nothing to say.
+ * `outputSchema`: before the client target transforms, which move or drop its
+ * responses, with the status of each. Only the successes count: a list in an
+ * error is not what a call returns.
  * `streaming`: the operation has a streamed response (`responseStream`).
  */
 function detectResponseHints(
   outputSchema: JsonSchema | undefined,
+  statuses: ResponseStatus[],
   mapper: McpOpenAPITool['mapper'],
+  inputSchema: JsonSchema,
   streaming: boolean,
 ): ToolMetadata['responseHints'] {
   // A whole-query parameter's key is not sent, so it never names a pagination control
-  const paginationParams = [
-    ...new Set(
-      mapper
-        .filter((m) => m.type === 'query' && !m.security && !m.wholeQuery && PAGINATION_PARAM.test(m.key))
-        .map((m) => m.key),
-    ),
-  ];
-  const unboundedArray = outputSchema !== undefined && hasUnboundedArray(outputSchema);
+  const paginationParams = paginationParameters(
+    mapper
+      .filter((m) => m.type === 'query' && !m.security && !m.wholeQuery)
+      .map((m) => ({ name: m.key, schema: ownProperty(inputSchema.properties, m.inputKey) })),
+  );
+  const unboundedArray =
+    outputSchema !== undefined &&
+    successSchemas(outputSchema, statuses).some((response) => hasUnboundedArray(response));
 
   if (!unboundedArray && paginationParams.length === 0 && !streaming) return undefined;
 
@@ -3230,6 +3246,18 @@ export class OpenAPIToolGenerator {
     if (resolvedOutputSchema) resolvedOutputSchema = applyTrim(resolvedOutputSchema, 'output schema');
     if (itemSchema) itemSchema = applyTrim(itemSchema, 'stream item schema');
 
+    // Response-shaping hints, from the responses as they are before a client target rewrites them
+    const responseHints = detectResponseHints(
+      resolvedOutputSchema,
+      responseStatuses,
+      mapper,
+      inputSchema,
+      responseStream !== undefined,
+    );
+    if (responseHints) {
+      metadata.responseHints = responseHints;
+    }
+
     // Client dialect transforms (final step — the emitted schemas must be
     // exactly what the targeted client accepts)
     if (options.target) {
@@ -3246,12 +3274,6 @@ export class OpenAPIToolGenerator {
         resolvedOutputSchema = applyClientTarget(resolvedOutputSchema, options.target, targetOptions);
       }
       if (itemSchema) itemSchema = applyClientTarget(itemSchema, options.target, targetOptions);
-    }
-
-    // Response-shaping hints (computed on the FINAL output schema)
-    const responseHints = detectResponseHints(resolvedOutputSchema, mapper, responseStream !== undefined);
-    if (responseHints) {
-      metadata.responseHints = responseHints;
     }
 
     // Optional compact response summary appended to the description

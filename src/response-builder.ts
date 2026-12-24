@@ -50,6 +50,16 @@ function rangeCovers(status: ResponseStatus, code: number): boolean {
   return typeof status === 'string' && Number.isInteger(code) && Math.floor(code / 100) === Number(status[0]);
 }
 
+/** Whether a status is a success: a code from 200 to 299, or `2XX`. Internal, shared like `readStatusKey`. */
+export function isSuccessStatus(status: unknown): boolean {
+  return status === '2XX' || (typeof status === 'number' && status >= 200 && status < 300);
+}
+
+/** Whether a status is an error: a code from 400, `4XX` or `5XX`. Not a redirect, nor 0 (`default`). Internal. */
+export function isErrorStatus(status: unknown): boolean {
+  return status === '4XX' || status === '5XX' || (typeof status === 'number' && status >= 400);
+}
+
 /**
  * Whether a response is a success (an explicit 2xx, or `2XX`) whose selected
  * media type has no schema (`declaresNoSchema`), so any value is a right
@@ -58,9 +68,13 @@ function rangeCovers(status: ResponseStatus, code: number): boolean {
  * its variant would accept every success too.
  */
 function acceptsAnything(status: ResponseStatus, content: unknown, contentType: string | undefined): boolean {
-  const success = status === '2XX' || (typeof status === 'number' && status >= 200 && status < 300);
   // `content: {}` lists no media type
-  return success && isSpecObject(content) && contentType !== undefined && declaresNoSchema(content[contentType]);
+  return (
+    isSuccessStatus(status) &&
+    isSpecObject(content) &&
+    contentType !== undefined &&
+    declaresNoSchema(content[contentType])
+  );
 }
 
 /** The first candidate with an explicit status code of class `digit` (2 for 200 to 299). */
