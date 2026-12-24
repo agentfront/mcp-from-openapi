@@ -417,8 +417,16 @@ export class ParameterResolver {
         const mediaExamples = this.includeExamples
           ? collectExampleValues(mediaType.example, mediaType.examples)
           : undefined;
-        /* c8 ignore next -- both sides of ?? tested: true by required body tests, false by optional body tests */
-        this.extractBodyParameters(schema, parametersByName, requestBody!.required ?? false, contentType, mediaExamples, mediaType.encoding);
+        this.extractBodyParameters(
+          schema,
+          parametersByName,
+          /* c8 ignore next -- both sides of ?? tested: true by required body tests, false by optional body tests */
+          requestBody!.required ?? false,
+          contentType,
+          textOf(requestBody!.description),
+          mediaExamples,
+          mediaType.encoding,
+        );
       }
     }
 
@@ -521,13 +529,17 @@ export class ParameterResolver {
   }
 
   /**
-   * Extract parameters from request body schema
+   * Extract parameters from request body schema. `description` is the Request
+   * Body Object's own: it goes on the one `body` input. A body whose
+   * properties become inputs has no input it describes; the generator writes
+   * it into the tool's description (`descriptionStrategy: 'full'`).
    */
   private extractBodyParameters(
     schema: SchemaOrBoolean | ReferenceObject,
     parametersByName: Map<string, ParameterInfo[]>,
     required: boolean,
     contentType: string,
+    description?: string,
     mediaExamples?: unknown[],
     encoding?: Record<string, any>,
     prefix = '',
@@ -597,6 +609,8 @@ export class ParameterResolver {
         location: 'body',
         required,
         schema: jsonSchema,
+        // As for a parameter, it replaces the description of the schema, which is often shared by many operations
+        description,
         examples: mediaExamples,
         wholeBody: true,
         serialization: {

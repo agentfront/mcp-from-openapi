@@ -884,3 +884,54 @@ describe('ParameterResolver: a request body without a schema', () => {
     expect(inputOf({ 'text/plain': { itemSchema: null } })).toEqual({ body: { type: 'string', 'x-parameter-location': 'body' } });
   });
 });
+
+describe('ParameterResolver: the description of a request body', () => {
+  const description = 'Ids of the pets to delete, at most 100';
+  const bodyOf = (
+    media: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+    contentType = 'application/json',
+  ) => resolve({ requestBody: { description, content: { [contentType]: media }, ...extra } }).inputSchema.properties;
+
+  it.each([
+    ['an array', { schema: { type: 'array', items: { type: 'string' } } }, 'application/json'],
+    ['a string', { schema: { type: 'string' } }, 'text/plain'],
+    ['a union', { schema: { anyOf: [{ type: 'string' }, { type: 'integer' }] } }, 'application/json'],
+    ['a map', { schema: { type: 'object', additionalProperties: { type: 'string' } } }, 'application/json'],
+    ['a file', { schema: { type: 'string', format: 'binary' } }, 'application/octet-stream'],
+    ['a body without a schema', {}, 'application/json'],
+  ])('is on the body input of %s', (_label, media, contentType) => {
+    expect(bodyOf(media, {}, contentType)).toMatchObject({ body: { description, 'x-parameter-location': 'body' } });
+  });
+
+  it('replaces the description of the schema, as the one of a parameter does', () => {
+    const schema = { type: 'array', items: { type: 'string' }, description: 'A list of ids' };
+    const { inputSchema } = resolve({
+      parameters: [{ name: 'ids', in: 'query', description, schema }],
+      requestBody: { description, content: { 'application/json': { schema } } },
+    });
+
+    expect(inputSchema.properties).toMatchObject({ ids: { description }, body: { description } });
+    // The schema is the document's: it keeps its own
+    expect(schema.description).toBe('A list of ids');
+  });
+
+  it.each([[undefined], [''], [7], [{ text: 'x' }]])(
+    'leaves the one of the schema when the body has no text (%p)',
+    (none) => {
+      const schema = { type: 'array', items: { type: 'string' }, description: 'A list of ids' };
+      expect(bodyOf({ schema }, { description: none })).toMatchObject({ body: { description: 'A list of ids' } });
+    },
+  );
+
+  it('is on no input when the properties of the body are the inputs', () => {
+    const schema = {
+      type: 'object',
+      properties: { ids: { type: 'array', description: 'The ids' }, force: { type: 'boolean' } },
+    };
+    expect(bodyOf({ schema })).toEqual({
+      ids: { type: 'array', description: 'The ids', 'x-parameter-location': 'body' },
+      force: { type: 'boolean', 'x-parameter-location': 'body' },
+    });
+  });
+});

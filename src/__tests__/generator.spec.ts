@@ -4183,6 +4183,97 @@ describe('Description strategies and response summaries', () => {
     expect(await descriptionFor('/bare', { descriptionStrategy: 'full' })).toBe('Operation: getBare\n\nGET /bare');
   });
 
+  describe('the description of a request body', () => {
+    const bodyText = 'The pets to delete, at most 100';
+    const toolFor = async (schema: unknown, options: GenerateOptions = {}, method = 'post', operation: object = {}) => {
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.0.3',
+        info: { title: 'Pets', version: '1.0.0' },
+        servers: [{ url: 'https://api.example.com' }],
+        paths: {
+          '/pets/delete': {
+            [method]: {
+              operationId: 'deletePets',
+              summary: 'Delete pets',
+              requestBody: { description: ` ${bodyText}\n`, content: { 'application/json': { schema } } },
+              responses: { '204': { description: 'Deleted' } },
+              ...operation,
+            },
+          },
+        },
+      });
+      return generator.generateTool('/pets/delete', method, options);
+    };
+    const split = { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' } } } };
+    const whole = { type: 'array', items: { type: 'string' } };
+
+    it('full has it when the properties of the body are the inputs, which cannot carry it', async () => {
+      const tool = await toolFor(split, { descriptionStrategy: 'full' });
+
+      expect(tool.description).toBe(
+        `Delete pets\n\nRequest body: ${bodyText}\n\nOperation: deletePets\n\nPOST /pets/delete`,
+      );
+      expect(buildHttpRequest(tool, { ids: ['a'] })).toMatchObject({ method: 'POST', body: '{"ids":["a"]}' });
+    });
+
+    it('the other strategies do not', async () => {
+      for (const descriptionStrategy of [undefined, 'summaryOnly', 'descriptionOnly', 'combined'] as const) {
+        expect((await toolFor(split, { descriptionStrategy })).description).toBe('Delete pets');
+      }
+    });
+
+    it('is on the body input, and only there, when the body is one input', async () => {
+      const tool = await toolFor(whole, { descriptionStrategy: 'full' });
+
+      expect(tool.inputSchema.properties).toMatchObject({ body: { type: 'array', description: ` ${bodyText}\n` } });
+      expect(tool.description).toBe('Delete pets\n\nOperation: deletePets\n\nPOST /pets/delete');
+      expect(buildHttpRequest(tool, { body: ['a'] })).toMatchObject({ method: 'POST', body: '["a"]' });
+    });
+
+    it('is not repeated, nor written for a body without a description', async () => {
+      const full = { descriptionStrategy: 'full' } as const;
+      const same = `Delete pets\n\n${bodyText}\n\nOperation: deletePets\n\nPOST /pets/delete`;
+      expect((await toolFor(split, full, 'post', { description: bodyText })).description).toBe(same);
+      const summary = `${bodyText}\n\nOperation: deletePets\n\nPOST /pets/delete`;
+      expect((await toolFor(split, full, 'post', { summary: bodyText })).description).toBe(summary);
+
+      const content = { 'application/json': { schema: split } };
+      for (const description of [undefined, ' ', 7]) {
+        const tool = await toolFor(split, full, 'post', { requestBody: { description, content } });
+        expect(tool.description).toBe('Delete pets\n\nOperation: deletePets\n\nPOST /pets/delete');
+      }
+    });
+
+    it('is left out for a body the tool does not take', async () => {
+      // A GET body whose media type has no schema is no input
+      const tool = await toolFor(undefined, { descriptionStrategy: 'full' }, 'get');
+
+      expect(tool.mapper).toEqual([]);
+      expect(tool.description).toBe('Delete pets\n\nOperation: deletePets\n\nGET /pets/delete');
+    });
+
+    it('comes from the in: body parameter of a Swagger 2.0 document', async () => {
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        swagger: '2.0',
+        info: { title: 'Pets', version: '1.0.0' },
+        host: 'api.example.com',
+        consumes: ['application/json'],
+        paths: {
+          '/pets/delete': {
+            post: {
+              operationId: 'deletePets',
+              parameters: [{ name: 'ids', in: 'body', required: true, description: bodyText, schema: whole }],
+              responses: { '204': { description: 'Deleted' } },
+            },
+          },
+        },
+      });
+      const tool = await generator.generateTool('/pets/delete', 'post');
+
+      expect(tool.inputSchema.properties).toMatchObject({ body: { description: bodyText } });
+    });
+  });
+
   it('extension description overrides beat the strategy', async () => {
     const spec = JSON.parse(JSON.stringify(describedSpec));
     spec.paths['/full'].get['x-mcp'] = { description: 'From extension.' };

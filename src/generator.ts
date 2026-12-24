@@ -917,12 +917,27 @@ function unresolvedReference(method: string, path: string, pointer: string, cons
   };
 }
 
-/** Assemble the tool description per the configured strategy. */
+/**
+ * The description of a request body whose properties are the inputs, which no
+ * input can carry; `undefined` for a body that is one input (it is on that
+ * input) and for one the tool does not take.
+ */
+function splitBodyDescription(operation: OperationObject, mapper: ParameterMapper[]): string | undefined {
+  if (!mapper.some((entry) => entry.type === 'body' && !entry.wholeBody)) return undefined;
+  const description = ownProperty(operation.requestBody, 'description');
+  return typeof description === 'string' ? description.trim() : undefined;
+}
+
+/**
+ * Assemble the tool description per the configured strategy.
+ * `bodyDescription` is what `splitBodyDescription` gives: only `full` has it.
+ */
 function composeDescription(
   operation: OperationObject,
   method: string,
   pathStr: string,
   strategy: 'summaryOnly' | 'descriptionOnly' | 'combined' | 'full',
+  bodyDescription?: string,
 ): string {
   // The method as sent: a standard one upper-cased, an additional one as written
   const fallback = `${wireMethod(method)} ${pathStr}`;
@@ -941,6 +956,9 @@ function composeDescription(
       const parts: string[] = [];
       if (summary) parts.push(summary);
       if (description && description !== summary) parts.push(description);
+      if (bodyDescription && bodyDescription !== summary && bodyDescription !== description) {
+        parts.push(`Request body: ${bodyDescription}`);
+      }
       if (operation.operationId) parts.push(`Operation: ${operation.operationId}`);
       parts.push(fallback);
       return parts.join('\n\n');
@@ -3041,7 +3059,13 @@ export class OpenAPIToolGenerator {
     // Generate description (extension override > strategy)
     const description =
       overrides.description ??
-      composeDescription(operation, method, pathStr, options.descriptionStrategy ?? 'summaryOnly');
+      composeDescription(
+        operation,
+        method,
+        pathStr,
+        options.descriptionStrategy ?? 'summaryOnly',
+        splitBodyDescription(operation, mapper),
+      );
 
     // Display title (MCP Tool.title): extension override, else operation summary
     const title = overrides.title ?? operation.summary;

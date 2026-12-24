@@ -263,6 +263,8 @@ Bodies that cannot be flattened into named properties become a single `body` inp
 [{ inputKey: "body", type: "body", key: "body", wholeBody: true, serialization: { contentType: "application/json" } }]
 ```
 
+The `description` of the request body becomes the description of the `body` input. It replaces the one of the schema, as the description of a parameter does: the schema is often shared, while the request body says what this operation does with it. When the properties of the body are separate inputs, no input can carry it, so only [`descriptionStrategy: 'full'`](./curation.md#trimming-and-descriptions) shows it, in the tool's description.
+
 ### Bodies without a schema
 
 OpenAPI does not require a `schema` in a media type: `application/octet-stream: {}` is any file, and `application/json: {}` any JSON value. Such a body is one whole-body parameter too, `body`, required when the request body is:

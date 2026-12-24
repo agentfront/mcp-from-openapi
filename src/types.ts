@@ -1851,7 +1851,9 @@ export interface GenerateOptions {
    * - `summaryOnly` (default): summary, else description, else `METHOD path`
    * - `descriptionOnly`: description, else summary, else `METHOD path`
    * - `combined`: summary + blank line + description (whichever exist)
-   * - `full`: summary, description, `Operation: <id>`, and `METHOD path`
+   * - `full`: summary, description, `Request body: <its description>` when the
+   *   body's properties are separate inputs (else it is on the `body` input),
+   *   `Operation: <id>`, and `METHOD path`
    * An `x-mcp`-family description override always wins over the strategy.
    * @default 'summaryOnly'
    */
