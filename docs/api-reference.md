@@ -358,7 +358,9 @@ lintDocument(document: object): LintResult
 
 ### toSdkTool
 
-Shape a tool for the official MCP SDK's `registerTool(name, config, handler)` — pass the SDK v2 `fromJsonSchema` to wrap schemas; without it, raw JSON Schemas are returned. A schema of an error response alone, which `tool.outputSchema` is when the document describes no success or only a stream, is left out: a client would check the results of successful calls against it.
+Shape a tool for the official MCP SDK's `registerTool(name, config, handler)` — pass the SDK v2 `fromJsonSchema` to wrap schemas; without it, raw JSON Schemas are returned.
+
+`outputSchema` is passed on only when its root is `type: 'object'`, as a client of SDK v1 rejects a tool list with any other. Left out are an array, a scalar or `null`, and the union of several responses, which most operations have with the default `includeAllResponses: true`; `includeAllResponses: false` keeps more of them. A schema of an error response alone, which `tool.outputSchema` is when the document describes no success or only a stream, is left out too: a client would check the results of successful calls against it. `tool.outputSchema` still holds each of them. See [Output Schemas in the MCP SDK](./response-schemas.md#output-schemas-in-the-mcp-sdk), also for what a handler must return.
 
 ```typescript
 toSdkTool(tool: McpOpenAPITool): [string, SdkToolConfig]
