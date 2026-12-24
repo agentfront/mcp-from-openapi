@@ -59,11 +59,15 @@ function jsonLength(value: unknown): number {
     return JSON.stringify(value).length;
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
-    if (typeof value === 'string') return value.length;
-    // `{"a":1,"b":2}`: a key takes four characters more than its name, and JSON leaves out an undefined value
+    if (typeof value === 'string') {
+      const middle = Math.ceil(value.length / 2);
+      return jsonLength(value.slice(0, middle)) + jsonLength(value.slice(middle)) - 2; // Without the quotes between them
+    }
+    // `[1,2]` and `{"a":1}`: one character to open, and one after each part
+    if (Array.isArray(value)) return value.reduce<number>((sum, part) => sum + jsonLength(part ?? null) + 1, 1);
     return Object.entries(value as object)
       .filter(([, part]) => part !== undefined)
-      .reduce((sum, [key, part]) => sum + key.length + 4 + jsonLength(part), 1);
+      .reduce((sum, [key, part]) => sum + jsonLength(key) + jsonLength(part) + 2, 1);
   }
 }
 
