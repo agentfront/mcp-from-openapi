@@ -1682,7 +1682,8 @@ export interface LoadOptions {
    * dereferencing and validation, in order. Overlays keep curation
    * (agent-tuned descriptions, `x-mcp` flags) in a separate file that
    * survives spec regeneration. See `applyOverlay` for the supported
-   * JSONPath subset.
+   * JSONPath subset. An action whose target matches nothing changes nothing
+   * and leaves an `OVERLAY_TARGET_UNMATCHED` diagnostic.
    */
   overlays?: import('./overlay').OverlayDocument | import('./overlay').OverlayDocument[];
 
@@ -2204,6 +2205,16 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * directory instead). Recorded at load, without a `path`.
    */
   BASE_URI_TOO_LONG: 'BASE_URI_TOO_LONG',
+  /**
+   * An action of an overlay in `LoadOptions.overlays` has a target that
+   * matched nothing when its turn came, so it changed nothing: a path that was
+   * renamed, a typo, or a node an earlier action removed. The Overlay
+   * Specification calls that a success, so the load goes on. The message
+   * names the overlay (its place in the list and its title), the place of the
+   * action in it, both counted from 0, and the target. Recorded at load,
+   * without a `path`.
+   */
+  OVERLAY_TARGET_UNMATCHED: 'OVERLAY_TARGET_UNMATCHED',
   /**
    * `generator.validate()` could not read a reference the document holds
    * (refused by a `refResolution` rule, missing, not JSON or YAML, a pointer

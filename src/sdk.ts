@@ -16,7 +16,9 @@ export interface SdkToolConfig<TSchema = JsonSchema> {
 
 /**
  * Schema wrapper — pass the SDK v2 `fromJsonSchema` here so schemas are
- * advertised verbatim and validated by the SDK's JSON Schema validator.
+ * advertised verbatim and validated by the SDK's JSON Schema validator. In
+ * TypeScript it needs the cast shown at `toSdkTool`: the SDK types JSON Schema
+ * differently.
  */
 export interface SdkSchemaWrapper<TSchema> {
   fromJsonSchema: (schema: JsonSchema) => TSchema;
@@ -33,12 +35,54 @@ export function toSdkTool<TSchema>(
  * `registerTool(name, config, handler)`:
  *
  * ```ts
- * import { fromJsonSchema } from '@modelcontextprotocol/server'; // SDK v2
+ * import { toSdkTool, buildHttpRequest } from 'mcp-from-openapi';
+ * import { fromJsonSchema, type JsonSchemaType } from '@modelcontextprotocol/server'; // SDK v2
  *
- * for (const tool of await generator.generateTools()) {
- *   server.registerTool(...toSdkTool(tool, { fromJsonSchema }), makeHandler(tool));
+ * for (const tool of await generator.generateTools({ target: 'claude' })) {
+ *   const [name, config] = toSdkTool(tool, {
+ *     // The two packages type JSON Schema differently, so TypeScript needs the cast
+ *     fromJsonSchema: (schema) => fromJsonSchema<Record<string, unknown>>(schema as JsonSchemaType),
+ *   });
+ *   server.registerTool(name, config, async (input) => {
+ *     const request = buildHttpRequest(tool, input);
+ *     const response = await fetch(request.url, {
+ *       method: request.method,
+ *       headers: request.headers,
+ *       body: request.body as RequestInit['body'],
+ *     });
+ *     const text = await response.text();
+ *     // Without a body (a 204), the status is all there is to tell
+ *     const content = [{ type: 'text' as const, text: text || `HTTP ${response.status}` }];
+ *     if (!response.ok) return { content, isError: true };
+ *     if (!config.outputSchema) return { content };
+ *
+ *     // A tool with an output schema must return the value the schema describes
+ *     const structuredContent = parseBody(text);
+ *     const { issues } = await config.outputSchema['~standard'].validate(structuredContent);
+ *     if (!issues) return { content, structuredContent };
+ *
+ *     // The SDK would send its own message instead of the answer. Pass the answer on,
+ *     // and say that the request went through, so that the model does not send it again
+ *     const note = "The request succeeded, but the answer does not match the tool's output schema:";
+ *     return { content: [{ type: 'text', text: note }, ...content], isError: true };
+ *   });
+ * }
+ *
+ * // JSON as its value, no body as null, anything else as the text it is
+ * function parseBody(text: string) {
+ *   if (text === '') return null;
+ *   try {
+ *     return JSON.parse(text);
+ *   } catch {
+ *     return text;
+ *   }
  * }
  * ```
+ *
+ * A tool whose config has an `outputSchema` must return `structuredContent`
+ * that matches it, or an error result; the SDK refuses anything else. A tool
+ * without one returns only text, as above: its answer can be a list or a
+ * single value, and older clients accept only an object there.
  *
  * Without a wrapper the config carries raw JSON Schemas — suitable for the
  * low-level v1 `Server` (`tools/list` handlers) or any framework that accepts

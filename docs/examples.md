@@ -134,7 +134,7 @@ const tools = await generator.generateTools({
   includeAllResponses: true, // Default
 });
 
-// tool.outputSchema = { oneOf: [
+// tool.outputSchema = { anyOf: [
 //   { ..., "x-status-code": 200 },
 //   { ..., "x-status-code": 404 }
 // ]}

@@ -51,7 +51,22 @@ const generator = await OpenAPIToolGenerator.fromURL(specUrl, {
 
 Overlays apply **eagerly at construction** — before dereferencing and validation — so `validate()`, `getDocument()`, `lint()`, and generation all see the same curated document (an overlay can even fix an invalid spec). Actions run in order, each matched node exactly once. `applyOverlay(document, overlay)` is exported for standalone use.
 
-**Update semantics** (per the Overlay spec): object targets deep-merge, array targets append, primitive targets are replaced. `remove: true` deletes matched nodes. Unmatched targets are skipped silently.
+**Update semantics** (per the Overlay spec): object targets deep-merge, array targets append, primitive targets are replaced. `remove: true` deletes matched nodes.
+
+**An action that matches nothing** succeeds and changes nothing, as the Overlay spec says, so the load goes on. That can also mean the API renamed the path: a `remove` then no longer removes, and the operation becomes a tool. So each such action of `LoadOptions.overlays` leaves an `OVERLAY_TARGET_UNMATCHED` warning in `getDiagnostics()`, from the load on. It names the overlay (its place in the list, and `info.title` when it has one), the action's place in it, both counted from 0, and the target:
+
+```typescript
+const unmatched = generator
+  .getDiagnostics()
+  .filter((d) => d.code === "OVERLAY_TARGET_UNMATCHED");
+if (unmatched.length > 0) {
+  throw new Error(unmatched.map((d) => d.message).join("\n"));
+}
+// after the API renamed the path, for the overlay above:
+// Overlay #0, action #1: the target "$.paths['/internal/metrics']" matches nothing, so the action changes nothing
+```
+
+Actions run in order, and each is judged by the document as the actions before it left it. So an action whose target an earlier action of the same overlay (or an earlier overlay) removed is reported too, even though the target is in the source spec. `applyOverlay` on its own returns only the new document and reports nothing.
 
 **Supported JSONPath subset**: `$` root · `.name` / `['name']` children · `.*` / `[*]` wildcards · `[3]` / `[-1]` indices · `[?(@.field)]` / `[?(@.field == 'value')]` / `[?(@.field != 42)]` filters · `..` recursive descent before any of these. Unsupported syntax throws `OverlayError` — nothing is silently ignored.
 

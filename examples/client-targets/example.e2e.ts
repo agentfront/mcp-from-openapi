@@ -1,10 +1,11 @@
 /** Executes the client-targets example and asserts each dialect's rules. */
+import { OpenAPIToolGenerator } from 'mcp-from-openapi';
 import { generateForClients } from './example';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-// A spec that trips every dialect rule: a root oneOf response, a $ref, a
-// uuid format, and an optional property.
+// A spec that trips every dialect rule: two responses (a root anyOf in the
+// output schema), a $ref, a uuid format, and an optional property.
 const spec: any = {
   openapi: '3.0.0',
   info: { title: 'Dialects API', version: '1.0.0' },
@@ -35,9 +36,13 @@ describe('example: client-targets', () => {
   it('emits each provider dialect from the same spec', async () => {
     const byTarget = await generateForClients(spec, ['claude', 'openai', 'gemini', 'strict']);
 
-    // Claude: no top-level output unions — status variants collapse
+    // Claude: no top-level output unions — the status variants, a root anyOf
+    // without a target, collapse
+    const [untargeted] = await (await OpenAPIToolGenerator.fromJSON(spec)).generateTools();
+    expect(untargeted.outputSchema?.anyOf).toHaveLength(2);
     const claude = byTarget['claude'][0];
-    expect((claude.outputSchema as any).oneOf).toBeUndefined();
+    expect(claude.outputSchema).toBeDefined();
+    expect(claude.outputSchema).not.toHaveProperty('anyOf');
 
     // Gemini: no $ref/$defs anywhere, formats demoted
     const gemini = byTarget['gemini'][0];

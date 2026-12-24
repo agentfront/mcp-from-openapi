@@ -130,20 +130,63 @@ The `mapper` array stays public for anyone who needs custom request assembly —
 
 ```typescript
 import { toSdkTool, buildHttpRequest } from "mcp-from-openapi";
-import { fromJsonSchema } from "@modelcontextprotocol/server"; // SDK v2
+import {
+  fromJsonSchema,
+  type JsonSchemaType,
+} from "@modelcontextprotocol/server"; // SDK v2
 
 for (const tool of await generator.generateTools({ target: "claude" })) {
-  server.registerTool(...toSdkTool(tool, { fromJsonSchema }), async (input) => {
+  const [name, config] = toSdkTool(tool, {
+    // The two packages type JSON Schema differently, so TypeScript needs the cast
+    fromJsonSchema: (schema) =>
+      fromJsonSchema<Record<string, unknown>>(schema as JsonSchemaType),
+  });
+  server.registerTool(name, config, async (input) => {
     const request = buildHttpRequest(tool, input);
     const response = await fetch(request.url, {
       method: request.method,
       headers: request.headers,
-      body: request.body as BodyInit,
+      body: request.body as RequestInit["body"],
     });
-    return { content: [{ type: "text", text: await response.text() }] };
+    const text = await response.text();
+    // Without a body (a 204), the status is all there is to tell
+    const content = [
+      { type: "text" as const, text: text || `HTTP ${response.status}` },
+    ];
+    if (!response.ok) return { content, isError: true };
+    if (!config.outputSchema) return { content };
+
+    // A tool with an output schema must return the value the schema describes
+    const structuredContent = parseBody(text);
+    const { issues } =
+      await config.outputSchema["~standard"].validate(structuredContent);
+    if (!issues) return { content, structuredContent };
+
+    // The SDK would send its own message instead of the answer. Pass the answer on,
+    // and say that the request went through, so that the model does not send it again
+    const note =
+      "The request succeeded, but the answer does not match the tool's output schema:";
+    return {
+      content: [{ type: "text", text: note }, ...content],
+      isError: true,
+    };
   });
 }
+
+// JSON as its value, no body as null, anything else as the text it is
+function parseBody(text: string) {
+  if (text === "") return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
 ```
+
+A tool whose `config` has an output schema must return `structuredContent` that matches it. A tool without one returns only text: its answer can be a list or a single value, and older MCP clients accept nothing but an object as `structuredContent`.
+
+For a server that also sends credentials, see the [quickstart-mcp-server example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/quickstart-mcp-server).
 
 ## Documentation
 
