@@ -337,7 +337,6 @@ describe('ParameterResolver: parameters defined with content', () => {
       type: 'array',
       items: { type: 'integer' },
       'x-parameter-location': 'header',
-      'x-mcp-header': 'X-Filter',
       'x-parameter-content-type': 'application/json',
     });
     expect(mapper.map((m) => [m.type, m.required, m.serialization?.contentType])).toEqual([
@@ -390,7 +389,8 @@ describe('ParameterResolver: parameters defined with content', () => {
           ...expected,
           'x-parameter-location': location,
           'x-parameter-content-type': mediaType,
-          ...(location === 'header' && { 'x-mcp-header': 'x-h' }),
+          // Only an input of a type that fits a header has one
+          ...(location === 'header' && 'type' in expected && expected.type === 'string' && { 'x-mcp-header': 'x-h' }),
         });
       }
       expect(mapper.map((entry) => entry.serialization?.contentType)).toEqual([mediaType, mediaType, mediaType, mediaType]);

@@ -5277,7 +5277,9 @@ describe('Modern-spec surface: _meta, icons, x-mcp-header', () => {
     const props = (tool.inputSchema as any).properties;
     expect(props.headerTrace['x-mcp-header']).toBe('trace');
     expect(props.limit['x-mcp-header']).toBeUndefined();
-    expect(props.apiAuth['x-mcp-header']).toBe('X-Auth');
+    // A credential is no header to route on; the mapper has its name
+    expect(props.apiAuth['x-mcp-header']).toBeUndefined();
+    expect(tool.mapper.find((entry) => entry.inputKey === 'apiAuth')).toMatchObject({ type: 'header', key: 'X-Auth' });
   });
 });
 

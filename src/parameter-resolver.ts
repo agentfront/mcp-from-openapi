@@ -29,6 +29,7 @@ import {
 import { GenerationError } from './errors';
 import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
+import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
 
 /**
@@ -674,9 +675,9 @@ export class ParameterResolver {
     // Add parameter metadata. `x-parameter-location` is the mapper type
     // (`query` for a whole-query parameter)
     (schema as any)['x-parameter-location'] = param.location;
-    if (param.location === 'header') {
-      // Original wire header name (conflict renames only change the inputKey)
-      (schema as any)['x-mcp-header'] = param.name;
+    // The name of the API's header: a conflict rename only changes the input key
+    if (param.location === 'header' && canDeclareMcpHeader(param.name, schema)) {
+      schema[MCP_HEADER_KEYWORD] = param.name;
     }
     if (param.style) {
       (schema as any)['x-parameter-style'] = param.style;
@@ -802,9 +803,7 @@ export class ParameterResolver {
 
       // In the input schema: every scheme when `true`, the listed ones when an array; always in the mapper
       const schemeInInput = includeInInput === true || (Array.isArray(includeInInput) && includeInInput.includes(scheme));
-      if (schemeInInput && paramLocation === 'header') {
-        (schema as any)['x-mcp-header'] = headerKey;
-      }
+      // Without `x-mcp-header`: a header shows the credential to every proxy between the client and the server
       entries.push({
         entry: { inputKey, type: paramLocation, key: headerKey, required: !choice, security: securityInfo },
         ...(schemeInInput && { schema }),
@@ -860,7 +859,7 @@ function isIgnoredHeaderParameter(name: string): boolean {
 
 /** The annotations `buildParameterSchema` writes, never taken from the document */
 const RESERVED_PARAMETER_ANNOTATIONS = [
-  'x-mcp-header',
+  MCP_HEADER_KEYWORD,
   'x-parameter-style',
   'x-parameter-explode',
   'x-parameter-content-type',

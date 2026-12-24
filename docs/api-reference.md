@@ -137,7 +137,7 @@ Each property of the input schema carries annotations that mirror its mapper ent
 | Annotation | Set when |
 | --- | --- |
 | `x-parameter-location` | Every parameter and body property: `path`, `query`, `header`, `cookie` or `body` (not a security input). A whole-query parameter is `query` |
-| `x-mcp-header` | A header: the wire header name, which a conflict rename does not change |
+| `x-mcp-header` | A header parameter of the type `string`, `integer` or `boolean` that takes no credential: the name of the API's header ([rules](./modern-mcp-fields.md#x-mcp-header)). For the header of any input, read `key` of its mapper entry |
 | `x-parameter-style` | The parameter declares a `style` (never for a parameter defined with `content`) |
 | `x-parameter-explode` | The parameter declares `explode` (never for a parameter defined with `content`) |
 | `x-parameter-content-type` | The parameter is defined with `content`: the media type its value is serialized in |

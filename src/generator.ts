@@ -98,6 +98,7 @@ import {
 } from './annotations';
 import { applyClientTarget } from './client-targets';
 import { applyOverlay } from './overlay';
+import { removeInvalidMcpHeaders } from './mcp-header';
 import { lintDocument, PAGINATION_PARAM, type LintResult } from './lint';
 import {
   Validator,
@@ -1205,6 +1206,8 @@ export class OpenAPIToolGenerator {
   private parameterIndexes?: WeakMap<object, readonly number[]>;
   /** Swagger 2.0: why the document could not be converted, once that is known */
   private upgradeError?: ParseError;
+  /** What `apiKeyHeaders` found: the document never changes after load */
+  private apiKeyHeaderNames?: ReadonlySet<string>;
   /** Paths (`pathKey`) whose Path Item diagnostics are recorded */
   private readonly walkedPaths = new Set<string>();
 
@@ -3110,6 +3113,7 @@ export class OpenAPIToolGenerator {
     // The schemas with formats resolved and depth bounded (see `finishSchema`);
     // the stream's item schema goes through every step an output schema does
     let resolvedInputSchema = input.finished!;
+    removeInvalidMcpHeaders(resolvedInputSchema, this.apiKeyHeaders());
     let resolvedOutputSchema = output.finished;
     let itemSchema = stream.finished;
 
@@ -3644,6 +3648,25 @@ export class OpenAPIToolGenerator {
     return {
       problem: `names the scheme ${describeValue(target.name)} of this document by URI, but ${notDefined} it`,
     };
+  }
+
+  /**
+   * The headers (in lower case) the API key schemes of the document send
+   * their key in. A header parameter of that name takes a credential, also
+   * when the security of its operation does not name the scheme.
+   */
+  private apiKeyHeaders(): ReadonlySet<string> {
+    if (this.apiKeyHeaderNames === undefined) {
+      const names = new Set<string>();
+      const schemes: unknown = this.getDocument().components?.securitySchemes;
+      for (const scheme of isSpecObject(schemes) ? Object.values(schemes) : []) {
+        if (isSpecObject(scheme) && scheme['type'] === 'apiKey' && scheme['in'] === 'header') {
+          names.add(String(scheme['name']).toLowerCase());
+        }
+      }
+      this.apiKeyHeaderNames = names;
+    }
+    return this.apiKeyHeaderNames;
   }
 
   /** One resolved scheme of a Security Requirement, as tool metadata. */
