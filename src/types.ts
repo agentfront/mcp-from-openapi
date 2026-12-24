@@ -201,7 +201,8 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
  * - OpenAPI 3.0 `nullable: true` -> `type: [..., 'null']` union
  * - OpenAPI 3.0 boolean `exclusiveMinimum`/`exclusiveMaximum` -> numeric form
  * - OpenAPI `example` (singular) -> `examples` array (2020-12 keyword)
- * - OpenAPI-only `xml` metadata is dropped
+ * - OpenAPI-only `xml` metadata is dropped, and so is `id`, which JSON Schema
+ *   draft 4 used for what is `$id` since: validators refuse it
  * - Swagger 2.0 constructs, whatever version the document declares:
  *   `x-nullable` (without `nullable`) reads as `nullable`, `type: file` is
  *   `type: string, format: binary`, and a string `discriminator` becomes
@@ -746,6 +747,8 @@ function enterSchema(
 
   const result: Record<string, unknown> = { ...cleanRest };
   delete result['xml'];
+  // JSON Schema draft 4 called `$id` so. No reference uses it, and Ajv refuses a schema that has it
+  delete result['id'];
   frame.result = result;
 
   // Swagger 2.0 constructs, read whatever version the document declares (a

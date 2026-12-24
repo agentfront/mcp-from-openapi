@@ -212,9 +212,9 @@ describe('story: a success without a body beside a described error', () => {
 });
 
 
-describe('story: a mistake in one operation does not take the other tools away', () => {
+describe('story: one operation does not take the other tools away', () => {
   /** The tools of a document with `GET /health` and `GET /pet`, which answers with `schema` and has the `fields` */
-  const toolsWith = async (schema: unknown, fields: Record<string, unknown> = {}) => {
+  const toolsWith = async (schema: unknown, fields: Record<string, unknown> = {}, schemas: Record<string, unknown> = {}) => {
     const generator = await OpenAPIToolGenerator.fromJSON({
       openapi: '3.1.0',
       info: { title: 'Pets', version: '1' },
@@ -229,6 +229,7 @@ describe('story: a mistake in one operation does not take the other tools away',
           },
         },
       },
+      components: { schemas },
     });
     return { tools: await generator.generateTools(), codes: generator.getDiagnostics().map(({ code }) => code) };
   };
@@ -248,6 +249,28 @@ describe('story: a mistake in one operation does not take the other tools away',
 
     expect(await listed(tools)).toEqual(['health', 'getPet']);
     expect(codes).toEqual(['INVALID_FIELD_TYPE']);
+  });
+
+  // No mistake of the document, where a name is given once: the tool uses the component twice
+  it.each([
+    { $id: 'https://api.example.com/schemas/address' },
+    { $anchor: 'address' },
+    { $dynamicAnchor: 'address' },
+    { id: 'https://api.example.com/schemas/address', $schema: 'http://json-schema.org/draft-04/schema#' },
+    // A validator looks for names in an extension too
+    { 'x-form': { $id: 'https://api.example.com/forms/address', widget: 'map' } },
+  ])('lists every tool when one uses a component named by %j twice (issue #131)', async (names) => {
+    const address = { $ref: '#/components/schemas/Address' };
+    const { tools, codes } = await toolsWith(
+      { type: 'object', properties: { home: address, work: address } },
+      {},
+      { Address: { ...names, type: 'object', properties: { city: { type: 'string' } } } },
+    );
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(codes).toEqual([]);
+    expect(accepts(tools[1].outputSchema, { home: { city: 'Rome' }, work: { city: 'Bern' } })).toBe(true);
+    expect(accepts(tools[1].outputSchema, { home: { city: 'Rome' }, work: { city: 1 } })).toBe(false);
   });
 
   // What an empty line of YAML (`name:`) makes of a schema

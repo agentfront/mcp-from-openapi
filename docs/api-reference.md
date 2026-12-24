@@ -404,7 +404,7 @@ if (isReferenceObject(schema)) {
 
 ### toJsonSchema
 
-Converts OpenAPI schema objects to JSON Schema format. Handles OpenAPI 3.0's boolean `exclusiveMinimum`/`exclusiveMaximum` conversion to numeric format, `nullable`, `example` and `xml`, and three Swagger 2.0 spellings, whatever version the document declares: `x-nullable` (when there is no `nullable`) is read as `nullable`, `type: file` is `type: string, format: binary`, and a string `discriminator` becomes `{ propertyName }`.
+Converts OpenAPI schema objects to JSON Schema format. Handles OpenAPI 3.0's boolean `exclusiveMinimum`/`exclusiveMaximum` conversion to numeric format, `nullable`, `example`, `xml` and `id` (the draft-04 name of `$id`, which validators refuse; both `xml` and `id` are left out), and three Swagger 2.0 spellings, whatever version the document declares: `x-nullable` (when there is no `nullable`) is read as `nullable`, `type: file` is `type: string, format: binary`, and a string `discriminator` becomes `{ propertyName }`.
 
 ```typescript
 toJsonSchema(schema: object | boolean, options?: SchemaConversionOptions): JsonSchema

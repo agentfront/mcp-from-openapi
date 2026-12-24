@@ -150,6 +150,7 @@ import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-c
 import { parseYamlText } from './yaml-document';
 import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
 import { schemaFindings } from './schema-findings';
+import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { classifyMediaType } from './media-type';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
@@ -1224,6 +1225,8 @@ export class OpenAPIToolGenerator {
   private readonly operationLayout: OperationLayout;
   /** Validation of the (dereferenced) document: the document never changes after load, so it runs once */
   private validation?: Promise<ValidationResult>;
+  /** Whether a schema of the document can bring a name into a tool, once that is known (`holdsSchemaNames`) */
+  private schemaNames?: boolean;
   /** Whether the findings on the document's schemas are recorded, with `validate: false` (validation finds them itself) */
   private schemasRead = false;
   /** Diagnostics in the order first noticed, keyed by `diagnosticKey`; at most `MAX_DIAGNOSTICS` */
@@ -3244,6 +3247,14 @@ export class OpenAPIToolGenerator {
     removeInvalidMcpHeaders(resolvedInputSchema, this.apiKeyHeaders());
     let resolvedOutputSchema = output.finished;
     let itemSchema = stream.finished;
+
+    // A component used twice brings its `$id` or `$anchor` twice, which a client refuses. With
+    // `dereference: false` a `$ref` may still use the name, so it stays
+    if (this.options.dereference && (options.formatResolvers || (this.schemaNames ??= holdsSchemaNames(document)))) {
+      for (const schema of [resolvedInputSchema, resolvedOutputSchema, itemSchema]) {
+        if (schema) dropSchemaNames(schema);
+      }
+    }
 
     // Trimming controls (after depth truncation, before client targets so the
     // dialect transforms see the final trimmed shape). Description caps run

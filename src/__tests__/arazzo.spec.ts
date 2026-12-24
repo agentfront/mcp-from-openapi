@@ -637,6 +637,24 @@ describe('fromArazzo components resolution', () => {
     expect(JSON.stringify(tool)).not.toContain('$ref');
   });
 
+  it('leaves out the name of an input that is used twice (issue #131)', async () => {
+    const address = { type: 'object', properties: { city: { type: 'string' } } };
+    const ref = { $ref: '#/components/inputs/address' };
+    const doc = arazzoWith(
+      [
+        simpleWorkflow({
+          inputs: { type: 'object', properties: { petId: { type: 'string' }, billing: ref, shipping: ref } },
+          outputs: { billing: '$inputs.billing', shipping: '$inputs.shipping' },
+        }),
+      ],
+      { components: { inputs: { address: { $id: 'https://api.example.com/address', $anchor: 'address', ...address } } } },
+    );
+    const [tool] = await fromArazzo(doc, { sources: sources() });
+    expect(tool.inputSchema).toMatchObject({ properties: { billing: address, shipping: address } });
+    expect(JSON.stringify([tool.inputSchema, tool.outputSchema])).not.toMatch(/\$id|\$anchor/);
+    expect(tool.outputSchema).toMatchObject({ properties: { billing: address, shipping: address } });
+  });
+
   it('rejects unknown, cyclic, wrong-group, and malformed references', async () => {
     const withInputs = (inputs: any, components: any = {}) =>
       arazzoWith([simpleWorkflow({ inputs, outputs: undefined })], { components });

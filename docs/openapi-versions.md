@@ -1612,6 +1612,17 @@ A cut that removes only `$defs` or `definitions` changes nothing above it. `Sche
 
 A request body (or `allOf` member) whose `additionalProperties` or `unevaluatedProperties` is anything but `false` accepts properties it does not name, which a flattened input could not send. Such a body is now one `body` input (`wholeBody: true`), as is a body whose properties are all `readOnly`. A body without either keyword, or with `additionalProperties: false`, is flattened as before.
 
+### The names of a component are not in the tools
+
+A component of OpenAPI 3.1 or later can name itself (`$id`, `$anchor`, `$dynamicAnchor`) and its dialect (`$schema`). Dereferencing copied the names to every place that refers to the component. A tool that used it twice, such as an order with a billing and a shipping address, then held two schemas of one name: the official SDK client refused it, and with it the whole tool list. They are left out now, since the references are resolved and nothing uses them. A tool's schemas are JSON Schema 2020-12, whatever `$schema` a component had.
+
+Two cases keep a name:
+
+- **A reference that is still there.** A recursive component can refer to itself by its `$id`, and a `$dynamicRef` is not resolved. A tool with such a reference keeps the names. When the component is there more than once, the first keeps the name as written, a further `$id` gets `?copy=2` (`?copy=3`, ...), a further anchor is left out, and a `$dynamicRef` to it is written as `$ref`.
+- **`dereference: false`.** The schemas keep every name, because a `$ref` can use it.
+
+A value of an `x-` extension or of `externalDocs` is no schema, and stays in the tool as written, an `$id` in it too. But a client looks for names there as well, and refused a tool in which such an `$id` or anchor was there twice, or was no valid name. Then those names are left out of all such values of the tool.
+
 ### Fields that only add
 
 `x-parameter-content-type` and `x-parameter-whole-query` on input properties, `wholeQuery` on a mapper entry, `queryString` on a built request, `metadata.servers[].name`, `metadata.responseStream` and `responseHints.streaming`, `LoadOptions.documentUri`, `rule`, `reference`, `base`, `resolved` and `path` on the `context` of a `ParseError`, `context.reason` on an `SsrfError`, `metadata.responseStatusRanges` and the type `ResponseStatusRange`, `upgradeSwagger2` with its options (`documentUri`, `maxEntries`) and result types (`document`, `diagnostics`, `parameterIndexes`, `tooLarge`), `MAX_MEDIA_TYPES_PER_LIST` and `MAX_CONVERSION_ENTRIES`, and the `OAS20` types, the `SWAGGER_*` conversion codes (and `DEREFERENCE_REQUIRED` and `INVALID_BASE_PATH`, validation errors for a Swagger 2.0 document), the `info` severity of a diagnostic and `SpecDiagnostic.document`, and the new warnings (`INVALID_PARAMETER_CONTENT`, `DUPLICATE_PARAMETER`, `PARAMETER_NAME_NOT_STRING`, `REQUIRED_INPUT_ACCEPTS_NOTHING`, `SCHEMA_DEPTH_REDUCED`, `UNSUPPORTED_STREAMING_REQUEST_BODY`, `REQUEST_BODY_WITHOUT_MEDIA_TYPE`, `COOKIE_CONTENT_NOT_SENDABLE`, `QUERYSTRING_WITH_QUERY_CREDENTIAL`, `INVALID_SELF`, `REFUSED_SELF`, `UNRESOLVABLE_SELF`, `BASE_URI_TOO_LONG`; a valid document stays valid, apart from a 3.2 document whose `$self` is not a URI reference, which `validate()` now rejects with `INVALID_SELF`). `fromArazzo` rejects a `loadOptions.documentUri` with an `ArazzoError` (see [Arazzo Workflows](./arazzo.md#sources)).

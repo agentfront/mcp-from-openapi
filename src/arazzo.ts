@@ -20,6 +20,7 @@ import { ArazzoError, SchemaError } from './errors';
 import { collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression } from './arazzo-expressions';
 import { inferAnnotationsFromMethod } from './annotations';
 import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
+import { dropSchemaNames } from './schema-names';
 import { applyClientTarget } from './client-targets';
 import { BUILTIN_FORMAT_RESOLVERS, resolveSchemaFormats } from './format-resolver';
 import { emitToolTypeScript } from './type-signature';
@@ -1117,9 +1118,10 @@ function resolveFormats(schema: JsonSchema, options: ArazzoGenerateOptions): Jso
   return Object.keys(formatResolvers).length > 0 ? resolveSchemaFormats(schema, formatResolvers) : schema;
 }
 
-/** The rest of the generateTool pipeline, after depth truncation: trims → target */
+/** The rest of the generateTool pipeline, after depth truncation (so on a tree of its own): names → trims → target */
 function shapeSchema(schema: JsonSchema, options: ArazzoGenerateOptions, isInputRoot: boolean): JsonSchema {
   let resolved = schema;
+  dropSchemaNames(resolved);
   if (options.stripExamples) resolved = SchemaBuilder.stripExamples(resolved);
   if (options.maxDescriptionLength !== undefined) {
     resolved = SchemaBuilder.capDescriptions(resolved, options.maxDescriptionLength);

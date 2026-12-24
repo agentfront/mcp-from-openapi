@@ -489,6 +489,12 @@ describe('toJsonSchema', () => {
     });
   });
 
+  it('drops `id`, the draft-04 name of `$id`, but not a property of that name (issue #131)', () => {
+    const properties = { id: { type: 'string' } };
+    const schema = { id: 'https://api.example.com/schemas/pet', $id: 'https://api.example.com/schemas/pet', properties };
+    expect(toJsonSchema(schema as SchemaObject)).toEqual({ $id: schema.$id, properties });
+  });
+
   describe('XML Metadata Removal', () => {
     it('should drop the xml keyword', () => {
       const schema: SchemaObject = {

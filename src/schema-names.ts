@@ -1,0 +1,207 @@
+/**
+ * The names a component carries into a tool (`$id`, `$anchor`,
+ * `$dynamicAnchor`) and the dialect it was written in (`$schema`).
+ *
+ * In the document a name is given once. Dereferencing copies the component,
+ * name included, to every place that refers to it, and JSON Schema 2020-12
+ * (sections 8.2.2 and 9.1.2) lets a validator refuse a schema in which two
+ * schemas have one name. The official SDK does, and then the whole tool list
+ * is lost. Once references are resolved nothing uses the names, so they go.
+ *
+ * Internal: not part of the barrel.
+ *
+ * @module
+ */
+import { isSpecObject } from 'openapi-spec';
+import type { JsonSchema } from './types';
+import { SCHEMA_LIST_KEYWORDS, SCHEMA_MAP_KEYWORDS, SCHEMA_SINGLE_KEYWORDS } from './types';
+
+type SchemaRecord = Record<string, unknown>;
+
+const ANCHOR_KEYWORDS = ['$dynamicAnchor', '$anchor'] as const;
+const DIALECT = ['$schema'] as const;
+/** The keywords that give a schema a name or a dialect. */
+const NAME_KEYWORDS = ['$id', ...ANCHOR_KEYWORDS, ...DIALECT] as const;
+
+/**
+ * Whether anything in `document` below its root has one of `NAME_KEYWORDS` as
+ * a key. Hardly any document does, and then no tool made from it needs
+ * `dropSchemaNames`, which reads every tool's schemas whole: on a document
+ * whose tools share large components, a third of the time generation takes.
+ * What is no schema counts too: that only costs the time.
+ */
+export function holdsSchemaNames(document: object): boolean {
+  const seen = new Set<object>();
+  const pending: unknown[] = Object.values(document);
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    if (NAME_KEYWORDS.some((keyword) => Object.hasOwn(value, keyword))) return true;
+    for (const child of Object.values(value)) if (typeof child === 'object') pending.push(child);
+  }
+  return false;
+}
+
+/** A name that `$anchor` can give; the official SDK refuses a schema over any other */
+const ANCHOR = /^[a-z_][-a-z0-9._]*$/i;
+
+/** A schema with an `$id`, or the root: what the anchors in it belong to */
+interface Resource {
+  uri: string;
+  anchors: Set<string>;
+  /** Those there more than once */
+  repeated: Set<string>;
+}
+
+/** An object of a tool's schema in which a validator looks for names, and the one that holds it */
+interface Holder {
+  readonly schema: SchemaRecord;
+  readonly within: Holder | undefined;
+  /** No schema but a value (of an `x-` extension, `externalDocs`, ...): a name in it is none to anyone but a validator */
+  readonly value: boolean;
+}
+
+/** Keywords whose value is a map of subschemas */
+const MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', 'dependencies', ...SCHEMA_MAP_KEYWORDS]);
+/** Keywords whose value is one subschema or a list of them */
+const SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
+  ...['items', 'additionalProperties', 'not'],
+  ...SCHEMA_LIST_KEYWORDS,
+  ...SCHEMA_SINGLE_KEYWORDS,
+]);
+/** Keywords whose value a validator takes as it is */
+const LITERAL_KEYWORDS: ReadonlySet<string> = new Set(['default', 'const', 'enum']);
+
+/**
+ * What `holder` holds. A validator does not know an `x-` extension or
+ * `externalDocs`, and reads an object under such a keyword like a subschema
+ * (and in it, `properties` like a map of them), but no list. A property named
+ * `$id` is not a name.
+ */
+function heldBy(holder: Holder): Holder[] {
+  const held: Holder[] = [];
+  const add = (schema: unknown, value: boolean): void => {
+    if (isSpecObject(schema)) held.push({ schema, within: holder, value });
+  };
+  for (const [keyword, value] of Object.entries(holder.schema)) {
+    if (value === null || typeof value !== 'object' || LITERAL_KEYWORDS.has(keyword)) continue;
+    if (MAP_KEYWORDS.has(keyword)) for (const member of Object.values(value)) add(member, holder.value);
+    else if (!SCHEMA_KEYWORDS.has(keyword)) add(value, true);
+    else if (Array.isArray(value)) for (const member of value) add(member, holder.value);
+    else add(value, holder.value);
+  }
+  return held;
+}
+
+function resolveUri(id: string, base: string): string {
+  const against = base === '' ? undefined : base;
+  return (URL.canParse(id, against) ? new URL(id, against).href : id).replace(/#$/, '');
+}
+
+/**
+ * Takes the names and `$schema` out of `root`, a tree of its own (as
+ * `SchemaBuilder.truncateDepth` makes it), which is changed in place: every
+ * tool schema is JSON Schema 2020-12, whatever a component was written in.
+ *
+ * A tool can still refer by name: a recursive component that names itself by
+ * its `$id` keeps that `$ref`, and `$dynamicRef` is never resolved. Then the
+ * names stay, and only a second use is changed (`keepOneOfEach`).
+ *
+ * An `$id` in an `x-` extension is data, which the tool keeps as written,
+ * unless a client would refuse the tool over it (`dropRefusedValues`).
+ */
+export function dropSchemaNames(root: JsonSchema): void {
+  // The outermost come first, and those are cut the least
+  const holders: Holder[] = [{ schema: root as SchemaRecord, within: undefined, value: false }];
+  let named = false;
+  let referred = false;
+  for (const holder of holders) {
+    const { schema, value } = holder;
+    named ||= NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined);
+    referred ||= !value && (typeof schema['$ref'] === 'string' || typeof schema['$dynamicRef'] === 'string');
+    for (const held of heldBy(holder)) holders.push(held);
+  }
+  if (!named) return;
+
+  const schemas = holders.filter(({ value }) => !value);
+  for (const { schema } of schemas) for (const keyword of referred ? DIALECT : NAME_KEYWORDS) delete schema[keyword];
+  if (referred) keepOneOfEach(schemas);
+  dropRefusedValues(holders);
+}
+
+/**
+ * Makes the names of `schemas` unique: a further use of an `$id` becomes one
+ * of its own (`?copy=2`), which leaves the references in that copy as they
+ * are, and a further anchor goes, since the first one is on the same
+ * component. A `$dynamicRef` to such an anchor becomes a `$ref`: the two mean
+ * the same inside one `$id`, but Ajv finds a `$dynamicAnchor` only on the way
+ * it came, and checks a value it reaches through the copy against the root
+ * instead.
+ */
+function keepOneOfEach(schemas: readonly Holder[]): void {
+  const resources = new Map<Holder | undefined, Resource>();
+  const uses = new Map<string, number>();
+  for (const holder of schemas) {
+    const { schema, within } = holder;
+    let resource = resources.get(within) ?? { uri: '', anchors: new Set(), repeated: new Set() };
+    const id = schema['$id'];
+    if (typeof id === 'string') {
+      const uri = resolveUri(id, resource.uri);
+      resource = { uri, anchors: new Set(), repeated: new Set() };
+      const use = (uses.get(uri) ?? 0) + 1;
+      uses.set(uri, use);
+      if (use > 1) schema['$id'] = `${id.replace(/#$/, '')}${id.includes('?') ? '&' : '?'}copy=${use}`;
+    }
+    resources.set(holder, resource);
+    for (const keyword of ANCHOR_KEYWORDS) {
+      const anchor = schema[keyword];
+      if (typeof anchor !== 'string') continue;
+      if (resource.anchors.has(anchor)) {
+        delete schema[keyword];
+        resource.repeated.add(anchor);
+      } else resource.anchors.add(anchor);
+    }
+  }
+  for (const holder of schemas) {
+    const { schema } = holder;
+    const reference = schema['$dynamicRef'];
+    if (typeof reference !== 'string' || schema['$ref'] !== undefined) continue;
+    if (!resources.get(holder)!.repeated.has(reference.slice(1))) continue;
+    delete schema['$dynamicRef'];
+    schema['$ref'] = reference;
+  }
+}
+
+/**
+ * Takes `$id` and the anchors out of the values of a tool that are no schemas
+ * if one of them is there twice (or in a schema as well), or is no name at
+ * all. All of them, so that every copy of a component looks the same.
+ */
+function dropRefusedValues(holders: readonly Holder[]): void {
+  const uris = new Map<Holder | undefined, string>();
+  const names = new Set<string>();
+  let refused = false;
+  for (const holder of holders) {
+    const { schema, within } = holder;
+    let uri = uris.get(within) ?? '';
+    const given: string[] = [];
+    const id = schema['$id'];
+    if (typeof id === 'string') given.push((uri = resolveUri(id, uri)));
+    uris.set(holder, uri);
+    for (const keyword of ANCHOR_KEYWORDS) {
+      const anchor = schema[keyword];
+      if (typeof anchor !== 'string') continue;
+      refused ||= !ANCHOR.test(anchor);
+      given.push(`${uri}#${anchor}`);
+    }
+    for (const name of given) {
+      refused ||= names.has(name);
+      names.add(name);
+    }
+  }
+  if (!refused) return;
+  for (const { schema, value } of holders) {
+    if (value) for (const keyword of ['$id', ...ANCHOR_KEYWORDS]) delete schema[keyword];
+  }
+}
