@@ -362,6 +362,8 @@ Shape a tool for the official MCP SDK's `registerTool(name, config, handler)` â€
 
 `outputSchema` is passed on only when its root is `type: 'object'`, as a client of SDK v1 rejects a tool list with any other. Left out are an array, a scalar or `null`, and the union of several responses, which most operations have with the default `includeAllResponses: true`; `includeAllResponses: false` keeps more of them. A schema of an error response alone, which `tool.outputSchema` is when the document describes no success or only a stream, is left out too: a client would check the results of successful calls against it. `tool.outputSchema` still holds each of them. See [Output Schemas in the MCP SDK](./response-schemas.md#output-schemas-in-the-mcp-sdk), also for what a handler must return.
 
+The handler has to match the config. When the config has an `outputSchema`, a success must return `structuredContent` that matches it (the SDK turns anything else into an error, after the request was sent), and a failure returns `isError: true` with the answer of the API as text. Without an `outputSchema`, the text is the whole result. The README has a handler that does all of it, and the TypeScript cast `fromJsonSchema` needs: [Serving with the Official MCP SDK](../README.md#serving-with-the-official-mcp-sdk).
+
 ```typescript
 toSdkTool(tool: McpOpenAPITool): [string, SdkToolConfig]
 toSdkTool<TSchema>(tool: McpOpenAPITool, wrapper?: SdkSchemaWrapper<TSchema>): [string, SdkToolConfig<TSchema>]
