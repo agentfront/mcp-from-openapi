@@ -97,7 +97,8 @@ import {
   resolveExtensionEnabled,
 } from './annotations';
 import { applyClientTarget } from './client-targets';
-import { applyOverlay } from './overlay';
+import { applyOverlayActions } from './overlay';
+import type { OverlayDocument, UnmatchedAction } from './overlay';
 import { removeInvalidMcpHeaders } from './mcp-header';
 import { lintDocument, paginationParameters, type LintResult } from './lint';
 import {
@@ -242,6 +243,32 @@ function fromValidationWarning(warning: ValidationWarning): SpecDiagnostic {
     code: warning.code ?? 'VALIDATION_WARNING',
     message: warning.message,
     path: warning.path,
+  };
+}
+
+/** Longest stretch of an overlay target quoted in a diagnostic: a target holds a path key and often a filter. */
+const OVERLAY_TARGET_MAX_LENGTH = 256;
+
+/**
+ * The `OVERLAY_TARGET_UNMATCHED` warning for an action that changed nothing.
+ * It has no `path`: there is nothing in the document to point at. The places
+ * count from 0, as in the messages of `OverlayError`, and make the message of
+ * each action its own, so two actions with one target are two findings.
+ */
+function unmatchedOverlayAction(
+  overlay: OverlayDocument,
+  overlayIndex: number,
+  { index, target }: UnmatchedAction,
+): SpecDiagnostic {
+  const title = ownProperty(overlay.info, 'title');
+  const name =
+    typeof title === 'string' ? `Overlay #${overlayIndex} (${describeValue(title)})` : `Overlay #${overlayIndex}`;
+  return {
+    severity: 'warning',
+    code: DIAGNOSTIC_CODES.OVERLAY_TARGET_UNMATCHED,
+    message:
+      `${name}, action #${index}: the target ${describeValue(target, OVERLAY_TARGET_MAX_LENGTH)} matches nothing, ` +
+      'so the action changes nothing',
   };
 }
 
@@ -1259,8 +1286,10 @@ export class OpenAPIToolGenerator {
     // other method ran first.
     if (this.options.overlays) {
       const overlays = Array.isArray(this.options.overlays) ? this.options.overlays : [this.options.overlays];
-      for (const overlay of overlays) {
-        this.document = applyOverlay(this.document, overlay);
+      for (const [index, overlay] of overlays.entries()) {
+        const { document: patched, unmatched } = applyOverlayActions(this.document, overlay);
+        this.document = patched;
+        for (const action of unmatched) this.addDiagnostic(unmatchedOverlayAction(overlay, index, action));
       }
     }
 
@@ -1320,8 +1349,10 @@ export class OpenAPIToolGenerator {
    * order first noticed, each finding once (`DIAGNOSTIC_CODES` lists every
    * code). It grows as the generator works:
    *
-   * 1. at load: the declared version (`NEWER_OPENAPI_VERSION` for a 3.x minor
-   *    newer than 3.2, `CONFLICTING_VERSION_FIELDS`, and
+   * 1. at load: each action of `LoadOptions.overlays` whose target matched
+   *    nothing (`OVERLAY_TARGET_UNMATCHED`, without a `path`), the declared
+   *    version (`NEWER_OPENAPI_VERSION` for a 3.x minor newer than 3.2,
+   *    `CONFLICTING_VERSION_FIELDS`, and
    *    `INVALID_OPENAPI_VERSION` / `MISSING_OPENAPI_VERSION` for a version that
    *    validation rejects — useful with `validate: false`), and why `$self`
    *    is not used when it is present and ignored (`INVALID_SELF`,

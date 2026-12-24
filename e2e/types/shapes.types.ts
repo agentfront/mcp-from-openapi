@@ -461,6 +461,9 @@ export type DiagnosticCodes = [
   // examples that take too long to clean of readOnly or writeOnly values
   Expect<Extends<'EXAMPLES_OMITTED', DiagnosticCode>>,
   Expect<Equal<(typeof DIAGNOSTIC_CODES)['EXAMPLES_OMITTED'], 'EXAMPLES_OMITTED'>>,
+  // an overlay action whose target matched nothing
+  Expect<Extends<'OVERLAY_TARGET_UNMATCHED', DiagnosticCode>>,
+  Expect<Equal<(typeof DIAGNOSTIC_CODES)['OVERLAY_TARGET_UNMATCHED'], 'OVERLAY_TARGET_UNMATCHED'>>,
 ];
 
 /**

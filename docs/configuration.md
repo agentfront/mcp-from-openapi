@@ -34,7 +34,7 @@ const generator = await OpenAPIToolGenerator.fromURL(url, {
 | `followRedirects` | `boolean`                              | `true`  | Follow HTTP redirects when loading from URL                                                                                                                                                         |
 | `refResolution`   | `RefResolutionOptions`                 | `{}`    | Security settings for `$ref` resolution |
 | `secureDefaults`  | `boolean`                              | `false` | One-flag strict posture for untrusted specs: redirects off, external `$ref` resolution disabled, and `maxTotalSchemaNodes` 10,000,000 unless set (a reference to the document's own URI is not external: it is still resolved, without a fetch). Explicit values win **per key** — tightening one `refResolution` knob keeps the rest of the preset |
-| `overlays`        | `OverlayDocument \| OverlayDocument[]` | -       | OpenAPI Overlay 1.0 docs applied before dereferencing/validation — see [Curation](./curation.md)                                                                                                    |
+| `overlays`        | `OverlayDocument \| OverlayDocument[]` | -       | OpenAPI Overlay 1.0 docs applied before dereferencing/validation — see [Curation](./curation.md); an action that matches nothing leaves an `OVERLAY_TARGET_UNMATCHED` diagnostic                    |
 
 ### RefResolutionOptions
 

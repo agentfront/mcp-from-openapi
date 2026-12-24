@@ -605,6 +605,9 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   // fail the load. Recorded when the generator is created, from `fromURL` (a long final URL) or `fromFile`; a
   // document the story parses from text has no retrieval URI to be too long
   'BASE_URI_TOO_LONG',
+  // an overlay action whose target matched nothing. Recorded when the generator is created with `overlays`, which the
+  // story never passes
+  'OVERLAY_TARGET_UNMATCHED',
   // a validation error, never a `getDiagnostics()` entry: `validate()` returns it, instead of throwing, for a
   // reference that cannot be read. Listed so that one that ever appears there is reported, not unclassified;
   // the story below pins that it is returned and not recorded

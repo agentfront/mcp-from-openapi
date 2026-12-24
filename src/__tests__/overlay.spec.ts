@@ -432,3 +432,118 @@ describe('overlays LoadOption', () => {
     expect(tool.title).toBe('Second');
   });
 });
+
+describe('overlay actions that match nothing', () => {
+  const load = (overlays: OverlayDocument | OverlayDocument[]) =>
+    OpenAPIToolGenerator.fromJSON(baseDoc(), { overlays });
+  const messages = (generator: OpenAPIToolGenerator): string[] =>
+    generator
+      .getDiagnostics()
+      .filter((diagnostic) => diagnostic.code === 'OVERLAY_TARGET_UNMATCHED')
+      .map((diagnostic) => diagnostic.message);
+
+  it.each([
+    ['remove', { remove: true }],
+    ['update', { update: { description: 'Agent-tuned.' } }],
+  ])('reports a %s whose path is not in the document, and applies the other actions', async (_kind, change) => {
+    const generator = await load(
+      overlayWith([
+        { target: "$.paths['/users'].post", ...change },
+        { target: "$.paths['/user'].get", ...change },
+      ]),
+    );
+
+    // There at load, before anything else ran
+    const expected = {
+      severity: 'warning',
+      code: 'OVERLAY_TARGET_UNMATCHED',
+      message:
+        `Overlay #0 ("Test overlay"), action #1: the target "$.paths['/user'].get" matches nothing, ` +
+        'so the action changes nothing',
+    };
+    expect(generator.getDiagnostics()).toEqual([expected]);
+
+    // The action still succeeds: the document is valid and makes its tools
+    expect(await generator.validate()).toMatchObject({ valid: true });
+    const tools = await generator.generateTools();
+    expect(tools.map((tool) => tool.name)).toContain('listUsers');
+    expect(messages(generator)).toEqual([expected.message]);
+  });
+
+  it('names each action by its overlay and its place, also when two have the same target', async () => {
+    const missing = { target: "$.paths['/gone']", remove: true };
+    const untitled: OverlayDocument = {
+      overlay: '1.0.0',
+      actions: [missing, { target: '$.info', update: {} }, missing],
+    };
+    // An overlay is often parsed from a file: a title that is no string is not quoted
+    const badTitle = { ...overlayWith([missing]), info: { title: 7 } } as any;
+    const target = `the target "$.paths['/gone']" matches nothing, so the action changes nothing`;
+
+    expect(messages(await load([overlayWith([missing]), untitled, badTitle]))).toEqual([
+      `Overlay #0 ("Test overlay"), action #0: ${target}`,
+      `Overlay #1, action #0: ${target}`,
+      `Overlay #1, action #2: ${target}`,
+      `Overlay #2, action #0: ${target}`,
+    ]);
+  });
+
+  it('judges each action against the document as the actions before it left it', async () => {
+    const remove = { target: "$.paths['/users']", remove: true };
+    const update = { target: "$.paths['/users'].get", update: { summary: 'List' } };
+    const at = (overlay: number, action: number, target: string) =>
+      `Overlay #${overlay} ("Test overlay"), action #${action}: the target "${target}" matches nothing, so the action changes nothing`;
+
+    // Removed by an earlier action, of the same overlay or of one before it
+    expect(messages(await load(overlayWith([remove, update])))).toEqual([at(0, 1, update.target)]);
+    expect(messages(await load([overlayWith([remove]), overlayWith([update])]))).toEqual([at(1, 0, update.target)]);
+    // In the other order both match
+    expect(messages(await load(overlayWith([update, remove])))).toEqual([]);
+    // Added by an earlier action
+    const add = { target: '$.paths', update: { '/new': { get: { responses: { 200: { description: 'OK' } } } } } };
+    expect(
+      messages(await load(overlayWith([add, { target: "$.paths['/new'].get", update: { summary: 'New' } }]))),
+    ).toEqual([]);
+  });
+
+  it('says nothing about an action that matches, whatever the update changes', async () => {
+    const generator = await load(
+      overlayWith([
+        { target: '$', update: {} },
+        { target: '$.info.title', update: 'Base API' },
+        { target: "$..parameters[?(@.name == 'X-Trace')]", remove: true },
+      ]),
+    );
+    expect(generator.getDiagnostics()).toEqual([]);
+  });
+
+  it('reports a filter and a wildcard that select nothing', async () => {
+    const targets = ["$..parameters[?(@.name == 'offset')]", '$.info.title.*', '$.tags[4]'];
+    const generator = await load(overlayWith(targets.map((target) => ({ target, remove: true }))));
+    expect(messages(generator)).toHaveLength(3);
+    targets.forEach((target, index) =>
+      expect(messages(generator)[index]).toContain(`action #${index}: the target "${target}"`),
+    );
+  });
+
+  it('cuts and escapes the text of the overlay', async () => {
+    const [message] = messages(
+      await load({
+        ...overlayWith([{ target: `$['${'a'.repeat(300)}']`, remove: true }]),
+        info: { title: 'Two\nlines' },
+      }),
+    );
+    expect(message).toBe(
+      `Overlay #0 ("Two\\nlines"), action #0: the target "$['${'a'.repeat(253)}..." matches nothing, so the action changes nothing`,
+    );
+  });
+
+  it('does not point into either document of a Swagger 2.0 description', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      { swagger: '2.0', info: { title: 'T', version: '1' }, host: 'api.example.com', paths: {} },
+      { overlays: overlayWith([{ target: '$.servers', remove: true }]) },
+    );
+    const [diagnostic] = generator.getDiagnostics();
+    expect(Object.keys(diagnostic)).toEqual(['severity', 'code', 'message']);
+  });
+});
