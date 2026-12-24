@@ -80,6 +80,19 @@ describe('toSdkTool', () => {
     expect(wrapped).toEqual([arrayRoot.inputSchema]);
   });
 
+  it.each([404, 500, '4XX', '5XX'])('omits the output schema of the error response %p alone', (status) => {
+    // The document describes no success, or only a stream: a client would hold every successful result to the error's schema
+    const outputSchema: any = { type: 'object', properties: { message: { type: 'string' } }, 'x-status-code': status };
+
+    expect('outputSchema' in toSdkTool({ ...fullTool, outputSchema })[1]).toBe(false);
+  });
+
+  it.each([200, '2XX', 302, 0])('keeps the output schema of the response %p', (status) => {
+    const outputSchema: any = { type: 'object', properties: { id: { type: 'string' } }, 'x-status-code': status };
+
+    expect(toSdkTool({ ...fullTool, outputSchema })[1].outputSchema).toBe(outputSchema);
+  });
+
   it('spreads into a registerTool-style call for generator output', async () => {
     const spec: any = {
       openapi: '3.0.0',

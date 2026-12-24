@@ -215,6 +215,23 @@ responses:
 
 ---
 
+## Output Schemas in the MCP SDK
+
+`tool.outputSchema` holds everything the document says. [`toSdkTool`](./api-reference.md#tosdktool) passes it on only when its root is `type: 'object'`, because a client of SDK v1 rejects the whole tool list when one tool has another root. Nothing reports a schema that is left out. These are:
+
+| Output schema | Example |
+| --- | --- |
+| The `anyOf` of several responses, also when each of them is an object | A `200` and a `404` with a body, with the default `includeAllResponses: true` |
+| That union with a client `target`, which moves the responses to `x-variants` (`gemini` keeps one of them). An object beside responses without a body, such as a `204`, is kept | The same, with `target: 'claude'` |
+| An array, a string, a number or `null` | A `200` with a list, or a `204` alone |
+| The schema of an error response alone | Only a `404` is described, or a stream beside it |
+
+**`includeAllResponses: false` keeps more of them**, since most operations describe an error next to their success: the output schema is then that of the [preferred response](#single-preferred-response) alone. For the four descriptions in `e2e/fixtures` (334 tools), `toSdkTool` keeps 78 output schemas by default and 159 with `includeAllResponses: false`.
+
+A tool whose output schema is kept must return `structuredContent` that matches it with every success, so a handler that returns only text works only for the tools whose schema was left out. Return a failed call with `isError: true` and its body in `content`, without `structuredContent`: a client of SDK v1 checks `structuredContent` against the output schema in an error result too.
+
+---
+
 ## Response Descriptions
 
 The description of an output schema comes from, in order: the schema's own `description`, the response's `description`, and (OpenAPI 3.2, where a response's `description` is optional) the response's `summary`. The library reads `summary` whatever version the document declares.

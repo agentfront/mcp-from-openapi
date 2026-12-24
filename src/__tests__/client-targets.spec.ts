@@ -13,6 +13,7 @@ import {
   requireAllProperties,
 } from '../client-targets';
 import { OpenAPIToolGenerator } from '../generator';
+import { toSdkTool } from '../sdk';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -866,5 +867,97 @@ describe('schemas no value satisfies ({ not: {} }, a false in the document)', ()
       expect((applyClientTarget(schema, target) as any).properties.list.items).toEqual(NEVER);
     }
     expect((applyClientTarget(schema, 'openai') as any).properties.list).toEqual({ type: ['array', 'null'], items: NEVER });
+  });
+});
+
+describe('a union of two responses is not a nullable schema (issue #125)', () => {
+  const TARGETS = ['claude', 'openai', 'strict', 'gemini'] as const;
+  const problem = { type: 'object', required: ['message'], properties: { message: { type: 'string' } } };
+  const pet = { type: 'object', required: ['name'], properties: { name: { type: 'string' } } };
+  const json = (schema: unknown) => ({ description: 'A body', content: { 'application/json': { schema } } });
+  const empty = { description: 'Deleted' };
+
+  const generate = async (responses: Record<string, unknown>, target: (typeof TARGETS)[number]) => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 'Pets', version: '1' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: { '/pets': { delete: { operationId: 'deletePets', responses } } },
+    } as any);
+    const [tool] = await generator.generateTools({ target });
+    return { tool, output: tool.outputSchema as any, kept: toSdkTool(tool)[1].outputSchema };
+  };
+
+  describe.each(TARGETS)('target %s', (target) => {
+    it.each([
+      ['an error code', { 204: empty, 404: json(problem) }],
+      ['an error range', { 204: empty, '4XX': json(problem) }],
+      ['a success range and an error range', { '2XX': empty, '5xx': json(problem) }],
+      ['an error range listed before the success', { '4XX': json(problem), '2XX': empty }],
+      ['an error code, which comes before a range', { 404: json(problem), '2XX': empty }],
+      ['a redirect', { 204: empty, 302: json(problem) }],
+      ['an error, with a default response', { 204: empty, 404: json(problem), default: json(problem) }],
+      ['two errors', { 204: empty, 404: json(problem), 500: json(problem) }],
+    ])('gives no schema of %s beside a success without a body', async (_label, responses) => {
+      const { tool, output, kept } = await generate(responses, target);
+
+      expect(output.properties).toBeUndefined();
+      expect(output.required).toBeUndefined();
+      expect(kept).toBeUndefined();
+      if (target === 'gemini') {
+        // One member can stay: the success, which has no body
+        expect(output.type).toBe('null');
+        expect([204, '2XX']).toContain(output['x-status-code']);
+      } else {
+        expect(output.type).toBeUndefined();
+        const { responseStatusCodes = [], responseStatusRanges = [] } = tool.metadata;
+        expect(output['x-variants'].map((variant: any) => variant['x-status-code']).sort()).toEqual(
+          [...responseStatusCodes, ...responseStatusRanges].sort(),
+        );
+      }
+    });
+
+    it.each([
+      ['a success without one', { 200: json(pet), 204: empty }, 200],
+      ['an error without one', { 200: json(pet), 404: empty }, 200],
+      ['a success code without one, when a range has it', { 204: empty, '2XX': json(pet) }, '2XX'],
+    ])('keeps the schema of a success with a body beside %s', async (_label, responses, status) => {
+      const { output, kept } = await generate(responses, target);
+
+      expect(output).toMatchObject({ type: 'object', required: ['name'], 'x-status-code': status });
+      expect(output.description).toBe('Response can be one of multiple status codes May be null.');
+      expect(kept).toBe(output);
+    });
+
+    it('gives null when a default response, which generation leaves out, is the only one with a body', async () => {
+      const { output, kept } = await generate({ 204: empty, default: json(problem) }, target);
+
+      expect(output).toEqual({ type: 'null', description: 'Deleted', 'x-status-code': 204 });
+      expect(kept).toBeUndefined();
+    });
+
+    it('unwraps one response that can be null, whatever its status', async () => {
+      const nullable = { oneOf: [pet], nullable: true };
+      for (const [responses, status] of [
+        [{ 200: json(nullable) }, 200],
+        [{ default: json(nullable) }, 0],
+      ] as const) {
+        const { output } = await generate(responses, target);
+        expect(output).toMatchObject({ 'x-status-code': status, description: expect.stringContaining('May be null.') });
+      }
+    });
+  });
+
+  it('keeps the first success of a union for Gemini, and the first member when there is none', () => {
+    const variant = (status: unknown, schema: object) => ({ ...schema, 'x-status-code': status });
+    const kept = (...members: unknown[]) => (collapseNestedUnions({ anyOf: members } as any) as any)['x-status-code'];
+
+    expect(kept(variant(404, problem), variant('2XX', pet))).toBe('2XX');
+    expect(kept(variant(301, problem), variant('4XX', problem), variant('2XX', pet))).toBe('2XX');
+    expect(kept(variant(200, pet), variant(201, pet))).toBe(200);
+    // A success no value satisfies is not worth keeping
+    expect(kept(variant(200, { not: {} }), variant(201, pet))).toBe(201);
+    expect(kept(variant(404, problem), variant(500, problem))).toBe(404);
+    expect(kept(true, variant(200, pet))).toBe(200);
   });
 });

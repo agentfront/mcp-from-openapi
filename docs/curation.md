@@ -51,7 +51,22 @@ const generator = await OpenAPIToolGenerator.fromURL(specUrl, {
 
 Overlays apply **eagerly at construction** — before dereferencing and validation — so `validate()`, `getDocument()`, `lint()`, and generation all see the same curated document (an overlay can even fix an invalid spec). Actions run in order, each matched node exactly once. `applyOverlay(document, overlay)` is exported for standalone use.
 
-**Update semantics** (per the Overlay spec): object targets deep-merge, array targets append, primitive targets are replaced. `remove: true` deletes matched nodes. Unmatched targets are skipped silently.
+**Update semantics** (per the Overlay spec): object targets deep-merge, array targets append, primitive targets are replaced. `remove: true` deletes matched nodes.
+
+**An action that matches nothing** succeeds and changes nothing, as the Overlay spec says, so the load goes on. That can also mean the API renamed the path: a `remove` then no longer removes, and the operation becomes a tool. So each such action of `LoadOptions.overlays` leaves an `OVERLAY_TARGET_UNMATCHED` warning in `getDiagnostics()`, from the load on. It names the overlay (its place in the list, and `info.title` when it has one), the action's place in it, both counted from 0, and the target:
+
+```typescript
+const unmatched = generator
+  .getDiagnostics()
+  .filter((d) => d.code === "OVERLAY_TARGET_UNMATCHED");
+if (unmatched.length > 0) {
+  throw new Error(unmatched.map((d) => d.message).join("\n"));
+}
+// after the API renamed the path, for the overlay above:
+// Overlay #0, action #1: the target "$.paths['/internal/metrics']" matches nothing, so the action changes nothing
+```
+
+Actions run in order, and each is judged by the document as the actions before it left it. So an action whose target an earlier action of the same overlay (or an earlier overlay) removed is reported too, even though the target is in the source spec. `applyOverlay` on its own returns only the new document and reports nothing.
 
 **Supported JSONPath subset**: `$` root · `.name` / `['name']` children · `.*` / `[*]` wildcards · `[3]` / `[-1]` indices · `[?(@.field)]` / `[?(@.field == 'value')]` / `[?(@.field != 42)]` filters · `..` recursive descent before any of these. Unsupported syntax throws `OverlayError` — nothing is silently ignored.
 
@@ -69,6 +84,8 @@ result.findings[0];
 
 Finding codes: `duplicate-operation-id`, `swagger-conversion-too-large` (errors) · `missing-operation-id`, `missing-description`, `missing-success-response`, `unpaginated-list`, `deep-schema` (warnings) · `vague-description`, `missing-parameter-description`, `missing-request-example`, `wide-schema`, `long-operation-id` (info). Each carries a fix hint — in the spec or via generate options/overlays. A message lists at most ten names (parameters without a description, operations sharing an `operationId`) and counts the rest (`and 1990 more`). Document text in a message or a `path` (operationIds, path keys, parameter names) is bounded and has control and bidirectional characters escaped (`\u001b`), as in `getDiagnostics()`. Spec studies show a handful of line fixes routinely takes tool-call success from mediocre to near-perfect.
 
+`unpaginated-list` is for a GET (or QUERY) that returns a list and has no [pagination parameter](#pagination-parameters). A response is a list when it is an array without `maxItems`, or a page of one: an object without an `id` in which exactly one property is an array of objects without `maxItems` (`errors` and `messages` do not count, as they are not the data). An object with an `id`, or with several lists of objects, is one thing with its parts, and there is nothing to page. Every `2xx` response is read, and `default` only when no `2xx` is described. This is another question than `unboundedArray` of the [response hints](#response-hints), which says that there is a list somewhere in the response.
+
 `generator.lint()` runs after overlays and dereferencing but is **never gated by validation** — diagnostics work on exactly the imperfect specs they exist to diagnose (generation still validates). A value it cannot read (a path item, a `parameters` list, or a parameter that is not an object) is skipped rather than throwing, and it lints the operations the declared version has: `query` and `additionalOperations` only from OpenAPI 3.2, the eight classic methods otherwise (see [OpenAPI Versions](./openapi-versions.md)). A Swagger 2.0 document is converted to OpenAPI 3.0 first and the conversion is linted, so the findings are those of the tools it generates (with `dereference: false`, which the conversion cannot read, `lint()` throws a `ParseError`); `lintDocument(document)` on a 2.0 document does the same conversion, and wants it dereferenced. A 2.0 document whose conversion is abandoned at the [conversion limit](./openapi-versions.md#limits) has no operation to lint, so `lintDocument` returns ONE finding about the whole document, never a clean result and never a throw: severity `error`, code `swagger-conversion-too-large`, `path` `''` (empty, as it names no operation), and a hint to shorten the root `consumes`/`produces` lists; `generator.lint()` throws the `ParseError` of generation instead (`context.code` `SWAGGER_CONVERSION_TOO_LARGE`). Parameter checks (`missing-parameter-description`) read the parameters that apply to an operation, merged as generation merges them: an operation-level parameter overrides the path-level one with the same name and location (header names in any case), and a repeated parameter counts once ([Parameter Conflicts](./parameter-conflicts.md#same-name-and-location-the-operation-wins)).
 
 ## Trimming and descriptions
@@ -85,6 +102,8 @@ await generator.generateTools({
 });
 ```
 
+`descriptionStrategy` says what the description of a tool is made of: `summaryOnly` (the default) and `descriptionOnly` take one of the two and fall back to the other, `combined` takes both, and `full` adds `Operation: <operationId>` and `METHOD path`. When the properties of the request body are separate inputs, `full` also adds the description of the body (`Request body: ...`), which no input can carry. When the body is one `body` input, its description is on that input, whatever the strategy.
+
 ## Response hints
 
 `tool.metadata.responseHints` flags the tools that need paging or truncation _before_ the first oversized response (Claude Code caps tool results at 25K tokens):
@@ -97,7 +116,20 @@ tool.metadata.responseHints;
 // undefined when there is nothing to know
 ```
 
-`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)). The array hints are computed on `outputSchema` only.
+`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)).
+
+`unboundedArray` and `largeResponseRisk` are about the success responses that `outputSchema` describes: a list in an error response does not set them. A `default` response counts only when the output schema is its schema, which it is only when no response with a status of its own is described. The hints are the same with and without a client `target`.
+
+### Pagination parameters
+
+`paginationParams` and the lint finding `unpaginated-list` find a query parameter by its name, in lower case and with its letters and digits only, so `page_size`, `pageSize` and `page[size]` are one name. `paginationParams` holds the names as the document writes them. These count:
+
+- `page`, `page_number`, `page_token`, and the `page[...]` parameters of JSON:API (`page[number]`, `page[size]`, `page[limit]`, `page[offset]`, `page[cursor]`, `page[after]`, `page[before]`)
+- `page_size`, `per_page`, `limit`, `$top`, `max_results`
+- `offset`, `start_index`, `start_at`, `cursor`, `marker`, `after`, `before`, `starting_after`, `ending_before`, `next_token`, `$skiptoken`, `continuation_token`
+- `skip`, `take`, `first` and `last`, only beside another parameter of these lists: `skip` with `take`, `first` with `after`. Alone they can mean something else (`?last=7d`)
+
+`token` does not count, as APIs also use that name for a credential, nor does a `start_at` whose schema is a date, which is a filter.
 
 ---
 

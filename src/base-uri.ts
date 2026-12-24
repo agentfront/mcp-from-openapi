@@ -34,11 +34,12 @@
  */
 
 import { LoadError } from './errors';
-import { DIAGNOSTIC_CODES } from './types';
+import { DIAGNOSTIC_CODES, isReferenceObject } from './types';
 import {
   describeValue,
   featureNewerThanDeclared,
   getSpecProfile,
+  isSpecObject,
   ownProperty,
   type SpecDiagnostic,
   type SpecVersionInfo,
@@ -737,6 +738,101 @@ export function pointerTargetProblem(root: unknown, tokens: readonly string[]): 
     current = next;
   }
   return undefined;
+}
+
+/** The object of the document a Reference Object names, or why it names none, for a message. */
+export type LocalReferenceTarget = { value: object } | { problem: string };
+
+const CIRCULAR_REFERENCE: LocalReferenceTarget = { problem: 'the references lead round in a circle' };
+
+/**
+ * Reads Reference Objects of `root` that stay inside it (a fragment, or a
+ * URI of the document) for `dereference: false`, without fetching or changing
+ * anything: a reference to a reference is followed to its end. Every
+ * reference passed on the way is remembered, so the work is one step for each
+ * Reference Object read, however many lead to it.
+ */
+export function localReferenceReader(
+  root: unknown,
+  base: DocumentBase | undefined,
+): (reference: object) => LocalReferenceTarget {
+  const known = new WeakMap<object, LocalReferenceTarget>();
+  return (reference) => {
+    const passed: object[] = [];
+    let at = reference;
+    let found = known.get(at);
+    while (found === undefined) {
+      passed.push(at);
+      // What a reference that comes back here finds
+      known.set(at, CIRCULAR_REFERENCE);
+      const step = localReferenceTarget(root, String(ownProperty(at, '$ref')), base);
+      if ('problem' in step || !isReferenceObject(step.value)) found = step;
+      else found = known.get((at = step.value));
+    }
+    for (const node of passed) known.set(node, found);
+    return found;
+  };
+}
+
+/** The fragment of a `ref` that does not start with `#` but names the document `base` describes; else `undefined` */
+function ownFragment(ref: string, base: DocumentBase | undefined): string | undefined {
+  if (base === undefined) return undefined;
+  const own = identityBases(base)
+    .map((against) => parseUri(ref, against))
+    .find((url) => url !== undefined && isSameDocument(url, base));
+  return own?.hash.slice(1);
+}
+
+/** One step of `localReferenceReader`: what `ref` names in `root`, which can be a Reference Object itself */
+function localReferenceTarget(root: unknown, ref: string, base: DocumentBase | undefined): LocalReferenceTarget {
+  const fragment = ref.startsWith('#') ? ref.slice(1) : ownFragment(ref, base);
+  if (fragment === undefined) {
+    return { problem: 'it names another document, and with dereference: false none is read' };
+  }
+  const tokens = fragmentPointerTokens(fragment);
+  if (tokens === undefined) return { problem: 'its fragment is not a JSON Pointer' };
+  const problem = pointerTargetProblem(root, tokens);
+  if (problem !== undefined) return { problem: `it names this document, but ${problem}` };
+  const value = tokens.reduce<unknown>((container, token) => ownProperty(container, token), root);
+  return isSpecObject(value) ? { value } : { problem: `it points to ${describeValue(value)}, not to an object` };
+}
+
+/**
+ * The place a `#` reference leads to as dereferencing has always read it, as
+ * reference tokens: no percent-decoding, and empty tokens are skipped.
+ */
+export function undecodedTokens(ref: string): string[] {
+  return ref
+    .slice(1)
+    .split('/')
+    .filter((token) => token !== '')
+    .map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+
+/**
+ * Where a reference leads inside its own document, as reference tokens (there
+ * can be nothing there); `undefined` when it names another document, or no
+ * place.
+ */
+export type ReferenceFollower = (ref: string) => readonly string[] | undefined;
+
+/**
+ * Follows references as tools are made with them: one that names the document
+ * by a URI of `base` percent-decoded, and one that starts with `#` as
+ * dereferencing reads it (`undecodedTokens`) or, with `dereference: false`
+ * (`decoded`), as `localReferenceReader` does.
+ */
+export function referenceFollower(base?: DocumentBase, decoded = false): ReferenceFollower {
+  // Resolving a URI is slow, and a document can hold one reference many times
+  const own = new Map<string, readonly string[] | undefined>();
+  return (ref) => {
+    if (ref.startsWith('#')) return decoded ? fragmentPointerTokens(ref.slice(1)) : undecodedTokens(ref);
+    if (!own.has(ref)) {
+      const fragment = ownFragment(ref, base);
+      own.set(ref, fragment === undefined ? undefined : fragmentPointerTokens(fragment));
+    }
+    return own.get(ref);
+  };
 }
 
 /** `#/a/b~1c`: reference tokens as a fragment, for a message. */

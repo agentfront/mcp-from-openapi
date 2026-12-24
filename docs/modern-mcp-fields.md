@@ -45,14 +45,30 @@ Neither `_meta` nor `icons` count toward `estimateToolTokens` — they are clien
 
 ## `x-mcp-header`
 
-Every header-located input property is annotated with its original wire header name:
+`x-mcp-header` is a keyword of the MCP specification (from revision 2026-07-28): a client that speaks this revision over HTTP also sends the value of the input as the header `Mcp-Param-<name>` of its `tools/call` request, so that a proxy can route on it without reading the body. The library writes it on an input that is a header parameter of the API, with the name of that header:
 
 ```typescript
 tool.inputSchema.properties.headerTrace;
 // { type: 'string', 'x-parameter-location': 'header', 'x-mcp-header': 'trace' }
 ```
 
-This is always on. Conflict renames only change the input key, so `x-mcp-header` preserves the true header; security-derived header inputs (when `includeSecurityInInput` is set) carry it too (`Authorization`, or the API-key header name). All client targets preserve `x-` keywords, so the marker survives `target` transforms. Generic MCP-to-HTTP bridges can use it to route inputs into headers without consulting the mapper. Only the library writes it: a parameter schema's own `x-mcp-header`, `x-parameter-style`, `x-parameter-explode`, `x-parameter-content-type` or `x-parameter-whole-query` is removed before the library writes its own, so a document cannot route a query parameter into `Authorization` this way.
+The specification makes a client leave out a tool whose declaration breaks a rule, so an input has one only when it keeps them all:
+
+- its `type` is exactly `string`, `integer` or `boolean`: not `number`, a list or an object, not a type list (`['string', 'null']`), and not absent. With `target: 'openai'`, an optional input gets the type `null` too, so only required inputs have one;
+- the name is an HTTP token (RFC 9110). Names are unique in any case, as header names are;
+- it takes no credential, as every proxy between the client and the server can read the header: not an input of a security scheme (`includeSecurityInInput`), not a header parameter named as the header of an `apiKey` scheme of the document, and not one with `format: password`.
+
+An input without `x-mcp-header` is an input like any other: `buildHttpRequest` sends every header.
+
+**The name of the API's header is in the mapper.** A bridge that builds the API request itself reads it from the mapper entry, which every header input has, credentials included:
+
+```typescript
+const headers = tool.mapper.filter((entry) => entry.type === 'header');
+// [{ inputKey: 'headerTrace', type: 'header', key: 'trace', ... }]
+// inputKey: the input, after a conflict rename; key: the header of the API
+```
+
+Only the library writes the keyword: `x-mcp-header` in a schema of the document is removed at every depth of the input schema, and `x-parameter-style`, `x-parameter-explode`, `x-parameter-content-type` and `x-parameter-whole-query` on a parameter's own schema, before the library writes its own, so a document cannot route a query parameter into `Authorization` this way.
 
 ## Security elicitation descriptors
 

@@ -2,6 +2,8 @@ import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 import { SchemaError } from './errors';
 import { chargeBudget, copyJsonValue, mapSlots, MAX_VALUE_DEPTH, type CopyBudget } from './json-copy';
+import { MCP_HEADER_KEYWORD } from './mcp-header';
+import { isSuccessStatus } from './response-builder';
 import { setOwnProperty } from 'openapi-spec';
 
 /**
@@ -311,7 +313,10 @@ function mergeAllOf(node: SchemaRecord): SchemaRecord {
  * nullable schemas? Not when X accepts no value (`{ not: {} }`: a `false`, or
  * OpenAPI 3.0's `not: {}` with `nullable: true`): then only `null` is valid,
  * and unwrapping to X would reject `null` too, so the union is left to the
- * union rules.
+ * union rules. Nor when X is the response of another status than a success
+ * (`x-status-code`): the union is then two responses, such as a 204 without a
+ * body beside a 404, and unwrapping to X would refuse the result of every call
+ * that succeeds.
  */
 function nullableWrapperMember(node: SchemaRecord): SchemaRecord | undefined {
   const anyOf = node['anyOf'];
@@ -319,7 +324,23 @@ function nullableWrapperMember(node: SchemaRecord): SchemaRecord | undefined {
   const nullIndex = anyOf.findIndex((m) => isSchemaObject(m) && (m as SchemaRecord)['type'] === 'null');
   if (nullIndex === -1) return undefined;
   const other = anyOf[1 - nullIndex];
-  return isSchemaObject(other) && !isNeverSchema(other) ? (other as SchemaRecord) : undefined;
+  if (!isSchemaObject(other) || isNeverSchema(other)) return undefined;
+  return other['x-status-code'] === undefined || isSuccessStatus(other['x-status-code']) ? other : undefined;
+}
+
+/**
+ * The index of the union member to keep when only one can stay: the first
+ * that accepts a value. In a union of responses, the first success that does:
+ * the document can list an error before it (`404` comes before `2XX`), and a
+ * schema of the error alone would refuse the result of every call that
+ * succeeds. The first member when none accepts a value.
+ */
+function keptVariant(members: unknown[]): number {
+  const accepting = members.map((member) => !isNeverSchema(member));
+  const success = members.findIndex(
+    (member, index) => accepting[index] && isSchemaObject(member) && isSuccessStatus(member['x-status-code']),
+  );
+  return Math.max(0, success === -1 ? accepting.indexOf(true) : success);
 }
 
 function describeVariants(members: unknown[]): string {
@@ -341,7 +362,8 @@ function describeVariants(members: unknown[]): string {
 /**
  * Collapse ROOT-level compositions only: `allOf` merges; `oneOf`/`anyOf`
  * become a permissive node that documents the variants and preserves them
- * under `x-variants`. The nullable wrapper unwraps to its non-null member.
+ * under `x-variants`. The nullable wrapper unwraps to its non-null member (a
+ * response without a body beside an error is no such wrapper).
  */
 export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
   /* c8 ignore next -- guard for degenerate root schemas */
@@ -383,8 +405,8 @@ export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
  * Collapse unions at EVERY level (Gemini): nullable wrappers unwrap with a
  * note; other `oneOf`/`anyOf` keep their first variant that accepts some
  * value (a `{ not: {} }` variant, a `false` in the document, accepts none, so
- * leaving it out changes nothing) and document the other omitted
- * alternatives; `allOf` merges.
+ * leaving it out changes nothing), of several responses the first success,
+ * and document the other omitted alternatives; `allOf` merges.
  */
 export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
   return walkSchema(schema, (node) => {
@@ -427,8 +449,7 @@ export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
       let collapsedUnion = false;
       for (const key of ['oneOf', 'anyOf'] as const) {
         const members = current[key];
-        // The first variant that accepts a value; the first of all when none does
-        const kept = Array.isArray(members) ? Math.max(0, members.findIndex((m) => !isNeverSchema(m))) : 0;
+        const kept = Array.isArray(members) ? keptVariant(members) : 0;
         if (Array.isArray(members) && members.length > 0 && isSchemaObject(members[kept])) {
           const { [key]: _members, ...rest } = current;
           const first = { ...(members[kept] as SchemaRecord) };
@@ -552,7 +573,9 @@ export function requireAllProperties(schema: JsonSchema): JsonSchema {
       };
       const type = prop['type'];
       if (typeof type === 'string' && type !== 'null') {
-        setOwnProperty(rewritten, name, withNullEnum({ ...prop, type: [type, 'null'] }));
+        // An MCP client refuses a tool that declares a header for an input of more than one type
+        const { [MCP_HEADER_KEYWORD]: _header, ...rest } = prop;
+        setOwnProperty(rewritten, name, withNullEnum({ ...rest, type: [type, 'null'] }));
       } else if (Array.isArray(type) && !type.includes('null')) {
         setOwnProperty(rewritten, name, withNullEnum({ ...prop, type: [...type, 'null'] }));
       } else {
