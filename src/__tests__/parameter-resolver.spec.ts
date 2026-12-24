@@ -935,3 +935,151 @@ describe('ParameterResolver: the description of a request body', () => {
     });
   });
 });
+
+describe('ParameterResolver: examples of a body whose properties are the inputs', () => {
+  const properties = { name: { type: 'string' }, age: { type: 'integer' } };
+  const example = { name: 'Rex', age: 3 };
+  /** The `examples` of each input of a JSON body with this Media Type Object */
+  const examplesOf = (media: Record<string, unknown>, options = {}) => {
+    const { inputSchema } = resolve({ requestBody: { content: { 'application/json': media } } }, undefined, options);
+    return Object.fromEntries(
+      Object.entries(inputSchema.properties ?? {}).map(([name, input]) => [
+        name,
+        (input as { examples?: unknown }).examples,
+      ]),
+    );
+  };
+
+  it.each([
+    ['an example of the schema', { type: 'object', properties, example }],
+    ['the examples of a 3.1 schema', { type: 'object', properties, examples: [example] }],
+    ['an example of an allOf member', { allOf: [{ type: 'object', properties, example }] }],
+    [
+      'the examples of a nested allOf member',
+      { allOf: [{ type: 'object', properties }, { allOf: [{ examples: [example] }] }] },
+    ],
+  ])('splits %s, with and without includeExamples', (_label, schema) => {
+    expect(examplesOf({ schema })).toEqual({ name: ['Rex'], age: [3] });
+    expect(examplesOf({ schema }, { includeExamples: true })).toEqual({ name: ['Rex'], age: [3] });
+  });
+
+  it('splits every value of a list, over the properties each has', () => {
+    const examples = [example, { name: 'Tom' }, { age: null }, 'no object', ['Rex'], null, { name: undefined }];
+    expect(examplesOf({ schema: { type: 'object', properties, examples } })).toEqual({
+      name: ['Rex', 'Tom'],
+      age: [3, null],
+    });
+  });
+
+  it('keeps the examples a property has of its own, whatever the body says', () => {
+    const own = { name: { type: 'string', example: 'Ada' }, age: { type: 'integer', examples: [] } };
+    expect(examplesOf({ schema: { type: 'object', properties: own, example } })).toEqual({ name: ['Ada'], age: [3] });
+  });
+
+  it('takes the closest example of a property: the schema, then the last allOf member', () => {
+    const schema = {
+      properties: { ...properties, tag: { type: 'string' } },
+      allOf: [{ example: { name: 'first', age: 1, tag: 'first' } }, { example: { name: 'last', age: 2 } }],
+      example: { name: 'schema' },
+    };
+    expect(examplesOf({ schema })).toEqual({ name: ['schema'], age: [2], tag: ['first'] });
+  });
+
+  it('puts the example of the media type first when it is asked for, property by property', () => {
+    const own = { ...properties, tag: { type: 'string', example: 'own' }, kind: { type: 'string', example: 'own' } };
+    const media = {
+      schema: { type: 'object', properties: own, example: { name: 'schema', age: 1, kind: 'schema' } },
+      example: { name: 'media', tag: 'media' },
+    };
+    expect(examplesOf(media)).toEqual({ name: ['schema'], age: [1], tag: ['own'], kind: ['own'] });
+    expect(examplesOf(media, { includeExamples: true })).toEqual({
+      name: ['media'],
+      age: [1],
+      tag: ['media'],
+      kind: ['own'],
+    });
+  });
+
+  it('reads own members of an example only, and a property called __proto__', () => {
+    const schema = JSON.parse(
+      '{"type":"object","properties":{"toString":{"type":"string"},"__proto__":{"type":"string"}},"example":{"__proto__":"p"}}',
+    );
+    const { inputSchema } = resolve({ requestBody: { content: { 'application/json': { schema } } } });
+    const input = (name: string) => Object.getOwnPropertyDescriptor(inputSchema.properties, name)?.value;
+    expect(input('toString')).toEqual({ type: 'string', 'x-parameter-location': 'body' });
+    expect(input('__proto__')).toEqual({ type: 'string', examples: ['p'], 'x-parameter-location': 'body' });
+  });
+
+  it('changes nothing for a body without an example, or one that is one input', () => {
+    expect(examplesOf({ schema: { type: 'object', properties } })).toEqual({ name: undefined, age: undefined });
+    const whole = { type: 'object', additionalProperties: { type: 'string' }, example };
+    expect(examplesOf({ schema: whole })).toEqual({ body: [example] });
+    expect(examplesOf({ schema: whole, example: { a: 'b' } }, { includeExamples: true })).toEqual({
+      body: [{ a: 'b' }],
+    });
+    expect(examplesOf({ schema: { type: 'array', items: {}, examples: 'no list' } })).toEqual({ body: 'no list' });
+  });
+
+  it('splits no example of a schema with more than 1,000 values, which would use up the nodes of the tool', () => {
+    const list = { type: 'object', properties: { ids: {} } };
+    const ids = (count: number) => Array.from({ length: count }, (_, index) => index);
+    // The list of examples, the example and its list are values too
+    expect(examplesOf({ schema: { ...list, example: { ids: ids(997) } } })).toEqual({ ids: [ids(997)] });
+    const loop: Record<string, unknown> = {};
+    loop['ids'] = [loop];
+    for (const example of [{ ids: ids(998) }, { ids: ids(30_000) }, { ids: ids(500).map(() => [1]) }, loop]) {
+      expect(examplesOf({ schema: { ...list, example } })).toEqual({ ids: undefined });
+    }
+    // Asked for, that of the media type is shown whatever its size
+    const example = { ids: ids(1500) };
+    expect(examplesOf({ schema: list, example }, { includeExamples: true })).toEqual({ ids: [ids(1500)] });
+  });
+
+  // OpenAPI: a readOnly property "SHOULD NOT be sent as part of the request"
+  describe('shows no readOnly property', () => {
+    const owner = { type: 'object', properties: { id: { type: 'integer', readOnly: true }, name: { type: 'string' } } };
+    const schema = { type: 'object', properties: { id: { type: 'integer', readOnly: true }, name: {}, owner } };
+    const full = { id: 1, name: 'Rex', owner: { id: 7, name: 'Ada' } };
+    const sendable = { name: 'Rex', owner: { name: 'Ada' } };
+
+    it('of the schema, of an allOf member or of the media type', () => {
+      const split = { name: ['Rex'], owner: [{ name: 'Ada' }] };
+      expect(examplesOf({ schema: { ...schema, example: full } })).toEqual(split);
+      expect(examplesOf({ schema: { allOf: [schema, { example: full }] } })).toEqual(split);
+      expect(examplesOf({ schema, example: full }, { includeExamples: true })).toEqual(split);
+      // The document keeps its example
+      expect(full.owner).toEqual({ id: 7, name: 'Ada' });
+    });
+
+    it('in a body that is one input', () => {
+      const list = { type: 'array', items: schema };
+      expect(examplesOf({ schema: { ...list, example: [full] } })).toEqual({ body: [[sendable]] });
+      expect(examplesOf({ schema: list, example: [full] }, { includeExamples: true })).toEqual({ body: [[sendable]] });
+      const union = { oneOf: [schema, { type: 'string' }], examples: [full, 'Rex'] };
+      expect(examplesOf({ schema: union })).toEqual({ body: [sendable, 'Rex'] });
+      // One variant sends an `id`: the example can be one of it
+      const other = { oneOf: [schema, { type: 'object', properties: { id: {} } }], examples: [{ id: '1' }] };
+      expect(examplesOf({ schema: other })).toEqual({ body: [{ id: '1' }] });
+    });
+
+    it('and none at all when it takes too long to read', () => {
+      const options = { schemaConversion: { maxNodes: 40 }, includeExamples: true };
+      const rows = Array.from({ length: 200 }, () => full);
+      const list = { type: 'array', items: schema };
+      const media = { schema: { ...list, example: rows } };
+      const split = { schema: { type: 'object', properties: { rows: list } }, example: { rows } };
+      expect(examplesOf(media, options)).toEqual({ body: undefined });
+      expect(examplesOf({ ...media, example: rows }, options)).toEqual({ body: undefined });
+      expect(examplesOf(split, options)).toEqual({ rows: undefined });
+      expect(examplesOf(split, { includeExamples: true })).toEqual({ rows: [rows.map(() => sendable)] });
+    });
+
+    it('below the depth the schema is converted to', () => {
+      const media = { schema: { ...schema, example: full } };
+      expect(examplesOf(media, { schemaConversion: { maxDepth: 1 } })).toEqual({
+        name: ['Rex'],
+        owner: [{ name: 'Ada' }],
+      });
+    });
+  });
+});

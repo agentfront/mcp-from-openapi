@@ -458,6 +458,9 @@ export type DiagnosticCodes = [
   Expect<Extends<'BASE_URI_TOO_LONG' | 'UNREADABLE_REFERENCE', DiagnosticCode>>,
   Expect<Equal<(typeof DIAGNOSTIC_CODES)['BASE_URI_TOO_LONG'], 'BASE_URI_TOO_LONG'>>,
   Expect<Equal<(typeof DIAGNOSTIC_CODES)['UNREADABLE_REFERENCE'], 'UNREADABLE_REFERENCE'>>,
+  // examples that take too long to clean of readOnly or writeOnly values
+  Expect<Extends<'EXAMPLES_OMITTED', DiagnosticCode>>,
+  Expect<Equal<(typeof DIAGNOSTIC_CODES)['EXAMPLES_OMITTED'], 'EXAMPLES_OMITTED'>>,
 ];
 
 /**

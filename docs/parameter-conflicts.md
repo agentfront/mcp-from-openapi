@@ -247,7 +247,9 @@ If a body property name conflicts with a path/query parameter, the conflict reso
 
 `allOf` compositions are flattened: object members merge into one property set (`required` sets union), so each combined property becomes its own input parameter. A property that several members define keeps every definition's constraints, as JSON Schema applies every member: their keywords are combined (for an annotation such as `description`, the last member's wins), and when two members set one constraint keyword differently the property is the `allOf` of the definitions. Members that carry only a `required` list (the base-`$ref` + required-tightening pattern) still contribute their required fields.
 
-A property marked `readOnly: true` is left out of the input, and so is a `readOnly` property at any depth below an input: OpenAPI says such a property is not sent in a request. In an output schema, `writeOnly` properties are left out the same way.
+A property marked `readOnly: true` is left out of the input, and so is a `readOnly` property at any depth below an input: OpenAPI says such a property is not sent in a request. In an output schema, `writeOnly` properties are left out the same way. The `examples` of the schemas do not show the properties left out either.
+
+An example of the whole body, written on its schema or on an `allOf` member, is split over the inputs: `example: { name: 'Ada', age: 36 }` gives `name.examples: ['Ada']` and `age.examples: [36]`. A property that has an example of its own keeps it. See [includeExamples](./configuration.md#includeexamples) for the order.
 
 ### Whole-body parameters
 

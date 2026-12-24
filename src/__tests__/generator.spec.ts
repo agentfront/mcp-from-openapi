@@ -2737,6 +2737,304 @@ describe('includeExamples option', () => {
     // schema-level example on `limit` is normalized by toJsonSchema regardless
     expect(props.limit.examples).toEqual([5]);
   });
+
+  describe('of the schema of a body whose properties are the inputs', () => {
+    const id = { type: 'integer', readOnly: true };
+    const owner = { type: 'object', properties: { id, name: { type: 'string' } }, example: { id: 7, name: 'Ada' } };
+    const toolFor = async (media: object, options: GenerateOptions = {}) => {
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.0.3',
+        info: { title: 'Pets', version: '1.0.0' },
+        servers: [{ url: 'https://api.example.com' }],
+        paths: {
+          '/pets': {
+            post: {
+              operationId: 'createPet',
+              requestBody: { required: true, content: { 'application/json': media } },
+              responses: { '201': { description: 'Created' } },
+            },
+          },
+        },
+        components: {
+          schemas: {
+            Pet: {
+              type: 'object',
+              properties: { id, name: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, owner },
+              example: { id: 1, name: 'Rex', tags: ['a'] },
+            },
+          },
+        },
+      });
+      return generator.generateTool('/pets', 'post', options);
+    };
+    const pet = { schema: { $ref: '#/components/schemas/Pet' } };
+
+    it('reach the inputs without the option, and make the request they show', async () => {
+      const tool = await toolFor(pet);
+
+      expect(tool.inputSchema.properties).toEqual({
+        name: { type: 'string', examples: ['Rex'], 'x-parameter-location': 'body' },
+        tags: { type: 'array', items: { type: 'string' }, examples: [['a']], 'x-parameter-location': 'body' },
+        // Its own example, without the readOnly id
+        owner: {
+          type: 'object',
+          properties: { name: { type: 'string' } },
+          examples: [{ name: 'Ada' }],
+          'x-parameter-location': 'body',
+        },
+      });
+      const input = Object.fromEntries(
+        Object.entries(tool.inputSchema.properties!).map(([key, schema]) => [key, (schema as any).examples[0]]),
+      );
+      expect(buildHttpRequest(tool, input).body).toBe('{"name":"Rex","tags":["a"],"owner":{"name":"Ada"}}');
+    });
+
+    it('do not cost the tool when they are larger than maxSchemaNodes', async () => {
+      const properties = { ids: { type: 'array', items: { type: 'integer' } } };
+      const example = { ids: Array.from({ length: 30_000 }, (_, index) => index) };
+      const tool = await toolFor({ schema: { type: 'object', properties, example } });
+
+      expect(tool.inputSchema.properties).toEqual({ ids: { ...properties.ids, 'x-parameter-location': 'body' } });
+      expect(buildHttpRequest(tool, { ids: [1] }).body).toBe('{"ids":[1]}');
+    });
+
+    it('may be shared or contain themselves: the time does not grow with the paths to them', async () => {
+      const node = { $ref: '#/components/schemas/Node' };
+      const shown = (index: number) => ({ $ref: `#/components/examples/${index}/value` });
+      // The first contains itself twice; each of the others the one before it twice
+      const examples = [{ id: 1, left: shown(0), right: shown(0) }, { id: 1 }] as object[];
+      for (let index = 2; index < 40; index++) {
+        examples.push({ id: 1, left: shown(index - 1), right: shown(index - 1) });
+      }
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.1.0',
+        info: { title: 'Trees', version: '1.0.0' },
+        servers: [{ url: 'https://api.example.com' }],
+        paths: Object.fromEntries(
+          [shown(0), shown(39)].map((example, index) => [
+            `/trees/${index}`,
+            {
+              post: {
+                requestBody: {
+                  required: true,
+                  content: { 'application/json': { schema: { type: 'array', items: node, examples: [[example]] } } },
+                },
+                responses: { '204': { description: 'Created' } },
+              },
+            },
+          ]),
+        ),
+        components: {
+          schemas: { Node: { type: 'object', properties: { id, left: node, right: node } } },
+          examples: Object.fromEntries(examples.map((value, index) => [index, { value }])),
+        },
+      } as unknown as OpenAPIDocument);
+
+      const started = process.cpuUsage();
+      const tools = [
+        await generator.generateTool('/trees/0', 'post'),
+        await generator.generateTool('/trees/1', 'post'),
+      ];
+      const { user, system } = process.cpuUsage(started);
+      expect((user + system) / 1000).toBeLessThan(2000);
+      const body = {
+        type: 'array',
+        items: { type: 'object', properties: { left: {}, right: {} } },
+        'x-parameter-location': 'body',
+      };
+      expect(tools[0].inputSchema.properties).toEqual({ body: { ...body, examples: [[{}]] } });
+      // Written out, the second one is larger than any schema may be
+      expect(tools[1].inputSchema.properties).toEqual({ body });
+      expect(buildHttpRequest(tools[0], { body: [{ left: {} }] }).body).toBe('[{"left":{}}]');
+    });
+
+    describe('are the first to go when the schema is too large', () => {
+      const codes: string[] = [];
+      const tooLarge = async (schema: object, options: GenerateOptions = {}, load: LoadOptions = {}) => {
+        const generator = await OpenAPIToolGenerator.fromJSON(
+          {
+            openapi: '3.1.0',
+            info: { title: 'Large', version: '1.0.0' },
+            servers: [{ url: 'https://api.example.com' }],
+            paths: {
+              '/large': {
+                post: {
+                  requestBody: { required: true, content: { 'application/json': { schema } } },
+                  responses: { '204': { description: 'Created' } },
+                },
+              },
+            },
+          } as unknown as OpenAPIDocument,
+          load,
+        );
+        const tool = await generator.generateTool('/large', 'post', options);
+        codes.splice(0, codes.length, ...generator.getDiagnostics().map(({ code }) => code));
+        return tool.inputSchema.properties as Record<string, any>;
+      };
+      const texts = (count: number) => Array.from({ length: count }, (_, index) => `t${index}`);
+      const object = (names: string[], property: object = { type: 'string' }) => ({
+        type: 'object',
+        properties: Object.fromEntries(names.map((name) => [name, property])),
+      });
+      const tags = { type: 'array', items: { type: 'string' } };
+      const example = { tags: texts(950) };
+      /** `groups` times 100 properties at depth 4, and the list `tags` */
+      const wide = (groups: number) => {
+        const schema = object(texts(groups), object(['deep'], object(texts(100))));
+        return { ...schema, properties: { ...schema.properties, tags } };
+      };
+
+      it('before any depth is cut', async () => {
+        // 23,900 nodes, and 950 more with the example
+        const plain = await tooLarge(wide(118));
+        const properties = await tooLarge({ ...wide(118), example });
+        expect(properties).toEqual(plain);
+        expect(properties['t0'].properties.deep.properties.t99).toEqual({ type: 'string' });
+        expect(codes).not.toContain('SCHEMA_DEPTH_REDUCED');
+        // With room for them they are there
+        expect((await tooLarge({ ...wide(100), example }))['tags'].examples).toEqual([example.tags]);
+      });
+
+      it('but stay where they fit at the depth the schema is cut at anyway', async () => {
+        const plain = await tooLarge(wide(130));
+        const properties = await tooLarge({ ...wide(130), example });
+        expect(properties).toEqual({ ...plain, tags: { ...plain['tags'], examples: [example.tags] } });
+        expect(codes).toContain('SCHEMA_DEPTH_REDUCED');
+      });
+
+      it('and never cost the tool', async () => {
+        const properties = Object.fromEntries(texts(5).map((name) => [name, tags]));
+        const large = Object.fromEntries(texts(5).map((name) => [name, texts(180)]));
+        const plain = await tooLarge({ type: 'object', properties }, { maxSchemaNodes: 300 });
+        expect(await tooLarge({ type: 'object', properties, example: large }, { maxSchemaNodes: 300 })).toEqual(plain);
+        expect(Object.keys(plain)).toEqual(texts(5));
+
+        // Also of a body that is one input, but not one the property itself has, as before
+        const list = { ...tags, example: texts(400) };
+        expect(await tooLarge(list, { maxSchemaNodes: 300 })).toEqual({
+          body: { ...tags, 'x-parameter-location': 'body' },
+        });
+        await expect(tooLarge(object(['list'], list), { maxSchemaNodes: 300 })).rejects.toThrow('node budget');
+      });
+
+      it('nor when a client target writes out the references to the input that shows them', async () => {
+        const schema = {
+          type: 'object',
+          properties: { tags, ...Object.fromEntries(texts(40).map((name) => [name, { $ref: '#/properties/tags' }])) },
+        };
+        const options = { target: 'openai', maxSchemaNodes: 2000 } as const;
+        const plain = await tooLarge(schema, options, { dereference: false });
+        expect(await tooLarge({ ...schema, example }, options, { dereference: false })).toEqual(plain);
+        expect(plain['t39'].items).toEqual({ type: 'string' });
+      });
+    });
+
+    describe('that take too long to read are left out with a diagnostic', () => {
+      const secret = { type: 'string', readOnly: true, writeOnly: true };
+      const row = { type: 'object', properties: { secret, name: { type: 'string' } } };
+      const rows = Array.from({ length: 300 }, () => ({ secret: 's', name: 'n' }));
+      const list = { type: 'array', items: row, example: rows };
+      /** Each says something of each property that another one names */
+      const variants = (count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          properties: { [`p${index}`]: { type: 'string' } },
+          additionalProperties: { type: 'string' },
+        }));
+      const reportOf = async (operation: object, options: GenerateOptions = {}) => {
+        const generator = await OpenAPIToolGenerator.fromJSON({
+          openapi: '3.2.0',
+          info: { title: 'Rows', version: '1.0.0' },
+          servers: [{ url: 'https://api.example.com' }],
+          paths: { '/rows': { post: { responses: { '204': { description: 'x' } }, ...operation } } },
+        } as unknown as OpenAPIDocument);
+        const tool = await generator.generateTool('/rows', 'post', { maxSchemaNodes: 100, ...options });
+        const found = generator.getDiagnostics().filter(({ code }) => code === 'EXAMPLES_OMITTED');
+        return { tool, found };
+      };
+      const bodyOf = (schema: object) => ({ requestBody: { content: { 'application/json': { schema } } } });
+      const responseOf = (media: object, type = 'application/json') => ({
+        responses: { '200': { description: 'x', content: { [type]: media } } },
+      });
+
+      it.each([
+        ['input', 'a body', bodyOf(list), '/paths/~1rows/post'],
+        [
+          'input',
+          'a body whose properties are the inputs',
+          bodyOf({ type: 'object', properties: { list: { type: 'array', items: row } }, example: { list: rows } }),
+          '/paths/~1rows/post',
+        ],
+        ['output', 'a response', responseOf({ schema: list }), '/paths/~1rows/post/responses'],
+        [
+          'stream item',
+          'an item of a stream',
+          responseOf({ itemSchema: list }, 'application/jsonl'),
+          '/paths/~1rows/post/responses',
+        ],
+      ])('of the %s schema: those of %s', async (what, _label, operation, path) => {
+        const { tool, found } = await reportOf(operation);
+        const schemas = [tool.inputSchema, tool.outputSchema, tool.metadata.responseStream?.itemSchema];
+        expect(JSON.stringify(schemas)).not.toContain('examples');
+        const marked = what === 'input' ? 'readOnly' : 'writeOnly';
+        expect(found).toEqual([
+          {
+            severity: 'warning',
+            code: 'EXAMPLES_OMITTED',
+            message:
+              `POST /rows: examples of its ${what} schema are left out: they and the schemas they belong to repeat so ` +
+              `much that it takes too long to find the ${marked} values they must not show; a higher maxSchemaNodes ` +
+              `(100) allows more time`,
+            path,
+          },
+        ]);
+
+        // With more steps they are there, and without any example none is missing
+        expect((await reportOf(operation, { maxSchemaNodes: 5_000 })).found).toEqual([]);
+        expect((await reportOf(operation, { stripExamples: true })).found).toEqual([]);
+      });
+
+      it('one for each schema, also when only an example inside it takes too long', async () => {
+        // More than a million steps
+        const kind = { properties: { secret }, anyOf: variants(1_100), example: { secret: 's', p1: 'n' } };
+        const operation = {
+          parameters: [{ name: 'kind', in: 'query', content: { 'application/json': { schema: kind } } }],
+          ...responseOf({ schema: { type: 'object', properties: { kind, name: { type: 'string', example: 'n' } } } }),
+        };
+        const { tool, found } = await reportOf(operation, { maxSchemaNodes: 25_000 });
+
+        expect(found.map(({ message, path }) => [message.slice(0, 48), path])).toEqual([
+          ['POST /rows: examples of its input schema are lef', '/paths/~1rows/post'],
+          ['POST /rows: examples of its output schema are le', '/paths/~1rows/post/responses'],
+        ]);
+        expect(tool.inputSchema.properties?.['kind']).not.toHaveProperty('examples');
+        expect(tool.outputSchema?.properties).toMatchObject({ name: { examples: ['n'] } });
+        expect(tool.outputSchema?.properties?.['kind']).not.toHaveProperty('examples');
+      });
+
+      it('but not those of a schema that marks nothing', async () => {
+        const media = (items: object) => ({ schema: { type: 'array', items, example: [{ p1: 'n' }] } });
+        const options = { maxSchemaNodes: 1_000 };
+        const plain = media({ anyOf: variants(80) });
+        const { tool, found } = await reportOf({ ...bodyOf(plain.schema), ...responseOf(plain) }, options);
+        expect(found).toEqual([]);
+        expect(tool.inputSchema.properties?.['body']).toMatchObject({ examples: [[{ p1: 'n' }]] });
+        expect(tool.outputSchema).toMatchObject({ examples: [[{ p1: 'n' }]] });
+        // The steps do run out
+        const marked = media({ anyOf: variants(80), properties: { secret } });
+        expect((await reportOf({ ...bodyOf(marked.schema), ...responseOf(marked) }, options)).found).toHaveLength(2);
+      });
+    });
+
+    it('come after those of the media type with the option, and go with stripExamples', async () => {
+      const media = { ...pet, example: { id: 2, name: 'Tom', owner: { id: 8, name: 'Eve' } } };
+      const examplesOf = (tool: McpOpenAPITool) =>
+        Object.values(tool.inputSchema.properties!).map((schema) => (schema as any).examples);
+
+      expect(examplesOf(await toolFor(media))).toEqual([['Rex'], [['a']], [{ name: 'Ada' }]]);
+      expect(examplesOf(await toolFor(media, { includeExamples: true }))).toEqual([['Tom'], [['a']], [{ name: 'Eve' }]]);
+      expect(examplesOf(await toolFor(media, { stripExamples: true }))).toEqual([undefined, undefined, undefined]);
+    });
+  });
 });
 
 describe('maxSchemaDepth option', () => {

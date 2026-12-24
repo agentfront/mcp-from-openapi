@@ -1894,7 +1894,9 @@ export interface GenerateOptions {
    * Include OpenAPI parameter-level and media-type-level `example`/`examples`
    * values in generated schemas (as JSON Schema `examples` arrays). These
    * override schema-level examples where present. Schema-level `example`
-   * keywords are always normalized to `examples` regardless of this option.
+   * keywords are always normalized to `examples` regardless of this option;
+   * those of an object body's schema and its `allOf` members are split over
+   * the inputs its properties become.
    * @default false
    */
   includeExamples?: boolean;
@@ -2232,6 +2234,14 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * generating the tool fails with a `SchemaError`.
    */
   SCHEMA_DEPTH_REDUCED: 'SCHEMA_DEPTH_REDUCED',
+  /**
+   * Examples of a tool's input, output or stream item schema are left out.
+   * One must not show a value its schema marks `readOnly` (an input) or
+   * `writeOnly` (an output), and here the examples and the schemas repeat or
+   * contain each other so much that finding these values takes more steps
+   * than `maxSchemaNodes` allows. The tool is still made.
+   */
+  EXAMPLES_OMITTED: 'EXAMPLES_OMITTED',
   /**
    * Every Security Requirement of an operation was dropped, so no way to
    * authenticate is known: the operation makes no tool.

@@ -2,6 +2,7 @@
  * Tests for ResponseBuilder class
  */
 
+import { hasLostExamples } from '../marked-values';
 import { ResponseBuilder } from '../response-builder';
 
 describe('ResponseBuilder', () => {
@@ -986,5 +987,71 @@ describe('ResponseBuilder: response status ranges', () => {
       itemSchema: { type: 'string' },
     });
     expect(new ResponseBuilder().buildStream({ '2XX': sse('number'), 200: sse('string') } as any)?.statusCode).toBe(200);
+  });
+});
+
+// OpenAPI: a writeOnly property "MAY be sent as part of a request but SHOULD NOT be sent as part of the response"
+describe('ResponseBuilder: an example shows no writeOnly value', () => {
+  /** A schema that contains itself: the converted one ends at the second `manager` */
+  const user: any = { type: 'object', properties: { name: {}, password: { type: 'string', writeOnly: true } } };
+  user.properties.manager = user;
+  const full = {
+    name: 'a',
+    password: '1',
+    manager: { name: 'b', password: '2', manager: { name: 'c', password: '3' } },
+  };
+  const readable = { name: 'a', manager: { name: 'b', manager: { name: 'c' } } };
+  const json = (media: object) => ({ description: 'x', content: { 'application/json': media } });
+  const build = (responses: object, options = {}, limits = {}) =>
+    new ResponseBuilder(options, limits).build(responses as any) as any;
+
+  it('at any depth, also below the end of the converted schema', () => {
+    const schema = { ...user, example: full };
+    expect(build({ 200: json({ schema }) }).examples).toEqual([readable]);
+    expect(build({ 200: json({ schema }) }, {}, { maxDepth: 1 }).examples).toEqual([readable]);
+    const list = { type: 'array', items: user };
+    expect(build({ 200: json({ schema: list, example: [full] }) }, { includeExamples: true }).examples).toEqual([
+      [readable],
+    ]);
+    const { anyOf } = build({ 200: json({ schema }), 404: json({ schema: { ...list, example: [full] } }) });
+    expect(anyOf.map((variant: any) => variant.examples)).toEqual([[readable], [[readable]]]);
+    // The document keeps its example, and a request may show one
+    expect(full.manager.password).toBe('2');
+  });
+
+  it('of the items of a stream', () => {
+    const responses = {
+      200: { description: 'x', content: { 'text/event-stream': { itemSchema: { ...user, example: full } } } },
+    };
+    expect(new ResponseBuilder().buildStream(responses as any)?.itemSchema.examples).toEqual([readable]);
+  });
+
+  it('and where none is marked, or nothing says what it is, it stays as it is', () => {
+    const schema = { type: 'object', properties: { name: {} }, example: full };
+    expect(build({ 200: json({ schema }) }).examples).toEqual([full]);
+    expect(build({ 200: json({ example: full }), 404: json({ schema }) }, { includeExamples: true }).anyOf[0]).toEqual({
+      description: 'x',
+      examples: [full],
+      'x-content-type': 'application/json',
+      'x-status-code': 200,
+    });
+    expect(build({ 200: json({ schema: { type: 'object', examples: 'no list' } }) }).examples).toBe('no list');
+  });
+
+  it('and is left out when it takes too long to read, which the result says', () => {
+    const list = { type: 'array', items: user, example: Array.from({ length: 200 }, () => full) };
+    const limits = { maxNodes: 40 };
+    const one = build({ 200: json({ schema: list }) }, {}, limits);
+    expect(one).not.toHaveProperty('examples');
+    expect(hasLostExamples(one)).toBe(true);
+    // All responses of an operation together
+    const all = build({ 200: json({ schema: { ...user, example: full } }), 404: json({ schema: list }) }, {}, limits);
+    expect(all.anyOf.map((variant: any) => variant.examples)).toEqual([[readable], undefined]);
+    expect(hasLostExamples(all)).toBe(true);
+    const stream = { 200: { description: 'x', content: { 'text/event-stream': { itemSchema: list } } } };
+    const items = new ResponseBuilder({}, limits).buildStream(stream as any)!.itemSchema;
+    expect(items).not.toHaveProperty('examples');
+    expect(hasLostExamples(items)).toBe(true);
+    expect(hasLostExamples(build({ 200: json({ schema: list }) }))).toBe(false);
   });
 });

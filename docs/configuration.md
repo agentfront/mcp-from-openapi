@@ -108,7 +108,7 @@ const tools = await generator.generateTools({
 | `maxSchemaDepth`                    | `number`                                                     | `10`                             | Maximum schema nesting depth; deeper structures are truncated with a note                  |
 | `maxSchemaNodes`                    | `number`                                                     | `25000`                          | Node budget per generated schema; a schema over it is cut shallower (`SCHEMA_DEPTH_REDUCED`); the tool fails with `SchemaError` when not even depth 1 fits, or when its extension meta, copied values or client-target inlining exceed it |
 | `maxTotalSchemaNodes`               | `number`                                                     | unlimited (`10000000` with `secureDefaults`) | Schema nodes all generated tools may hold together; past it generation stops with a `SchemaError` (`context.maxTotalSchemaNodes`). A value that is not a positive number means unlimited |
-| `includeExamples`                   | `boolean`                                                    | `false`                          | Include parameter/media-type example values in schemas                                     |
+| `includeExamples`                   | `boolean`                                                    | `false`                          | Include parameter/media-type example values in schemas; those written in a schema are always kept |
 | `includeSecurityInInput`            | `boolean \| string[]`                                        | `false`                          | Add security params to inputSchema; an array selects specific schemes                      |
 | `inferAnnotations`                  | `boolean`                                                    | `true`                           | Infer MCP tool annotations from HTTP method semantics                                      |
 | `maxToolNameLength`                 | `number`                                                     | `64`                             | Tool name length cap (clamped to MCP's 128 max); longer names get a hash suffix            |
@@ -214,7 +214,20 @@ For scale, at the default depth: every tool of the full GitHub REST spec generat
 
 When `true`, OpenAPI **parameter-level** and **media-type-level** `example`/`examples` values are copied into the generated schemas as JSON Schema `examples` arrays. They override schema-level examples where both exist (matching OpenAPI precedence). The `examples` map wins over the singular `example`; `$ref` example entries are skipped. Of an Example Object, the data form is used: OpenAPI 3.2 `dataValue` when present, otherwise `value`; an example that has only `serializedValue` or `externalValue` is left out, since neither is data. A parameter defined with `content` takes its own `example`/`examples` first, then those of its media type. For flattened object bodies, object-valued media-type examples are distributed onto the matching properties (`example: { name: 'Ada' }` → `name.examples: ['Ada']`).
 
-Note: **schema-level** `example` keywords are always normalized to `examples` arrays by `toJsonSchema()`, regardless of this option — this option only controls the additional parameter/media-type sources.
+Note: **schema-level** `example` keywords are always normalized to `examples` arrays by `toJsonSchema()`, regardless of this option — this option only controls the additional parameter/media-type sources. For flattened object bodies, the examples of the body's schema and of its `allOf` members are distributed the same way, also without this option. Each property gets the first of these that has a value for it:
+
+1. the examples of the media type (only with `includeExamples: true`);
+2. the property's own examples;
+3. those of the body's schema;
+4. those of its `allOf` members, the last member first.
+
+The examples of a body's schema and its `allOf` members are not distributed when they hold more than 1,000 values together. Each value counts against `maxSchemaNodes`, and those of the body's schema are the first to go: when the input schema is over the limit with them, the tool is made without them before it is cut to a smaller depth. This also holds for the examples of a body that is a single `body` input.
+
+An example of a body or a parameter shows no value of a `readOnly` property, and one of a response no value of a `writeOnly` property. In a union (`anyOf`, `oneOf`), a value is left out when each variant that names its property marks it. In a hierarchy, where `Pet` is `oneOf: [Cat, Dog]` and `Cat` is `allOf: [Pet, ...]`, the marks of `Pet` and `Cat` count for a `Cat`. A mark in `Dog` can count too: when `tag` is marked in `Dog` only, the example of a `Cat` can lose its `tag`, although a `Cat` can have one.
+
+The example of a whole body or response is read against the schema of the document. One inside it (the `example` of a property, or of the items of a list) is read against the schema the tool has, so a marked value stays in it where that schema ends: below `maxSchemaDepth`, and where a schema contains itself (the `manager` of a user, who is a user too). A mark below `patternProperties`, `then`, `else` or `dependentSchemas` is not read. With `dereference: false`, a mark behind a `$ref` in a schema is not read, so the values it marks stay in every example.
+
+The steps to find these values are limited (by `maxSchemaNodes`). Where the examples and their schemas repeat or contain each other so much that the steps run out, the examples are left out, and the operation gets an `EXAMPLES_OMITTED` warning that names the schema. A schema that marks no property keeps them, unless it leads to more schemas than there are steps.
 
 ### inferAnnotations
 

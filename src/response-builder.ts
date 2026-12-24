@@ -12,6 +12,7 @@ import type {
   SchemaConversionOptions,
 } from './types';
 import { isPresentSchema, isReferenceObject, toJsonSchema } from './types';
+import { MarkedValues, recordLostExamples } from './marked-values';
 import { collectExampleValues } from './parameter-resolver';
 import { declaresNoSchema } from './media-type-schema';
 import { isSpecObject, ownProperty } from 'openapi-spec';
@@ -128,15 +129,33 @@ export class ResponseBuilder {
       return undefined;
     }
 
-    if (emitted.length === 1) {
-      return this.extractResponseSchema(emitted[0]);
-    }
-
+    const marks = this.unreadable();
+    const schemas = emitted.map((candidate) => this.extractResponseSchema(candidate, marks));
     // The union of all response schemas: `anyOf`, as a value can match more than one (two bodiless responses)
-    return {
-      anyOf: emitted.map((candidate) => this.extractResponseSchema(candidate)),
-      description: 'Response can be one of multiple status codes',
-    };
+    const schema: JsonSchema =
+      schemas.length === 1
+        ? schemas[0]
+        : { anyOf: schemas, description: 'Response can be one of multiple status codes' };
+    if (marks.lost) recordLostExamples(schema);
+    return schema;
+  }
+
+  /** Takes the `writeOnly` values, which a response does not have, out of the examples of one result */
+  private unreadable(): MarkedValues {
+    return new MarkedValues('writeOnly', this.schemaConversion.maxNodes);
+  }
+
+  /**
+   * Shows the examples of the whole content in `schema`, made of `described`,
+   * without what `marks` leaves out. They are read against the document's
+   * schema, as a value can go deeper than the converted one (`maxDepth`, a
+   * schema that contains itself).
+   */
+  private cleanExamples(schema: JsonSchema, described: unknown, marks: MarkedValues): void {
+    if (!Array.isArray(schema.examples)) return;
+    const examples = marks.omit(schema.examples, described);
+    if (examples) schema.examples = examples as JsonSchema['examples'];
+    else delete schema.examples;
   }
 
   /**
@@ -182,7 +201,11 @@ export class ResponseBuilder {
     if (candidates.length === 0) return undefined;
 
     const { statusCode, contentType, itemSchema } = this.selectPreferredResponse(candidates);
-    return { statusCode, contentType, itemSchema: toJsonSchema(itemSchema, this.schemaConversion) };
+    const converted = { ...toJsonSchema(itemSchema, this.schemaConversion) };
+    const marks = this.unreadable();
+    this.cleanExamples(converted, itemSchema, marks);
+    if (marks.lost) recordLostExamples(converted);
+    return { statusCode, contentType, itemSchema: converted };
   }
 
   /**
@@ -262,7 +285,7 @@ export class ResponseBuilder {
   /**
    * Build the output schema of a single response
    */
-  private extractResponseSchema({ statusCode, response }: ResponseCandidate): JsonSchema {
+  private extractResponseSchema({ statusCode, response }: ResponseCandidate, marks: MarkedValues): JsonSchema {
     // `description`, else (OpenAPI 3.2) `summary`
     const description = responseDescription(response);
     if (!response.content) {
@@ -298,6 +321,7 @@ export class ResponseBuilder {
         schema.examples = mediaExamples as JsonSchema['examples'];
       }
     }
+    this.cleanExamples(schema, mediaType.schema, marks);
 
     // Add content type metadata
     (schema as any)['x-content-type'] = contentType;

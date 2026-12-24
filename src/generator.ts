@@ -77,7 +77,9 @@ import {
   type ParameterAnalysis,
   type ParameterSlot,
   type QuerystringProblem,
+  withoutBodyExamples,
 } from './parameter-resolver';
+import { hasLostExamples } from './marked-values';
 import { ResponseBuilder, readStatusKey, type ResponseStatus } from './response-builder';
 import {
   SchemaBuilder,
@@ -85,6 +87,7 @@ import {
   positiveOr,
   resolveMaxTotalSchemaNodes,
   resolveSchemaLimits,
+  stepWithinBudget,
 } from './schema-builder';
 import {
   extractExtensionOverrides,
@@ -162,6 +165,9 @@ export const MAX_NAME_DEDUP_ATTEMPTS = 256;
  * `UNSUPPORTED_PARAMETER_LOCATION` diagnostic instead.
  */
 const MAPPED_PARAMETER_LOCATIONS: readonly string[] = Object.freeze(['path', 'query', 'querystring', 'header', 'cookie']);
+
+/** The schemas of one tool, as its diagnostics call them */
+type ToolSchemaName = 'input schema' | 'output schema' | 'stream item schema';
 
 /** A Security Scheme Object a requirement names, or why it names none (`code`: `UNRESOLVED_SECURITY_SCHEME` if absent) */
 type FoundSecurityScheme =
@@ -2932,11 +2938,13 @@ export class OpenAPIToolGenerator {
     // budget, at the deepest depth that fits. A conversion at maxSchemaDepth
     // serves any smaller depth as well (truncation removes all that the two
     // conversions differ in), so it is redone only when it was itself over the
-    // budget; otherwise only the truncation is.
+    // budget; otherwise only the truncation is. At each depth, a schema over
+    // the budget is tried as what `lighter` leaves of it first.
     const fit = <T>(
       what: string,
       convert: (depth: number) => T,
       schemaOf: (converted: T) => JsonSchema | undefined,
+      lighter: (converted: T, schema: JsonSchema) => JsonSchema | undefined = () => undefined,
     ): { converted: T; finished: JsonSchema | undefined; depth: number } => {
       let atMaxDepth: { converted: T; formatted: JsonSchema | undefined } | undefined;
       const { value, depth } = fitSchemaDepth(
@@ -2950,9 +2958,15 @@ export class OpenAPIToolGenerator {
             prepared = { converted, formatted };
             if (depth === maxSchemaDepth) atMaxDepth = prepared;
           }
+          const { converted, formatted } = prepared;
           const finished =
-            prepared.formatted && SchemaBuilder.truncateDepth(prepared.formatted, depth, truncateOptions);
-          return { converted: prepared.converted, finished };
+            formatted &&
+            stepWithinBudget(
+              formatted,
+              (schema) => SchemaBuilder.truncateDepth(schema, depth, truncateOptions),
+              () => lighter(converted, formatted),
+            );
+          return { converted, finished };
         },
         (error) => {
           throw new SchemaError(
@@ -2998,6 +3012,7 @@ export class OpenAPIToolGenerator {
           securityAlternatives,
         ),
       (resolved) => resolved.inputSchema,
+      (resolved, schema) => withoutBodyExamples(resolved.inputSchema, schema),
     );
     const { inputSchema, mapper, ignored } = input.converted;
     for (const diagnostic of this.requiredInputDiagnostics(pathStr, entry, inputSchema)) this.addDiagnostic(diagnostic);
@@ -3042,11 +3057,15 @@ export class OpenAPIToolGenerator {
     // A schema cut shallower than maxSchemaDepth is reported once the tool is made (see the end)
     const reducedDepths = (
       [
-        ['input schema', input.depth, operationPointer(pathStr, entry)],
-        ['output schema', output.depth, appendPointer(operationPointer(pathStr, entry), 'responses')],
-        ['stream item schema', stream.depth, appendPointer(operationPointer(pathStr, entry), 'responses')],
+        ['input schema', input.depth],
+        ['output schema', output.depth],
+        ['stream item schema', stream.depth],
       ] as const
     ).filter(([, depth]) => depth !== maxSchemaDepth);
+    const pointerOf = (what: ToolSchemaName): string => {
+      const pointer = operationPointer(pathStr, entry);
+      return what === 'input schema' ? pointer : appendPointer(pointer, 'responses');
+    };
 
     // Extension overrides (x-speakeasy-mcp < x-mcp < x-frontmcp); their meta
     // shares the node budget, as $refs in it are dereferenced too
@@ -3105,11 +3124,21 @@ export class OpenAPIToolGenerator {
       for (const [key, value] of Object.entries(schema.properties!)) setOwnProperty(stepped, key, step(value as JsonSchema));
       return { ...schema, properties: stepped };
     };
-    const applyTrim = (schema: JsonSchema, isInputRoot: boolean): JsonSchema => {
+    // Which schemas show fewer examples than the document gives them (`MarkedValues`)
+    const withLostExamples = new Set<ToolSchemaName>();
+    const checkExamples = (what: ToolSchemaName, schema: JsonSchema): JsonSchema => {
+      if (hasLostExamples(schema)) withLostExamples.add(what);
+      return schema;
+    };
+    checkExamples('input schema', inputSchema);
+    if (outputSchema) checkExamples('output schema', outputSchema);
+    if (responseStream) checkExamples('stream item schema', responseStream.itemSchema);
+    const applyTrim = (schema: JsonSchema, what: ToolSchemaName): JsonSchema => {
+      const isInputRoot = what === 'input schema';
       // A readOnly property is never sent in a request, a writeOnly one never returned (OpenAPI Schema Object)
-      let trimmed = isInputRoot
-        ? belowInputRoot(schema, (subtree) => SchemaBuilder.omitMarkedProperties(subtree, 'readOnly'))
-        : SchemaBuilder.omitMarkedProperties(schema, 'writeOnly');
+      const omitMarked = (subtree: JsonSchema): JsonSchema =>
+        checkExamples(what, SchemaBuilder.omitMarkedProperties(subtree, isInputRoot ? 'readOnly' : 'writeOnly'));
+      let trimmed = isInputRoot ? belowInputRoot(schema, omitMarked) : omitMarked(schema);
       if (options.stripExamples) trimmed = SchemaBuilder.stripExamples(trimmed);
       if (options.maxDescriptionLength !== undefined) {
         trimmed = SchemaBuilder.capDescriptions(trimmed, options.maxDescriptionLength);
@@ -3120,16 +3149,22 @@ export class OpenAPIToolGenerator {
       }
       return trimmed;
     };
-    resolvedInputSchema = applyTrim(resolvedInputSchema, true);
-    if (resolvedOutputSchema) resolvedOutputSchema = applyTrim(resolvedOutputSchema, false);
-    if (itemSchema) itemSchema = applyTrim(itemSchema, false);
+    resolvedInputSchema = applyTrim(resolvedInputSchema, 'input schema');
+    if (resolvedOutputSchema) resolvedOutputSchema = applyTrim(resolvedOutputSchema, 'output schema');
+    if (itemSchema) itemSchema = applyTrim(itemSchema, 'stream item schema');
 
     // Client dialect transforms (final step — the emitted schemas must be
     // exactly what the targeted client accepts)
     if (options.target) {
       // Inlining local $refs expands each definition once per reference: bounded like the schemas
       const targetOptions = { maxNodes: maxSchemaNodes };
-      resolvedInputSchema = applyClientTarget(resolvedInputSchema, options.target, targetOptions);
+      const { target } = options;
+      const trimmedInputSchema = resolvedInputSchema;
+      resolvedInputSchema = stepWithinBudget(
+        trimmedInputSchema,
+        (schema) => applyClientTarget(schema, target, targetOptions),
+        () => withoutBodyExamples(inputSchema, trimmedInputSchema),
+      );
       if (resolvedOutputSchema) {
         resolvedOutputSchema = applyClientTarget(resolvedOutputSchema, options.target, targetOptions);
       }
@@ -3254,7 +3289,7 @@ export class OpenAPIToolGenerator {
     };
 
     // The tool is made: a schema cut shallower is a finding about it, never about a skipped operation
-    for (const [what, depth, path] of reducedDepths) {
+    for (const [what, depth] of reducedDepths) {
       this.addDiagnostic({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.SCHEMA_DEPTH_REDUCED,
@@ -3262,7 +3297,19 @@ export class OpenAPIToolGenerator {
           `${operationLabel(method, pathStr)}: its ${what} exceeds the node budget of ${maxSchemaNodes} ` +
           `(maxSchemaNodes) at maxSchemaDepth ${maxSchemaDepth}, so it is cut at depth ${depth}; raise ` +
           `maxSchemaNodes to keep more of it`,
-        path,
+        path: pointerOf(what),
+      });
+    }
+    // Without any example in the tool, none is missing
+    for (const what of options.stripExamples ? [] : withLostExamples) {
+      this.addDiagnostic({
+        severity: 'warning',
+        code: DIAGNOSTIC_CODES.EXAMPLES_OMITTED,
+        message:
+          `${operationLabel(method, pathStr)}: examples of its ${what} are left out: they and the schemas they belong ` +
+          `to repeat so much that it takes too long to find the ${what === 'input schema' ? 'readOnly' : 'writeOnly'} ` +
+          `values they must not show; a higher maxSchemaNodes (${maxSchemaNodes}) allows more time`,
+        path: pointerOf(what),
       });
     }
     return tool;
