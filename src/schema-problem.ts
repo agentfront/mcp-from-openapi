@@ -9,12 +9,16 @@ const TYPES = ['array', 'boolean', 'integer', 'null', 'number', 'object', 'strin
 
 /** The dialects the official SDK takes. It reads only the one of the root schema. */
 const DIALECT = /^https?:\/\/json-schema\.org\/draft(?:-0[67]|\/2019-09|\/2020-12)\/schema#?$/;
+/** The older of them, where `items` can be a list and `additionalItems` is a schema */
+const OLDER = /\/draft(?:-0[67]|\/2019-09)\//;
+/** The ones where an `$id` can be a `#name`, which is an `$anchor` now */
+const NAME_IN_ID = /\/draft-0[67]\//;
 
 /** Keywords that name a schema, once in all of the root one */
 const NAMES = new Set(['$anchor', '$dynamicAnchor', '$id']);
 const ONE_SCHEMA = new Set<string>(['additionalProperties', 'items', 'not', ...SCHEMA_SINGLE_KEYWORDS]);
 const SCHEMA_LIST = new Set<string>(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
-const SCHEMA_MAP = new Set<string>(['properties', ...SCHEMA_MAP_KEYWORDS]);
+const SCHEMA_MAP = new Set<string>(['properties', 'dependencies', ...SCHEMA_MAP_KEYWORDS]);
 
 const isString = (value: unknown): boolean => typeof value === 'string';
 const isSchema = (value: unknown): boolean => typeof value === 'boolean' || isSpecObject(value);
@@ -40,15 +44,22 @@ const isMatch = (pattern: RegExp, value: unknown): boolean => typeof value === '
 
 const same = (rule: Rule, ...keywords: string[]): Array<[string, Rule]> => keywords.map((keyword) => [keyword, rule]);
 
+const TEXT: Rule = ['a text', isString];
+
 /** The keywords of JSON Schema 2020-12 a tool's schema can hold (`default` and `const` take any value) */
 const RULES: ReadonlyMap<string, Rule> = new Map([
   ...same([`one of ${TYPES.join(', ')}, or a list of them`, isTypes], 'type'),
   ...same(['a list of property names, each once', areNames], 'required'),
   ...same(['a map of property names to lists of them', (value) => isMapOf(areNames, value)], 'dependentRequired'),
+  // Older than 2020-12, but clients still read it
+  ...same(
+    ['a map of property names to schemas or lists of names', (value) => isMapOf((part) => isSchema(part) || areNames(part), value)],
+    'dependencies',
+  ),
   ...same(['a list of at least one value', (value) => isListOf(() => true, value)], 'enum'),
   ...same(['a list', Array.isArray], 'examples'),
   ...same(['a regular expression that is valid with the u flag', isPattern], 'pattern'),
-  ...same(['a text', isString], '$comment', '$ref', 'contentEncoding', 'contentMediaType', 'description', 'format', 'title'),
+  ...same(TEXT, '$comment', '$ref', 'contentEncoding', 'contentMediaType', 'description', 'format', 'title'),
   ...same(['a URI without a fragment', (value) => isMatch(/^[^#]*#?$/, value)], '$id'),
   ...same(['a name of letters, digits, - . and _', (value) => isMatch(/^[A-Za-z_][-\w.]*$/, value)], '$anchor', '$dynamicAnchor'),
   ...same(['a reference to a place in the schema (#...)', (value) => isMatch(/^#/, value)], '$dynamicRef'),
@@ -63,7 +74,7 @@ const RULES: ReadonlyMap<string, Rule> = new Map([
   ),
   // Each schema in them is checked on its own, so that a problem names it
   ...same(['a list of at least one schema', (value) => isListOf(() => true, value)], ...SCHEMA_LIST),
-  ...same(['a map of schemas', isSpecObject], ...SCHEMA_MAP),
+  ...same(['a map of schemas', isSpecObject], 'properties', ...SCHEMA_MAP_KEYWORDS),
 ]);
 
 /** A schema inside the root one, and the way back up: a pointer is only written for a problem */
@@ -83,6 +94,9 @@ function pointerTo(place: Place, ...inside: string[]): string {
 
 const shown = (value: unknown): string => (Array.isArray(value) && value.length === 0 ? 'an empty list' : describeValue(value));
 
+/** The URI of a root schema without an `$id` */
+const ROOT = 'schema://tool/';
+
 /** The URI a schema's `$id` or `#anchor` gives it */
 function resolveName(name: string, base: string): string {
   try {
@@ -92,23 +106,31 @@ function resolveName(name: string, base: string): string {
   }
 }
 
-/** Whether a `$ref` finds its target inside `root`, all a client has of the schema */
-function isInside(root: unknown, ref: string): boolean {
-  const tokens = ref.startsWith('#') ? fragmentPointerTokens(ref.slice(1)) : undefined;
-  return tokens !== undefined && tokens.reduce<unknown>((at, token) => ownProperty(at, token), root) !== undefined;
+/** Whether a `$ref` finds its target among the schemas with a name, all a client has */
+function isFound(ref: string, base: string, names: ReadonlyMap<string, unknown>): boolean {
+  const hash = `${ref}#`.indexOf('#');
+  const uri = hash === 0 ? base : resolveName(ref.slice(0, hash), base);
+  const tokens = fragmentPointerTokens(ref.slice(hash + 1));
+  if (tokens === undefined) return names.has(resolveName(ref.slice(hash), uri));
+  const target = tokens.reduce<unknown>((at, token) => ownProperty(at, token), names.get(uri));
+  return target !== undefined && target !== null; // Clients take any other value for a schema
 }
 
 /**
- * What keeps `root` from being a JSON Schema (2020-12) a client can compile,
- * outermost first, at most `limit` problems: `/properties/a/type is "int", not
- * one of ...`. Empty for a valid schema. The generator copies such values from
- * the document as they are, and the validator does not look into schemas. A
- * `$ref` must point inside the schema. Internal.
+ * What keeps `root` from being a JSON Schema a client can compile, 2020-12 or
+ * the older dialect its `$schema` names, at most `limit` problems, outermost
+ * first and each `$ref` last: `/properties/a/type is "int", not one of ...`.
+ * Empty for a valid schema. The generator copies such values from the document
+ * as they are, and the validator does not look into schemas. A `$ref` must
+ * point inside the schema. Internal.
  */
 export function findSchemaProblems(root: unknown, limit = 10): string[] {
   const problems: string[] = [];
-  const names = new Set<string>();
-  const places: Place[] = [{ schema: root, keys: [], base: 'schema://tool/' }];
+  const dialect = ownProperty(root, '$schema');
+  const isOlder = isMatch(OLDER, dialect);
+  const names = new Map<string, unknown>();
+  const references: Array<[place: Place, ref: string]> = [];
+  const places: Place[] = [{ schema: root, keys: [], base: ROOT }];
   const addPlace = (schema: unknown, parent: Place, ...keys: string[]): void => {
     if (isSchema(schema)) places.push({ schema, parent, keys, base: parent.base });
     else problems.push(`${pointerTo(parent, ...keys)} is ${shown(schema)}, not a schema`);
@@ -117,27 +139,31 @@ export function findSchemaProblems(root: unknown, limit = 10): string[] {
   for (const place of places) {
     if (!isSpecObject(place.schema)) continue; // `true` and `false` are schemas too
     const { $id } = place.schema;
-    if (typeof $id === 'string') place.base = resolveName($id, place.base);
+    const ownName = typeof $id === 'string' ? resolveName($id, place.base) : place.base;
+    place.base = ownName.split('#', 1)[0];
     for (const [keyword, value] of Object.entries(place.schema)) {
       if (value === undefined) continue; // Not in the JSON a client gets
-      const rule = RULES.get(keyword);
+      const rule = keyword === '$id' && isMatch(NAME_IN_ID, dialect) ? TEXT : RULES.get(keyword);
       if (keyword === '$schema' && place.parent === undefined && !isMatch(DIALECT, value)) {
         problems.push(`/$schema is ${shown(value)}, not JSON Schema 2020-12, 2019-09, draft-07 or draft-06`);
-      } else if (ONE_SCHEMA.has(keyword)) {
+      } else if (isOlder && keyword === 'items' && Array.isArray(value)) {
+        value.forEach((schema, index) => addPlace(schema, place, keyword, String(index)));
+      } else if (ONE_SCHEMA.has(keyword) || (isOlder && keyword === 'additionalItems')) {
         addPlace(value, place, keyword);
       } else if (rule !== undefined && !rule[1](value)) {
         problems.push(`${pointerTo(place, keyword)} is ${shown(value)}, not ${rule[0]}`);
-      } else if (keyword === '$ref' && !isInside(root, value as string)) {
-        problems.push(`${pointerTo(place, keyword)} points to ${describeValue(value)}, which the schema does not hold`);
+      } else if (keyword === '$ref') {
+        references.push([place, value as string]); // It can point to a name that comes later
       } else if (NAMES.has(keyword)) {
-        const name = keyword === '$id' ? place.base : resolveName(`#${value}`, place.base);
+        const name = keyword === '$id' ? ownName : resolveName(`#${value}`, place.base);
         if (names.has(name)) {
           const why = 'which another schema has too: every use of a component is a copy, so remove it';
           problems.push(`${pointerTo(place, keyword)} is ${describeValue(value)}, ${why}`);
         }
-        names.add(name);
+        names.set(name, place.schema);
       } else if (SCHEMA_LIST.has(keyword) || SCHEMA_MAP.has(keyword)) {
         for (const [key, schema] of Object.entries(value as object)) {
+          if (keyword === 'dependencies' && Array.isArray(schema)) continue;
           addPlace(schema, place, keyword, key);
           if (keyword === 'patternProperties' && !isPattern(key)) {
             problems.push(`${pointerTo(place, keyword)} has ${describeValue(key)}, not ${RULES.get('pattern')![0]}`);
@@ -146,6 +172,12 @@ export function findSchemaProblems(root: unknown, limit = 10): string[] {
       }
       if (problems.length >= limit) return problems.slice(0, limit);
     }
+  }
+  names.set(ROOT, root);
+  for (const [place, ref] of references) {
+    if (problems.length >= limit) break;
+    if (isFound(ref, place.base, names)) continue;
+    problems.push(`${pointerTo(place, '$ref')} points to ${describeValue(ref)}, which the schema does not hold`);
   }
   return problems;
 }

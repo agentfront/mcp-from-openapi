@@ -42,6 +42,8 @@ describe('findSchemaProblems', () => {
     [{ required: true }, '/required is true, not a list of property names, each once'],
     [{ required: ['a', 'a'] }, '/required is an array, not a list of property names, each once'],
     [{ dependentRequired: { a: 'b' } }, '/dependentRequired is an object, not a map of property names to lists of them'],
+    [{ dependencies: { a: 5 } }, '/dependencies is an object, not a map of property names to schemas or lists of names'],
+    [{ dependencies: { a: ['b'], b: { type: 'int' } } }, '/dependencies/b/type is "int", not one of'],
     [{ enum: [] }, '/enum is an empty list, not a list of at least one value'],
     [{ enum: 'a' }, '/enum is "a", not a list of at least one value'],
     [{ examples: 'a' }, '/examples is "a", not a list'],
@@ -95,6 +97,66 @@ describe('findSchemaProblems', () => {
     },
   );
 
+  it('finds a $ref to null, but none to another value, as clients do', () => {
+    const properties = { pet: { $ref: '#/default' } };
+    expect(findSchemaProblems({ default: 'Rex', properties })).toEqual([]);
+    expect(findSchemaProblems({ default: null, properties })).toEqual([
+      '/properties/pet/$ref points to "#/default", which the schema does not hold',
+    ]);
+  });
+
+  describe('a $ref to a name', () => {
+    const size = { $anchor: 'size', type: 'string' };
+    const pet = { $id: 'https://shop.example/pet', $defs: { size }, properties: { size: { $ref: '#/$defs/size' } } };
+
+    it.each([
+      ['an $anchor', { properties: { a: { $ref: '#size' }, b: size } }],
+      ['an $id', { properties: { a: { $ref: 'https://shop.example/pet' }, b: pet } }],
+      ['a place under an $id', { properties: { a: { $ref: 'https://shop.example/pet#/$defs/size' }, b: pet } }],
+      ['an $anchor under an $id', { properties: { a: { $ref: 'https://shop.example/pet#size' }, b: pet } }],
+      ['a relative $id', { $id: 'https://shop.example/a/order', properties: { a: { $ref: '../pet' }, b: pet } }],
+      ['a place under a URN', { $id: 'urn:shop:pet', $defs: { size }, items: { $ref: '#/$defs/size' }, not: { $ref: '#size' } }],
+    ])('is no problem: %s', (_, schema) => {
+      expect(findSchemaProblems(schema)).toEqual([]);
+    });
+
+    it.each([
+      ['an $anchor of another $id', '#size'],
+      ['a place under another $id', '#/$defs/size'],
+      ['a place under an $id nothing has', 'https://shop.example/order#/$defs/size'],
+    ])('is one when nothing has it: %s', (_, $ref) => {
+      expect(findSchemaProblems({ properties: { a: { $ref }, b: pet } })).toEqual([
+        `/properties/a/$ref points to "${$ref}", which the schema does not hold`,
+      ]);
+    });
+  });
+
+  describe('an older dialect', () => {
+    const [draft7, draft2019] = ['http://json-schema.org/draft-07/schema#', 'https://json-schema.org/draft/2019-09/schema'];
+    const schema = { items: [{ type: 'string' }, true], additionalItems: { type: 'string' } };
+
+    it('can have a list in items', () => {
+      expect(findSchemaProblems({ $schema: draft7, ...schema })).toEqual([]);
+      expect(findSchemaProblems({ $schema: draft2019, properties: { pair: schema } })).toEqual([]);
+      expect(findSchemaProblems({ $schema: draft7, items: [{ type: 'int' }, 5], additionalItems: { type: 'date' } })).toEqual([
+        '/items/1 is 5, not a schema',
+        expect.stringMatching('^/items/0/type is "int"'),
+        expect.stringMatching('^/additionalItems/type is "date"'),
+      ]);
+    });
+
+    it('can have a name in $id before 2019-09', () => {
+      const named = { definitions: { size: { $id: '#size', type: 'string' } }, properties: { size: { $ref: '#size' } } };
+      expect(findSchemaProblems({ $schema: draft7, ...named })).toEqual([]);
+      expect(findSchemaProblems({ $schema: draft2019, ...named })[0]).toBe('/definitions/size/$id is "#size", not a URI without a fragment');
+      expect(findSchemaProblems({ $schema: draft7, $id: 5 })).toEqual(['/$id is 5, not a text']);
+    });
+
+    it('is the one of the root schema', () => {
+      expect(findSchemaProblems({ items: { $schema: draft7, ...schema } })).toEqual(['/items/items is an array, not a schema']);
+    });
+  });
+
   it('reads the dialect of the root schema only, as clients do', () => {
     const old = 'http://json-schema.org/draft-04/schema#';
     const problem = `/$schema is "${old}", not JSON Schema 2020-12, 2019-09, draft-07 or draft-06`;
@@ -130,5 +192,6 @@ describe('findSchemaProblems', () => {
     expect(findSchemaProblems({ properties })).toHaveLength(10);
     expect(findSchemaProblems({ properties }, 3)).toHaveLength(3);
     expect(findSchemaProblems({ allOf: [1, 2, 3, 4, 5] }, 3)).toHaveLength(3);
+    expect(findSchemaProblems({ allOf: [1, { $ref: 'a' }, { $ref: 'b' }, { $ref: 'c' }] }, 3)).toHaveLength(3);
   });
 });

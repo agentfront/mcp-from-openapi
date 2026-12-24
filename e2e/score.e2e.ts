@@ -14,6 +14,8 @@
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import Ajv, { type AnySchemaObject } from 'ajv';
+import Ajv2019 from 'ajv/dist/2019';
 import Ajv2020 from 'ajv/dist/2020';
 import * as yaml from 'yaml';
 import { OpenAPIToolGenerator } from '../src';
@@ -330,9 +332,10 @@ describe('story: every hint takes its issue away when it is followed to the lett
 });
 
 describe('story: the official client and the schema check agree on what is broken', () => {
-  const ajv = new Ajv2020({ strict: false, logger: false, validateFormats: false });
+  const options = { strict: false, logger: false, validateFormats: false } as const;
+  const [ajv2020, ajv2019, ajv7] = [new Ajv2020(options), new Ajv2019(options), new Ajv(options)];
   /** An empty enum, a pattern it cannot compile and a repeated name pass the meta-schema, so it has to compile too */
-  const isValid = (schema: object): boolean => {
+  const isValid = (schema: AnySchemaObject, ajv: Ajv = ajv2020): boolean => {
     try {
       ajv.compile(schema);
       return true;
@@ -362,12 +365,54 @@ describe('story: the official client and the schema check agree on what is broke
 
   it('agrees with Ajv on every keyword of JSON Schema 2020-12, whatever its value', () => {
     // prettier-ignore
-    const keywords = ['type', 'enum', 'const', 'multipleOf', 'maximum', 'exclusiveMaximum', 'minimum', 'exclusiveMinimum', 'maxLength', 'minLength', 'pattern', 'maxItems', 'minItems', 'uniqueItems', 'maxContains', 'minContains', 'maxProperties', 'minProperties', 'required', 'dependentRequired', 'title', 'description', 'default', 'deprecated', 'readOnly', 'writeOnly', 'examples', 'format', 'contentEncoding', 'contentMediaType', 'contentSchema', 'prefixItems', 'items', 'contains', 'additionalProperties', 'properties', 'patternProperties', 'dependentSchemas', 'propertyNames', 'if', 'then', 'else', 'allOf', 'anyOf', 'oneOf', 'not', 'unevaluatedItems', 'unevaluatedProperties', '$defs', 'definitions', '$id', '$anchor', '$dynamicAnchor', '$dynamicRef', '$comment', 'id'];
+    const keywords = ['type', 'dependencies', 'enum', 'const', 'multipleOf', 'maximum', 'exclusiveMaximum', 'minimum', 'exclusiveMinimum', 'maxLength', 'minLength', 'pattern', 'maxItems', 'minItems', 'uniqueItems', 'maxContains', 'minContains', 'maxProperties', 'minProperties', 'required', 'dependentRequired', 'title', 'description', 'default', 'deprecated', 'readOnly', 'writeOnly', 'examples', 'format', 'contentEncoding', 'contentMediaType', 'contentSchema', 'prefixItems', 'items', 'contains', 'additionalProperties', 'properties', 'patternProperties', 'dependentSchemas', 'propertyNames', 'if', 'then', 'else', 'allOf', 'anyOf', 'oneOf', 'not', 'unevaluatedItems', 'unevaluatedProperties', '$defs', 'definitions', '$id', '$anchor', '$dynamicAnchor', '$dynamicRef', '$comment', 'id'];
     // prettier-ignore
     const values = [null, true, false, 0, 1, -1, 1.5, '', 'a', 'string', 'int', '1', '(', '(?i)a', '\\-', [], ['a'], ['a', 'a'], ['string'], ['string', 'null'], ['string', 'string'], ['string', null], [1], [{}], [true], [{ type: 'int' }], [{}, 'a'], {}, { a: {} }, { a: true }, { a: 1 }, { a: ['b'] }, { a: ['b', 'b'] }, { a: { type: 'int' } }, { type: 'string' }, { type: 'int' }, { type: ['string', 'int'] }, { required: true }, { properties: { a: { required: true } } }, 'a#b', 'a#', '#a', { '^x\\-': {} }];
 
     const schemas = keywords.flatMap((keyword) => values.map((value) => ({ [keyword]: value })));
     expect(schemas.filter((schema) => isValid(schema) !== (findSchemaProblems(schema).length === 0))).toEqual([]);
+  });
+
+  it.each([
+    ['http://json-schema.org/draft-07/schema#', ajv7],
+    ['https://json-schema.org/draft/2019-09/schema', ajv2019],
+  ])('agrees with Ajv on what is different in %s', ($schema, ajv) => {
+    // An empty list in items is left out: the meta-schema of these dialects refuses it, clients do not
+    // prettier-ignore
+    const values = [null, true, 5, 'a', 'a#', '#a', 'a#b', ['a'], ['a', 'a'], [{}], [true], [{ type: 'int' }], [{}, 'a'], {}, { a: 1 }, { a: ['b'] }, { a: ['b', 'b'] }, { a: { type: 'int' } }, { type: 'int' }];
+    const schemas = ['items', 'additionalItems', 'dependencies', '$id'].flatMap((keyword) =>
+      values.map((value) => ({ $schema, properties: { a: { [keyword]: value } } })),
+    );
+    expect(schemas.filter((schema) => isValid(schema, ajv) !== (findSchemaProblems(schema).length === 0))).toEqual([]);
+    expect(schemas.filter((schema) => isValid(schema, ajv))).not.toHaveLength(0);
+  });
+
+  it('agrees with Ajv on what a $ref finds', () => {
+    const size = { $anchor: 'size', type: 'string' };
+    const pet = { $id: 'https://shop.example/pet', $defs: { size }, properties: { size: { $ref: '#/$defs/size' }, again: { $ref: '#size' } } };
+    const cases: Array<[isValid: boolean, $ref: string, more?: object]> = [
+      [true, '#'],
+      [true, '#/$defs/pet'],
+      [true, '#/$defs/pet/$defs/size'],
+      [true, 'https://shop.example/pet'],
+      [true, 'https://shop.example/pet#'],
+      [true, 'https://shop.example/pet#size'],
+      [true, 'https://shop.example/pet#/$defs/size'],
+      [true, '#size', { items: size }],
+      [true, 'pet#size', { $id: 'https://shop.example/order' }],
+      [true, '#/default', { default: 'Rex' }],
+      [false, '#/default', { default: null }],
+      [false, '#size'],
+      [false, '#/$defs/size'],
+      [false, 'pet#size'],
+      [false, 'https://shop.example/pet#nothing'],
+      [false, 'https://shop.example/pet#/$defs/nothing'],
+      [false, 'https://shop.example/order'],
+    ];
+    for (const [valid, $ref, more] of cases) {
+      const schema = { ...more, properties: { a: { $ref } }, $defs: { pet } };
+      expect([schema, isValid(schema), findSchemaProblems(schema).length === 0]).toEqual([schema, valid, valid]);
+    }
   });
 
   it('agrees with Ajv on a name two schemas have', () => {
