@@ -1,3 +1,14 @@
+## [2.11.2] - 2026-12-24
+
+### Changed
+- Enhanced handling of multipart form bodies.
+- Requests prefer JSON over XML when both content types are present.
+- Raw commas now used for joining query list parameters.
+
+### Fixed
+- Correctly treat a request body without a schema as one input.
+- Success responses without schemas accept any value.
+
 ## [2.11.1] - 2026-12-23
 
 ### Added
