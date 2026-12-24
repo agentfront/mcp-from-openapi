@@ -288,6 +288,19 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
     ['[\\w-a-z]', '[\\w\\-a\\-z]'],
     ['[\\w--a]', '[\\w\\-\\-a]'],
     ['[^-\\W]\\-[+-\\x2d-]', '[^\\-\\W]-[+-\\x2d\\-]'],
+    // A `{`, a `}` and a `]` that stand for themselves
+    ['^{a}$', '^\\{a\\}$'],
+    ['^{[0-9a-f-]{36}}$', '^\\{[0-9a-f\\-]{36}\\}$'],
+    ['^a]$', '^a\\]$'],
+    ['a{2\\,3}', 'a\\{2,3\\}'],
+    ['{a{2,}{b{1,2}}', '\\{a{2,}\\{b{1,2}\\}'],
+    ['[{}]{', '[{}]\\{'],
+    // A bracket in a class is a character, not a class of its own
+    ['\\[[^[\\]]*]', '\\[[^[\\]]*\\]'],
+    ['^[[]\\w+]$', '^[[]\\w+\\]$'],
+    // The backslash before a letter that is not ASCII does nothing
+    ['^\\£\\d+[\\é\\ü]$', '^£\\d+[éü]$'],
+    ['\\u{61}\\p{L}{', '\\u{61}\\p{L}\\{'],
   ])('%s is written %s', (pattern, written) => {
     expect(unicodePattern(pattern)).toBe(written);
     expect(() => new RegExp(pattern, 'u')).toThrow();
@@ -296,7 +309,31 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
   });
 
   it('matches the same texts', () => {
-    const texts = ['555-1234', '5551234', 'a-z', 'a', '-', 'b', ':', '_', ' ', '[', ']', '\\-', '{2,3}', 'a--', 'z-'];
+    const texts = [
+      '{a}',
+      '{ab}',
+      'a]',
+      'a{2,3}',
+      '{}',
+      '[]',
+      '{',
+      '}',
+      '555-1234',
+      '5551234',
+      'a-z',
+      'a',
+      '-',
+      'b',
+      ':',
+      '_',
+      ' ',
+      '[',
+      ']',
+      '\\-',
+      '{2,3}',
+      'a--',
+      'z-',
+    ];
     for (const pattern of [
       '^\\d{3}\\-\\d{4}$',
       '^[a\\-z]\\-$',
@@ -309,6 +346,13 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
       '^[^\\w-z-]$',
       '^[+--\\d]$',
       '^[\\w--a]$',
+      '^{a}$',
+      '^{\\w{1,2}}$',
+      '^{?[a-z]]?}?$',
+      '^a{2\\,3}$',
+      '^{}$|^\\[]$',
+      '^[{}]{1}}?$|^{$',
+      '^[^][^]}$',
     ]) {
       const written = new RegExp(unicodePattern(pattern)!, 'u');
       for (const text of texts)
@@ -317,8 +361,10 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
   });
 
   it('is read in no more time than its length takes', () => {
-    for (const long of ['{' + '1'.repeat(200_000), '{1'.repeat(100_000), '['.repeat(200_000)])
-      expect(unicodePattern(`\\-${long}`)).toBeUndefined();
+    for (const long of ['1'.repeat(200_000), '{1'.repeat(100_000)])
+      expect(unicodePattern(`\\-{${long}`)).toBe(`-{${long}`.replace(/\{/g, '\\{'));
+    expect(unicodePattern(`\\-${'['.repeat(200_000)}`)).toBeUndefined();
+    expect(unicodePattern(`[${'[:a'.repeat(100_000)}]x]`)).toBe(`[${'[:a'.repeat(100_000)}]x\\]`);
     expect(unicodePattern(`[\\w-${'\\:'.repeat(100_000)}]`)).toBe(`[\\w\\-${':'.repeat(100_000)}]`);
   });
 
@@ -328,7 +374,12 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
   });
 
   // A letter means something in another language (`\Z`, the end); the others would mean something else without the backslash
-  it.each(['[a', '(?i)a', '\\Z\\-', '\\-\\1', 'a{2\\,3}', '^{a}$', '[[:alpha:]]'])('%s is left out', (pattern) => {
+  it.each([
+    ...['[a', '(?i)a', '\\Z\\-', '\\-\\1', '\\Z{'],
+    // A count and a class that end elsewhere in another language
+    ...['^a{,3}$', '^a{2, 3}$', '^a{ 2 }$', '[[:alpha:]]', '[[:^digit:]_]', '^\\[[^]]*\\]$', '[]a]'],
+    ...['^[a-z&&[^aeiou]]+$', '^[a-z&&[^b]c]+$', '^[a-z-[aeiou]]+$', '^[a-zA-Z0-9[_-]]+$'],
+  ])('%s is left out', (pattern) => {
     expect(unicodePattern(pattern)).toBeUndefined();
     expect(convert({ type: 'string', pattern })).toEqual({ type: 'string' });
     expect(problemsOf({ pattern })).toEqual([

@@ -130,11 +130,20 @@ function leaveOut(reading: KeywordReading, keyword: string, reason: string, path
 }
 
 /** The escape of a punctuation that means nothing in a regular expression, so it does nothing */
-const NEEDLESS_ESCAPE = /^\\[ !"#%&',:;<=>@_`~-]$/;
+const NEEDLESS_ESCAPE = /^\\(?:[ !"#%&',:;<=>@_`~-]|[^\0-\x7f])$/;
 /** The escape of many characters, which cannot be the end of a range (`[\w-.]`) */
 const CLASS_ESCAPE = /^\\[dDsSwW]$/;
-/** One character of a pattern, however it is written */
-const PATTERN_CHARACTER = /\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|c[A-Za-z]|[^])|[^]/g;
+/** One character of a pattern, however it is written. `\p{L}` and `\u{1F600}` are what the author means by them */
+const PATTERN_CHARACTER = /\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|u\{[\da-fA-F]+\}|[pP]\{[^{}]*\}|c[A-Za-z]|[^])|[^]/g;
+/** `{2}`, `{2,}` and `{2,3}` */
+const COUNT = /\{\d+(?:,\d*)?\}/y;
+/**
+ * What a class holds before its first `]` when other languages read on after it: `[]a]`, `[^]]`, `[[:alpha:]]`, and a
+ * class within a class (`[a-z&&[^b]c]` in Java, `[a-z-[aeiou]]` in .NET)
+ */
+const FOREIGN_CLASS = /(?:^|\[:\^?[a-z]+:)$|(?:&&|[^\\]-)\[[^]/;
+/** `{,3}` and `{2, 3}`: a count in other languages, a text in JavaScript */
+const FOREIGN_COUNT = /\{ ?(?:\d+ ?(?:, ?\d*)?|, ?\d+) ?\}/y;
 
 function compiles(pattern: string, flags: string): boolean {
   try {
@@ -151,27 +160,46 @@ function compiles(pattern: string, flags: string): boolean {
  * validators compile with the `u` flag, which refuses an escape that does
  * nothing. Dropping its backslash changes nothing else. It also refuses a `-`
  * beside a `\w` in a class, where it can only be the character: there the
- * backslash is added (`[\w-.]` is `[\w\-.]`). An escaped letter (`\Z`) is no
- * needless escape: the author means what it is in another language, not the
- * letter.
+ * backslash is added (`[\w-.]` is `[\w\-.]`). So it is for a `{`, a `}` and a
+ * `]` that stand for themselves (`^{a}$` is `^\{a\}$`). An escaped letter
+ * (`\Z`) is no needless escape: the author means what it is in another
+ * language, not the letter. The same goes for `{,3}`, `[^]]` and `[[:alpha:]]`.
  */
 export function unicodePattern(pattern: string): string | undefined {
   if (compiles(pattern, 'u')) return pattern;
   if (!compiles(pattern, '')) return undefined;
   const characters = pattern.match(PATTERN_CHARACTER) as string[];
   const written: string[] = [];
-  for (let index = 0; index < characters.length; index++) {
-    written.push(plain(characters[index]));
-    if (characters[index] !== '[') continue;
-    const end = characters.indexOf(']', index);
-    if (characters[index + 1] === '^') written.push(characters[++index]);
-    written.push(classContent(characters.slice(index + 1, end)), ']');
-    index = end;
+  let foreignClass = false;
+  for (let index = 0, at = 0; index < characters.length; index++) {
+    const character = characters[index];
+    if (character === '[') {
+      const end = characters.indexOf(']', index);
+      const content = characters.slice(index + 1, end);
+      at += content.join('').length + 2;
+      const negation = content[0] === '^' ? (content.shift() as string) : '';
+      // `[a-z[0-9]]`: two classes that end together. `[[]` and `[^[\]]` hold a bracket
+      const nested = characters[end + 1] === ']' && content.slice(0, -1).includes('[');
+      foreignClass ||= nested || FOREIGN_CLASS.test(content.join(''));
+      written.push('[', negation, classContent(content), ']');
+      index = end;
+      continue;
+    }
+    if (character === ']' && foreignClass) return undefined;
+    const count = character === '{' ? matchAt(COUNT, pattern, at) : undefined;
+    if (character === '{' && count === undefined && matchAt(FOREIGN_COUNT, pattern, at) !== undefined) return undefined;
+    written.push(count ?? (/^[{}\]]$/.test(character) ? `\\${character}` : plain(character)));
+    at += (count ?? character).length;
+    if (count !== undefined) index += count.length - 1;
   }
   const rewritten = written.join('');
-  // `a{2\,3}` is a text, `a{2,3}` a count
-  const counts = (text: string): number => (text.match(/\{\d+(?:,\d*)?\}/g) ?? []).length;
-  return counts(rewritten) === counts(pattern) && compiles(rewritten, 'u') ? rewritten : undefined;
+  return compiles(rewritten, 'u') ? rewritten : undefined;
+}
+
+/** What the sticky `expression` finds in `text` at the place `at` */
+function matchAt(expression: RegExp, text: string, at: number): string | undefined {
+  expression.lastIndex = at;
+  return expression.exec(text)?.[0];
 }
 
 const plain = (character: string): string => (NEEDLESS_ESCAPE.test(character) ? character.slice(1) : character);
