@@ -258,7 +258,7 @@ Bodies that cannot be flattened into named properties become a single `body` inp
 - Non-object bodies: arrays, primitives, raw binary (`format: binary`)
 - Bodies holding a constraint named properties cannot say — at the root **or inside any `allOf` member** (the composed schema is preserved intact rather than flattening the constraint away): a `oneOf` / `anyOf` union, `not`, `if`, `minProperties` / `maxProperties`, `dependentRequired` / `dependentSchemas`, `patternProperties`, `propertyNames`, `enum`, `const` (a boolean `false` member, which accepts nothing, is `not: {}`)
 - Objects that accept properties they do not name: `additionalProperties` or `unevaluatedProperties` set to anything but `false`
-- Objects without a property a request sends: free-form objects without declared properties, and objects whose properties are all `readOnly`
+- Objects without a property a request sends: free-form objects without declared properties, and objects whose properties are all `readOnly` (an optional one with `additionalProperties: false` is [no input](#bodies-that-are-no-input))
 
 ```typescript
 // POST with `schema: { type: 'array', items: { type: 'string' } }`:
@@ -285,9 +285,14 @@ OpenAPI does not require a `schema` in a media type: `application/octet-stream: 
 
 The table holds for a media type without parameters. `buildHttpRequest` compares the media type of a body as it is written, so under `application/json; charset=utf-8` a string is sent without quotes, and under `application/x-www-form-urlencoded; charset=utf-8` an object is sent as JSON text ([Known gaps](./openapi-versions.md#known-gaps)).
 
-If a parameter is called `body` too, both are renamed as in any conflict (`queryBody`, `bodyBody`). There is no `body` input for:
+If a parameter is called `body` too, both are renamed as in any conflict (`queryBody`, `bodyBody`).
+
+### Bodies that are no input
+
+There is no `body` input for:
 
 - a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [list below](#content-type-selection) has a schema, whatever the others have.
+- an optional body whose schema is a closed object (`type: object` with `additionalProperties: false` or `unevaluatedProperties: false`) without a property a request sends: `{}` is all it accepts, so a request without it says the same. A required one is an input, as the request has to have it, and so is one that may accept more: `null` (also by `nullable` or `x-nullable`), another type, or a property through `additionalProperties`, `patternProperties`, a union, a condition or a `$ref` that is not resolved.
 - a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`), and a key of `content` that names no media type.
 
 ### Multipart and file uploads

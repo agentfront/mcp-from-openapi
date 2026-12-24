@@ -3811,6 +3811,48 @@ describe('Whole-body parameters in edge positions', () => {
   });
 });
 
+describe('An optional body that accepts only {}', () => {
+  const toolFor = async (method: string, required: boolean) => {
+    const schema = { type: 'object', properties: {}, additionalProperties: false };
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 'Shop', version: '1.0.0' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: {
+        '/orders': {
+          [method]: {
+            operationId: 'orders',
+            requestBody: { required, content: { 'application/json': { schema } } },
+            responses: { '204': { description: 'OK' } },
+          },
+        },
+      },
+    });
+    const tool = await generator.generateTool('/orders', method);
+    expect(generator.getDiagnostics()).toEqual([]);
+    return tool;
+  };
+
+  it.each(['get', 'delete', 'post'])('is no input of a %s tool, whose request has no body', async (method) => {
+    const tool = await toolFor(method, false);
+
+    expect(tool.inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+    // What a model could fill in used to make a GET request `fetch` refuses
+    for (const input of [{}, { body: {} }]) {
+      const { url, method: sent, headers, body } = buildHttpRequest(tool, input);
+      expect(body).toBeUndefined();
+      expect(new Request(url, { method: sent, headers }).body).toBeNull();
+    }
+  });
+
+  it('is an input when it is required, and is sent', async () => {
+    const tool = await toolFor('post', true);
+
+    expect(tool.inputSchema.required).toEqual(['body']);
+    expect(buildHttpRequest(tool, { body: {} })).toMatchObject({ method: 'POST', body: '{}' });
+  });
+});
+
 describe('Collision dedup recheck', () => {
   // replicate the library's FNV-1a suffix so the test can pre-take the renamed slot
   const fnv1aHex = (input: string): string => {

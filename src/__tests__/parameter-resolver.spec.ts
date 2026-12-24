@@ -4,6 +4,7 @@
  * `dataValue` (issue #55). The older resolver behaviour is covered in
  * generator.spec.ts ('ParameterResolver').
  */
+import Ajv2020 from 'ajv/dist/2020';
 import {
   ParameterResolver,
   analyzeParameters,
@@ -1081,5 +1082,183 @@ describe('ParameterResolver: examples of a body whose properties are the inputs'
         owner: [{ name: 'Ada' }],
       });
     });
+  });
+});
+
+describe('ParameterResolver: a body that accepts only {}', () => {
+  const closed = { type: 'object', additionalProperties: false };
+  const sealed = { type: 'object', unevaluatedProperties: false };
+  const id = { type: 'integer', readOnly: true };
+  const bodyOf = (schema: unknown, extra: object = {}, contentType = 'application/json') =>
+    resolve({ requestBody: { content: { [contentType]: { schema } }, ...extra } });
+
+  it.each([
+    ['no properties', closed],
+    ['an empty map of properties', { ...closed, properties: {} }],
+    ['only readOnly properties', { ...closed, properties: { id }, required: ['id'] }],
+    ['a list of one type', { ...closed, type: ['object'] }],
+    ['a limit on its properties', { ...closed, maxProperties: 0, not: { required: ['a'] }, 'x-note': 'empty' }],
+    ['the closing in an allOf member', { allOf: [closed, { properties: { id } }], description: 'Nothing' }],
+    [
+      'a member that makes its property readOnly',
+      { ...closed, allOf: [{ properties: { id: { type: 'integer' } } }, { allOf: [{ properties: { id } }] }] },
+    ],
+    ['unevaluatedProperties: false', { type: 'object', unevaluatedProperties: false }],
+    ['both, and the type in a member', { allOf: [{ type: 'object' }, closed], unevaluatedProperties: false }],
+    // What Zod writes for `z.strictObject({})`
+    [
+      'the dialect it is written in',
+      { $schema: 'https://json-schema.org/draft/2020-12/schema', ...closed, properties: {} },
+    ],
+    ['a name', { $id: 'https://example.com/empty', $anchor: 'empty', ...closed }],
+    ['definitions nothing refers to', { ...closed, $defs: { a: { type: 'string' } }, definitions: { b: {} } }],
+    ['x-nullable: false', { ...closed, 'x-nullable': false }],
+  ])('is no input when it is optional: %s', (_label, schema) => {
+    for (const contentType of ['application/json', 'application/x-www-form-urlencoded']) {
+      for (const extra of [{}, { required: false }]) {
+        const { inputSchema, mapper } = bodyOf(schema, extra, contentType);
+        expect(inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+        expect(mapper).toEqual([]);
+      }
+    }
+  });
+
+  it('stays an input when it is required: a request has to have it', () => {
+    const { inputSchema, mapper } = bodyOf(closed, { required: true });
+
+    expect(inputSchema).toMatchObject({ properties: { body: closed }, required: ['body'] });
+    expect(mapper).toMatchObject([{ inputKey: 'body', type: 'body', required: true, wholeBody: true }]);
+  });
+
+  it.each([
+    ['is open', { type: 'object' }],
+    ['is open, with only readOnly properties', { type: 'object', properties: { id } }],
+    ['takes other properties', { type: 'object', additionalProperties: { type: 'string' } }],
+    ['takes properties by a pattern', { ...closed, patternProperties: { '^x-': { type: 'string' } } }],
+    ['has properties in a union', { ...closed, oneOf: [{ properties: { a: {} } }, { properties: { b: {} } }] }],
+    ['has properties in a condition', { ...closed, if: { minProperties: 1 }, then: { properties: { a: {} } } }],
+    ['has properties beside a constraint', { ...closed, properties: { a: {} }, minProperties: 1 }],
+    ['has a member that was not resolved', { ...closed, allOf: [{ $ref: '#/components/schemas/Pet' }] }],
+    ['takes others by a schema beside unevaluatedProperties', { ...sealed, additionalProperties: { type: 'string' } }],
+    ['takes any other beside unevaluatedProperties', { ...sealed, additionalProperties: true }],
+    ['is a map in a member', { ...sealed, allOf: [{ additionalProperties: { type: 'string' } }] }],
+    ['is opened by a member', { ...sealed, allOf: [{ unevaluatedProperties: true }] }],
+    ['has a dynamic reference', { ...sealed, $dynamicRef: '#map' }],
+    ['has properties when another is there', { ...sealed, dependentSchemas: { a: { properties: { a: {} } } } }],
+    ['evaluates properties in a condition', { ...sealed, if: { properties: { a: {} } } }],
+    [
+      'says two things of a property',
+      { ...sealed, properties: { id }, allOf: [{ properties: { id: { readOnly: false } } }], not: {} },
+    ],
+    ['has a member that accepts anything', { ...closed, allOf: [true] }],
+    ['is no object', { type: 'array', items: {}, additionalProperties: false }],
+    ['may be another type', { type: ['object', 'string'], additionalProperties: false }],
+    ['may be null', { ...closed, type: ['object', 'null'] }],
+    ['may be null in OpenAPI 3.0', { ...closed, nullable: true }],
+    ['may be null as in Swagger 2.0, which is read in every version', { ...closed, 'x-nullable': true }],
+    ['may be null in a member', { ...closed, allOf: [{ 'x-nullable': true }] }],
+    ['has no type, so a text is valid too', { properties: {}, additionalProperties: false }],
+    ['has no type, and names a readOnly property', { properties: { id }, additionalProperties: false }],
+    ['has a type that is a mistake', { ...closed, type: 'any' }],
+    ['has the name of a type in capitals', { ...closed, type: 'Array' }],
+    ['has a type that is a mistake in a member', { additionalProperties: false, allOf: [{ type: 'any' }] }],
+    ['accepts nothing', false],
+  ])('stays an input when it %s', (_label, schema) => {
+    const { inputSchema, mapper } = bodyOf(schema);
+
+    expect(Object.keys(inputSchema.properties!)).toEqual(['body']);
+    expect(inputSchema.required).toBeUndefined();
+    expect(mapper).toMatchObject([{ inputKey: 'body', wholeBody: true, required: false }]);
+  });
+
+  it('stays an input when the end of its schema is below the last converted level', () => {
+    const schema = { ...sealed, allOf: [{ allOf: [{ allOf: [{ additionalProperties: { type: 'string' } }] }] }] };
+    const options = { schemaConversion: { maxDepth: 1 } };
+    const { inputSchema } = resolve({ requestBody: { content: { 'application/json': { schema } } } }, [], options);
+
+    expect(Object.keys(inputSchema.properties!)).toEqual(['body']);
+  });
+
+  it('is left out only when JSON Schema accepts nothing but {}, in 6,000 generated schemas', () => {
+    // A linear congruential generator: the same schemas in every run
+    let state = 116;
+    const random = (below: number) => {
+      state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+      return Math.floor((state / 2 ** 32) * below);
+    };
+    const oneOf = <T>(...choices: T[]): T => choices[random(choices.length)];
+    const map = 'https://example.com/map';
+    const properties = () => oneOf<object>({}, { id }, { id }, { a: {} }, { id, a: { type: 'string' } });
+    const opening = () => oneOf<unknown>(false, false, false, true, {}, { type: 'string' });
+    const list = (depth: number) => Array.from({ length: 1 + random(2) }, () => generated(depth - 1));
+    const keywords: Record<string, (depth: number) => unknown> = {
+      type: () => oneOf<unknown>('object', 'object', 'object', 'object', ['object', 'null'], 'string'),
+      properties,
+      additionalProperties: opening,
+      unevaluatedProperties: opening,
+      required: () => [oneOf('id', 'a')],
+      maxProperties: () => random(2),
+      allOf: list,
+      anyOf: list,
+      oneOf: list,
+      not: () => ({ required: ['a'] }),
+      if: () => ({ properties: properties() }),
+      then: (depth) => generated(depth - 1),
+      else: (depth) => generated(depth - 1),
+      dependentSchemas: (depth) => ({ a: generated(depth - 1) }),
+      patternProperties: () => ({ '^a': {} }),
+      propertyNames: () => ({ pattern: '^a' }),
+      $ref: () => map,
+      $dynamicRef: () => map,
+      title: () => 'Title',
+      $schema: () => 'https://json-schema.org/draft/2020-12/schema',
+      $defs: () => ({ a: { properties: { a: {} } } }),
+      definitions: () => ({ a: true }),
+    };
+    const generated = (depth: number): object => {
+      const schema: Record<string, unknown> = {};
+      for (const [keyword, value] of Object.entries(keywords)) {
+        const common = ['type', 'properties', 'additionalProperties', 'unevaluatedProperties', 'allOf'].includes(
+          keyword,
+        );
+        if (random(common ? 2 : 30) === 0 && (depth > 0 || !/Of$|then|else|dependentSchemas/.test(keyword))) {
+          schema[keyword] = value(depth);
+        }
+      }
+      return schema;
+    };
+
+    const ajv = new Ajv2020({ strict: false, schemas: [{ $id: map, additionalProperties: { type: 'string' } }] });
+    // None has `id`, which is readOnly wherever it is named: no request sends it
+    const samples = [
+      null,
+      true,
+      1,
+      'a',
+      [],
+      [{}],
+      { a: 'a' },
+      { a: 1 },
+      { a: {} },
+      { b: 'b' },
+      { b: 1 },
+      { a: 'a', b: 1 },
+    ];
+    let leftOut = 0;
+    for (let index = 0; index < 6_000; index++) {
+      const schema = generated(2);
+      if (Object.keys(bodyOf(schema).inputSchema.properties!).length > 0) continue;
+      leftOut++;
+      const accepts = ajv.compile(schema);
+      expect({ schema, accepted: samples.filter((sample) => accepts(sample)) }).toEqual({ schema, accepted: [] });
+    }
+    expect(leftOut).toBeGreaterThan(100);
+  });
+
+  it('leaves the properties a closed body has as the inputs', () => {
+    const { inputSchema, mapper } = bodyOf({ ...closed, properties: { id, name: { type: 'string' } } });
+
+    expect(Object.keys(inputSchema.properties!)).toEqual(['name']);
+    expect(mapper).toMatchObject([{ inputKey: 'name', type: 'body' }]);
   });
 });

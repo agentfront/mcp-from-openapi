@@ -614,6 +614,8 @@ export class ParameterResolver {
         }
       }
     } else {
+      // A request without this body says all that one with it can say
+      if (!required && acceptsNoProperty(schema)) return;
       // Whole-body parameter: non-object bodies (arrays, primitives, binary)
       // and root oneOf/anyOf unions that cannot be flattened into properties.
       const bodyParamName = prefix || 'body';
@@ -1224,6 +1226,77 @@ function flattenObjectBody(schema: JsonSchema): FlattenedObjectBody | undefined 
   const collected = collectObjectMembers(schema);
   if (collected === 'whole') return undefined;
   return Object.values(collected.properties).some((property) => !isReadOnly(property)) ? collected : undefined;
+}
+
+/** Keywords that say something about a closed object or make it refuse more: with them it accepts no property either */
+const CLOSED_OBJECT_KEYWORDS: ReadonlySet<string> = new Set([
+  ...ANNOTATION_KEYWORDS,
+  // They name the schema, or schemas that only a reference uses
+  '$schema',
+  '$id',
+  '$anchor',
+  '$defs',
+  'definitions',
+  'example',
+  'externalDocs',
+  'xml',
+  'required',
+  'minProperties',
+  'maxProperties',
+  'dependentRequired',
+  'propertyNames',
+  'enum',
+  'const',
+  'not',
+]);
+
+/**
+ * Whether `{}` is certainly all that a body accepts: an object that is closed
+ * (an `OPENING_KEYWORDS` keyword is `false`) and names no property a request
+ * sends, over the schema and its `allOf` members.
+ *
+ * The body is then no input, so a wrong yes takes a value away from the
+ * caller, and a wrong no only leaves an input nobody needs. Any keyword that
+ * is not known to be harmless therefore makes it a no: one that can hold or
+ * evaluate a property (`$ref`, `anyOf`, `if`, `patternProperties`, ...), and
+ * `additionalProperties` with a schema beside `unevaluatedProperties: false`,
+ * which allows what the first describes. So does a type that is not said to be
+ * only `object`, and `x-nullable: true`, which is read as `nullable` in every
+ * version: the body can be `null`. `schema` is the document's: a converted one
+ * can have lost a keyword below its last level.
+ */
+function acceptsNoProperty(schema: unknown): boolean {
+  let closed = false;
+  let onlyObject = false;
+  const names = new Set<string>();
+  const readOnly = new Set<string>();
+  // A set grows while it is read, and holds a repeated member once
+  const members = new Set<unknown>([schema]);
+  for (const member of members) {
+    if (!isSpecObject(member)) return false;
+    for (const [keyword, value] of Object.entries(member)) {
+      if (keyword === 'type') {
+        onlyObject ||= value === 'object' || (Array.isArray(value) && value.length === 1 && value[0] === 'object');
+      } else if (keyword === 'additionalProperties' || keyword === 'unevaluatedProperties') {
+        if (value !== false) return false;
+        closed = true;
+      } else if (keyword === 'allOf' && Array.isArray(value)) {
+        for (const child of value) members.add(child);
+      } else if (keyword === 'properties' && isSpecObject(value)) {
+        for (const [name, property] of Object.entries(value)) {
+          // Two definitions that say different things leave it open whether it is sent
+          if (isSpecObject(property) && property['readOnly'] === false) return false;
+          names.add(name);
+          if (isReadOnly(property)) readOnly.add(name);
+        }
+      } else if (
+        keyword === 'x-nullable' ? value === true : !CLOSED_OBJECT_KEYWORDS.has(keyword) && !keyword.startsWith('x-')
+      ) {
+        return false;
+      }
+    }
+  }
+  return closed && onlyObject && names.size === readOnly.size;
 }
 
 /** A readOnly property is never sent in a request (OpenAPI Schema Object `readOnly`) */
