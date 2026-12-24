@@ -69,6 +69,8 @@ result.findings[0];
 
 Finding codes: `duplicate-operation-id`, `swagger-conversion-too-large` (errors) · `missing-operation-id`, `missing-description`, `missing-success-response`, `unpaginated-list`, `deep-schema` (warnings) · `vague-description`, `missing-parameter-description`, `missing-request-example`, `wide-schema`, `long-operation-id` (info). Each carries a fix hint — in the spec or via generate options/overlays. A message lists at most ten names (parameters without a description, operations sharing an `operationId`) and counts the rest (`and 1990 more`). Document text in a message or a `path` (operationIds, path keys, parameter names) is bounded and has control and bidirectional characters escaped (`\u001b`), as in `getDiagnostics()`. Spec studies show a handful of line fixes routinely takes tool-call success from mediocre to near-perfect.
 
+`unpaginated-list` is for a GET (or QUERY) that returns a list and has no [pagination parameter](#pagination-parameters). A response is a list when it is an array without `maxItems`, or a page of one: an object without an `id` in which exactly one property is an array of objects without `maxItems` (`errors` and `messages` do not count, as they are not the data). An object with an `id`, or with several lists of objects, is one thing with its parts, and there is nothing to page. Every `2xx` response is read, and `default` only when no `2xx` is described. This is another question than `unboundedArray` of the [response hints](#response-hints), which says that there is a list somewhere in the response.
+
 `generator.lint()` runs after overlays and dereferencing but is **never gated by validation** — diagnostics work on exactly the imperfect specs they exist to diagnose (generation still validates). A value it cannot read (a path item, a `parameters` list, or a parameter that is not an object) is skipped rather than throwing, and it lints the operations the declared version has: `query` and `additionalOperations` only from OpenAPI 3.2, the eight classic methods otherwise (see [OpenAPI Versions](./openapi-versions.md)). A Swagger 2.0 document is converted to OpenAPI 3.0 first and the conversion is linted, so the findings are those of the tools it generates (with `dereference: false`, which the conversion cannot read, `lint()` throws a `ParseError`); `lintDocument(document)` on a 2.0 document does the same conversion, and wants it dereferenced. A 2.0 document whose conversion is abandoned at the [conversion limit](./openapi-versions.md#limits) has no operation to lint, so `lintDocument` returns ONE finding about the whole document, never a clean result and never a throw: severity `error`, code `swagger-conversion-too-large`, `path` `''` (empty, as it names no operation), and a hint to shorten the root `consumes`/`produces` lists; `generator.lint()` throws the `ParseError` of generation instead (`context.code` `SWAGGER_CONVERSION_TOO_LARGE`). Parameter checks (`missing-parameter-description`) read the parameters that apply to an operation, merged as generation merges them: an operation-level parameter overrides the path-level one with the same name and location (header names in any case), and a repeated parameter counts once ([Parameter Conflicts](./parameter-conflicts.md#same-name-and-location-the-operation-wins)).
 
 ## Trimming and descriptions
@@ -99,7 +101,20 @@ tool.metadata.responseHints;
 // undefined when there is nothing to know
 ```
 
-`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)). The array hints are computed on `outputSchema` only.
+`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)).
+
+`unboundedArray` and `largeResponseRisk` are about the success responses that `outputSchema` describes: a list in an error response does not set them. A `default` response counts only when the output schema is its schema, which it is only when no response with a status of its own is described. The hints are the same with and without a client `target`.
+
+### Pagination parameters
+
+`paginationParams` and the lint finding `unpaginated-list` find a query parameter by its name, in lower case and with its letters and digits only, so `page_size`, `pageSize` and `page[size]` are one name. `paginationParams` holds the names as the document writes them. These count:
+
+- `page`, `page_number`, `page_token`, and the `page[...]` parameters of JSON:API (`page[number]`, `page[size]`, `page[limit]`, `page[offset]`, `page[cursor]`, `page[after]`, `page[before]`)
+- `page_size`, `per_page`, `limit`, `$top`, `max_results`
+- `offset`, `start_index`, `start_at`, `cursor`, `marker`, `after`, `before`, `starting_after`, `ending_before`, `next_token`, `$skiptoken`, `continuation_token`
+- `skip`, `take`, `first` and `last`, only beside another parameter of these lists: `skip` with `take`, `first` with `after`. Alone they can mean something else (`?last=7d`)
+
+`token` does not count, as APIs also use that name for a credential, nor does a `start_at` whose schema is a date, which is a filter.
 
 ---
 

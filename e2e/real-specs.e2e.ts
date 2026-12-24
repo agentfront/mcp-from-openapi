@@ -9,9 +9,9 @@
  * operations of the document (76 get, 50 post, 23 put, 23 delete, 5 patch, none
  * deprecated, each with its own operationId). It is linted through the generator, which dereferences it
  * first: `lintDocument` converts what it is given and does not follow a `$ref`
- * left in a 2.0 document. Of its 45 warnings and 261 infos, four codes were counted
+ * left in a 2.0 document. Of its 31 warnings and 261 infos, four codes were counted
  * again from the document itself (e2e/swagger2.e2e.ts reads the same document through
- * the converter): 43 `unpaginated-list` (a GET whose response holds an array and that
+ * the converter): 29 `unpaginated-list` (a GET whose response is a list and that
  * has no pagination parameter), 155 `missing-parameter-description` (operations with a
  * path, query or header parameter that has no description), 48 `missing-request-example`
  * (the operations with a body, 47 `in: body` and the one multipart upload) and 42
@@ -31,7 +31,7 @@ const FIXTURES: Array<{
   { file: 'petstore-3.0.yaml', toolCount: 19, lintCounts: { error: 0, warning: 2, info: 8 } },
   { file: 'github-trimmed-3.0.json', toolCount: 78, lintCounts: { error: 0, warning: 26, info: 15 } },
   { file: 'discord-trimmed-3.1.json', toolCount: 60, lintCounts: { error: 0, warning: 64, info: 72 } },
-  { file: 'netlify-trimmed-2.0.json', toolCount: 177, lintCounts: { error: 0, warning: 45, info: 261 } },
+  { file: 'netlify-trimmed-2.0.json', toolCount: 177, lintCounts: { error: 0, warning: 31, info: 261 } },
 ];
 
 const TARGETS = ['claude', 'openai', 'gemini', 'strict'] as const satisfies readonly ClientTarget[];

@@ -272,7 +272,7 @@ When set to a **string array**, only the named schemes appear in the `inputSchem
 
 ### includeAllResponses
 
-When `true` (default), the output schema is an `anyOf` union of all response status codes (`anyOf`, as a result can match more than one response). Each variant includes an `x-status-code` annotation.
+When `true` (default), the output schema is an `anyOf` union of all response status codes (`anyOf`, as a result can match more than one response). Each variant includes an `x-status-code` annotation. `toSdkTool` leaves such a union out, as SDK clients accept only a root of `type: 'object'`; set `false` to keep the output schemas of more tools ([Output Schemas in the MCP SDK](./response-schemas.md#output-schemas-in-the-mcp-sdk)).
 
 When `false`, only the single preferred response is used. It is the first of these that finds a response with a schema (a success response without one counts as accepting any value, and gives no `outputSchema`):
 

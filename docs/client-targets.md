@@ -56,6 +56,16 @@ collapseNestedUnions({ oneOf: [{ not: {} }, { type: "integer" }, { type: "string
 
 Lossy collapses always leave a trace: omitted variants are described in the `description` and root-level variants are preserved under `x-variants`, so no information silently disappears.
 
+## Output schemas of several responses
+
+By default an output schema is the `anyOf` of the operation's responses, each with its `x-status-code` ([Response Schemas](./response-schemas.md#multiple-responses-anyof-union)). No target reduces it to the schema of an error, since a client would then refuse the result of every call that succeeds:
+
+| Responses | `strict`, `claude`, `openai` | `gemini` |
+| --- | --- | --- |
+| A success with a body, and one response without | The schema of the success, with a "May be null." note | The same |
+| A success **without** a body, and one other response, such as an error or a redirect | Both under `x-variants` | The success: `{ type: 'null' }` |
+| Any others | All under `x-variants` | The first success (a `2xx` code or `2XX`), also when the document lists an error before it; the first response when it describes no success |
+
 ## Standalone use
 
 Each transform is exported for use on schemas that did not come from this generator:

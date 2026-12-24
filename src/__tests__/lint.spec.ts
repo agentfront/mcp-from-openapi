@@ -496,17 +496,20 @@ describe('lintDocument edge shapes', () => {
         '/multi': {
           get: {
             operationId: 'multiWarn',
-            // no prose -> missing-description; deep unpaginated array response
+            // no prose -> missing-description; an unpaginated list of deep objects
             responses: {
               '200': {
                 description: 'OK',
                 content: {
                   'application/json': {
-                    schema: (function deep(depth: number): any {
-                      return depth === 0
-                        ? { type: 'array', items: { type: 'string' } }
-                        : { type: 'object', properties: { next: deep(depth - 1) } };
-                    })(9),
+                    schema: {
+                      type: 'array',
+                      items: (function deep(depth: number): any {
+                        return depth === 0
+                          ? { type: 'string' }
+                          : { type: 'object', properties: { next: deep(depth - 1) } };
+                      })(9),
+                    },
                   },
                 },
               },
@@ -925,5 +928,166 @@ describe('lintDocument on a Swagger 2.0 document', () => {
     // generator.lint() refuses the same document with the ParseError generation throws
     const generator = await OpenAPIToolGenerator.fromJSON(swagger, { validate: false });
     await expect(generator.lint()).rejects.toMatchObject({ context: { code: 'SWAGGER_CONVERSION_TOO_LARGE' } });
+  });
+});
+
+describe('the parameters that page a list (issue #118)', () => {
+  const string = { type: 'string' };
+  const date = { type: 'string', format: 'date' };
+  const pets = { 'application/json': { schema: { type: 'array', items: string } } };
+  // Each name the library knew before, and each one the issue lists that needs no second beside it
+  const alone = (names: string): Array<[string[]]> => names.split(' ').map((name) => [[name]]);
+
+  /** Whether lint warns, and the hint of the tool: both read the names in one way */
+  const paging = async (parameters: Array<string | { name: string; schema?: object; in?: string }>) => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 'Pets', version: '1' },
+      paths: {
+        '/pets': {
+          get: {
+            operationId: 'listPets',
+            parameters: parameters.map((parameter) => ({
+              in: 'query',
+              schema: string,
+              ...(typeof parameter === 'string' ? { name: parameter } : parameter),
+            })),
+            responses: { 200: { description: 'Pets', content: pets } },
+          },
+        },
+      },
+    } as any);
+    const [tool] = await generator.generateTools();
+    const { paginationParams, largeResponseRisk } = tool.metadata.responseHints!;
+    const warned = (await generator.lint()).findings.some(({ code }) => code === 'unpaginated-list');
+    // A tool is a risk exactly when lint warns about it
+    expect(largeResponseRisk ?? false).toBe(warned);
+    return { warned, paginationParams };
+  };
+
+  it.each([
+    [['limit', 'offset']],
+    [['pageToken', 'maxResults']],
+    [['$top', '$skip']],
+    [['page[number]', 'page[size]']],
+    [['page[cursor]', 'page[limit]']],
+    [['page[offset]', 'page[after]', 'page[before]']],
+    [['perPage', 'pageNumber']],
+    [['per-page', 'page_number']],
+    [['limit', 'starting_after', 'ending_before']],
+    [['startIndex', 'Marker']],
+    [['skip', 'take']],
+    [['limit', 'skip']],
+    [['first', 'last']],
+    [['first', 'after']],
+    [['PAGE', 'Per_Page', 'PageSize']],
+    ...alone('page limit offset cursor per_page pagesize page_size after before'),
+    ...alone('pageToken maxResults $top page[number] page[size] perPage pageNumber starting_after'),
+    ...alone('$skiptoken nextToken next_token continuationToken marker per-page page_number startIndex startAt'),
+  ])('reads %p as paging, and keeps the names as written', async (names) => {
+    expect(await paging(names)).toEqual({ warned: false, paginationParams: names });
+  });
+
+  it.each([
+    ['a credential', ['token']],
+    ['a filter whose name only holds one', ['created_after', 'filter[before]', 'rate_limit', 'homepage', 'page_title']],
+    ['another word of letters outside ASCII', ['limité', 'página', 'ページpage']],
+    ['one that needs a second beside it', ['skip']],
+    ['one that needs a second beside it', ['take']],
+    ['one that needs a second beside it', ['first']],
+    ['one that needs a second beside it', ['last']],
+    ['two spellings of one name', ['last', 'Last']],
+    ['a date to start at', [{ name: 'start_at', schema: date }, 'end_at']],
+    ['a moment to start at', [{ name: 'startAt', schema: { type: 'string', format: 'date-time', nullable: true } }]],
+    ['a date or null to start at', [{ name: 'start_at', schema: { anyOf: [date, { type: 'null' }] } }]],
+    ['a header', [{ name: 'pageToken', in: 'header' }]],
+  ])('does not read %s as paging: %j', async (_label, parameters) => {
+    expect(await paging(parameters)).toEqual({ warned: true, paginationParams: undefined });
+  });
+
+  it('leaves the other parameters out of the hint', async () => {
+    const parameters = ['q', 'pageToken', 'token', 'sort', 'take', { name: 'start_at', schema: date }];
+    expect(await paging(parameters)).toEqual({ warned: false, paginationParams: ['pageToken', 'take'] });
+  });
+
+  it('still reads `after` and `before` as paging when they are dates: a list can go on from the date of its last item', async () => {
+    expect(await paging([{ name: 'before', schema: date }])).toEqual({ warned: false, paginationParams: ['before'] });
+  });
+});
+
+describe('unpaginated-list is about a GET that returns a list (issue #127)', () => {
+  const string = { type: 'string' };
+  const object = (properties: object) => ({ type: 'object', properties });
+  const list = (items: unknown, more: object = {}) => ({ type: 'array', items, ...more });
+  const pet = object({ name: string });
+  const json = (schema: unknown) => ({ description: 'JSON', content: { 'application/json': { schema } } });
+
+  const lint = (responses: unknown) =>
+    lintDocument({ openapi: '3.1.0', info: { title: 'T', version: '1' }, paths: { '/pets': { get: { responses } } } });
+  const warned = (responses: unknown) => lint(responses).findings.some(({ code }) => code === 'unpaginated-list');
+
+  it.each<[string, unknown]>([
+    ['a list', list(pet)],
+    ['a list of strings', list(string)],
+    ['a list that can be null', { type: ['array', 'null'], items: pet }],
+    ['a list described in parts', { allOf: [{ type: 'array' }, { items: pet }] }],
+    ['a list or one pet', { oneOf: [object({ id: string }), list(pet)] }],
+    ['a page', object({ data: list(pet), next: string })],
+    ['a page with its errors and messages', object({ result: list(pet), errors: list(pet), messages: list(pet) })],
+    ['a page of JSON:API with related objects', object({ data: list(pet), included: list(pet) })],
+    ['a page with a list of strings', object({ data: list(pet), columns: list(string) })],
+    ['a page with a short list', object({ data: list(pet), top: list(pet, { maxItems: 3 }) })],
+    ['a page made of parts', { allOf: [object({ total: string }), object({ data: list(pet) })] }],
+    ['a list two parts describe', { allOf: [object({ data: { type: 'array' } }), object({ data: { items: pet } })] }],
+    ['pages of two kinds', { anyOf: [object({ data: list(pet) }), object({ data: list(object({ age: string })) })] }],
+    ['a page of several kinds of objects', object({ data: list({ oneOf: [string, { allOf: [pet] }] }) })],
+    ['a page of objects without a type', object({ data: list({ properties: { name: string } }) })],
+    ['a page whose list can be null', object({ data: { anyOf: [list(pet), { type: 'null' }] } })],
+    ['a page of a document that is not dereferenced', object({ data: list({ $ref: '#/components/schemas/Pet' }) })],
+  ])('warns for %s', (_label, schema) => {
+    expect(warned({ 200: json(schema) })).toBe(true);
+  });
+
+  const cyclic: any = { allOf: [object({ name: string })] };
+  cyclic.allOf.push(cyclic, object({ parent: cyclic }));
+
+  it.each<[string, unknown]>([
+    ['one pet', pet],
+    ['one pet with tags', object({ name: string, tags: list(string) })],
+    ['one pet with an id and one list of objects', object({ id: string, visits: list(pet) })],
+    ['one pet whose id another part has', { allOf: [object({ id: string }), object({ visits: list(pet) })] }],
+    ['one thing with several lists of objects', object({ users: list(pet), roles: list(pet) })],
+    ['a list with a limit', list(pet, { maxItems: 3 })],
+    ['a list with a limit another part has', { allOf: [list(pet), { maxItems: 3 }] }],
+    ['a page with a limit', object({ data: list(pet, { maxItems: 100 }) })],
+    ['a list further down', object({ data: object({ items: list(pet) }) })],
+    ['errors alone', object({ errors: list(pet) })],
+    ['messages alone', object({ messages: list(pet) })],
+    ['a list of anything', object({ data: list({}) })],
+    ['a map of lists', { type: 'object', additionalProperties: list(pet) }],
+    ['a schema that holds itself', cyclic],
+    ['properties that are none', { type: 'object', properties: [list(pet)] }],
+    ['parts and items that are none', { allOf: [null, 'x', object({ data: list(null) })] }],
+    ['no schema', undefined],
+  ])('does not warn for %s', (_label, schema) => {
+    expect(warned({ 200: json(schema) })).toBe(false);
+  });
+
+  it('reads every 2xx response, and the default one only when no 2xx is described', () => {
+    expect(warned({ 200: json(pet), 203: json(list(pet)) })).toBe(true);
+    expect(warned({ '2xx': json(list(pet)) })).toBe(true);
+    expect(warned({ default: json(list(pet)) })).toBe(true);
+    expect(warned({ 404: json(pet), default: json(list(pet)) })).toBe(true);
+
+    expect(warned({ 200: json(pet), default: json(list(pet)) })).toBe(false);
+    expect(warned({ '2XX': json(pet), default: json(list(pet)) })).toBe(false);
+    expect(warned({ 204: { description: 'None' }, default: json(object({ data: list(pet) })) })).toBe(false);
+    expect(warned({ 200: json(pet), 400: json(list(pet)) })).toBe(false);
+  });
+
+  it('still measures the depth and width of a default response beside a success', () => {
+    const wide = object(Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`p${i}`, string])));
+
+    expect(lint({ 200: json(pet), default: json(wide) }).findings.map(({ code }) => code)).toContain('wide-schema');
   });
 });
