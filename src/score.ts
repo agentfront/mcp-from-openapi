@@ -94,7 +94,9 @@ export interface ScoreFix {
   /**
    * Points the document's score gains once no tool has the issue. For an error
    * that limits the score to 50, what lifting the limit gives: with two of
-   * them, both have to be fixed. The other gains show once it is lifted.
+   * them, both have to be fixed. The other gains show once it is lifted. For
+   * `no-tool`, the most there is to gain: what else an operation lacks shows
+   * once it makes a tool.
    */
   gain: number;
   hint: string;

@@ -18,7 +18,7 @@ report.fixes[0];
 //   hint: 'Write one error schema that lists its properties, and use it in every error response.' }
 ```
 
-It runs wherever the library does, in Node, a browser or a worker, and calls no model and no API: the same document and options always give the same report. To try it on a spec of your own, run [the example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score): `node examples/score/example.mjs ./openapi.yaml`.
+It runs wherever the library does, in Node, a browser or a worker, and calls no model and no API: the same document and options always give the same report. The only requests are those of generation, which reads a `$ref` to another document; [`secureDefaults: true`](./ssrf-prevention.md) turns them off. To try it on a spec of your own, run [the example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score): `node examples/score/example.mjs ./openapi.yaml`.
 
 ## What It Asks
 
@@ -78,8 +78,9 @@ const pet = report.tools.find((tool) => tool.name === 'deletePet');
 ```
 
 - `issues` holds what concerns the whole document, `tools[].issues` what concerns one tool, most points first.
-- `fixes` holds each kind of issue once, with the number of `tools` that have it and what the score of the document would `gain` if none had it. The errors that limit the score to 50 come first. Their gain is what lifting the limit gives; with both of them, both have to be fixed before the score rises.
+- `fixes` holds each kind of issue once, with the number of `tools` that have it and what the score of the document would `gain` if none had it. The errors that limit the score to 50 come first. Their gain is what lifting the limit gives; with both of them, both have to be fixed before the score rises. The gain of `no-tool` is the most there is to gain: what else the operation lacks shows once it makes a tool.
 - An operation that makes no tool has no `name`, and the reason is the message of its `no-tool` issue.
+- `message`, `hint`, `name` and `pointer` are safe to print: text of the document in them is cut and escaped. `title` and `path` are as the document has them.
 - `rubricVersion` is the version of the rules (`SCORE_RUBRIC_VERSION`). Compare scores only between reports with the same one.
 - Tokens are estimates, characters divided by 4. `tokens` leaves out what a model does not read, so it is lower than the total of [`analyzeToolSet`](./curation.md#token-budgets), which counts titles, annotations and output schemas too.
 
@@ -156,7 +157,7 @@ An input is a parameter, or a property of the body: its first level, not what is
 
 | Code                       | Points  | When                                                                                   |
 | -------------------------- | ------- | -------------------------------------------------------------------------------------- |
-| `invalid-output-schema`    | 25      | The output schema is not valid JSON Schema 2020-12, holds a `$ref` to something outside it, or has a `$schema` the official SDK refuses, such as draft-04 |
+| `invalid-output-schema`    | 25      | The output schema is not valid JSON Schema (2020-12, or the older dialect its `$schema` names), holds a `$ref` to something outside it, or has a `$schema` the official SDK refuses, such as draft-04 |
 | `missing-success-response` | 15      | No 2xx, 3xx or `default` response                                                      |
 | `missing-response-schema`  | 12 or 5 | No success response says what it returns. 12 for GET and QUERY, where the answer is all the call is for |
 | `missing-error-response`   | 10      | No 4xx, 5xx or `default` response                                                      |
