@@ -48,6 +48,25 @@ export interface AnalyzeToolSetOptions {
   perToolWarning?: number;
 }
 
+/** `ceil(chars / 4)` of a value as JSON, the estimate behind every token count here. Internal. */
+export function estimateJsonTokens(value: unknown): number {
+  return Math.ceil(jsonLength(value) / 4);
+}
+
+/** The length of a value as JSON; added up by its parts when one long text used many times makes it too long a string */
+function jsonLength(value: unknown): number {
+  try {
+    return JSON.stringify(value).length;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    if (typeof value === 'string') return value.length;
+    // `{"a":1,"b":2}`: a key takes four characters more than its name, and JSON leaves out an undefined value
+    return Object.entries(value as object)
+      .filter(([, part]) => part !== undefined)
+      .reduce((sum, [key, part]) => sum + key.length + 4 + jsonLength(part), 1);
+  }
+}
+
 /**
  * Estimate the context-window cost of ONE tool definition — the fields a
  * client advertises to the model (name, title, description, annotations,
@@ -66,7 +85,7 @@ export function estimateToolTokens(tool: McpOpenAPITool): number {
     inputSchema: tool.inputSchema,
     ...(tool.outputSchema !== undefined && { outputSchema: tool.outputSchema }),
   };
-  return Math.ceil(JSON.stringify(advertised).length / 4);
+  return estimateJsonTokens(advertised);
 }
 
 /**

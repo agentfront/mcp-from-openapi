@@ -29,6 +29,41 @@ describe('estimateToolTokens', () => {
     expect(estimateToolTokens(tool)).toBe(Math.ceil(JSON.stringify(advertised).length / 4));
   });
 
+  it('adds up the parts of a tool too long to write as one string', () => {
+    // One long text a schema uses hundreds of times: `JSON.stringify` throws past the longest string there can be
+    const inputSchema: any = { type: 'object', title: undefined, properties: { a: { description: 'x'.repeat(4000) }, b: {} } };
+    const tool = makeTool('t', { inputSchema });
+    const expected = estimateToolTokens(tool);
+    const write = JSON.stringify;
+    const stringify = jest.spyOn(JSON, 'stringify').mockImplementation((value) => {
+      if (value.inputSchema !== undefined || value === inputSchema) throw new RangeError('Invalid string length');
+      return write(value);
+    });
+    try {
+      expect(estimateToolTokens(tool)).toBe(expected);
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
+  it('counts the characters of a text too long to write as JSON', () => {
+    const stringify = jest.spyOn(JSON, 'stringify').mockImplementation(() => {
+      throw new RangeError('Invalid string length');
+    });
+    try {
+      // { name: 't', description: 'dddddddd', inputSchema: {} }: 1 + (4 + 4 + 1) + (11 + 4 + 8) + (11 + 4 + 1)
+      expect(estimateToolTokens(makeTool('t', { description: 'd'.repeat(8), inputSchema: {} }))).toBe(Math.ceil(49 / 4));
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
+  it('does not take another failure for a long string', () => {
+    const cyclic: any = { type: 'object' };
+    cyclic.properties = { self: cyclic };
+    expect(() => estimateToolTokens(makeTool('t', { inputSchema: cyclic }))).toThrow(TypeError);
+  });
+
   it('includes title, annotations, and outputSchema when present', () => {
     const bare = estimateToolTokens(makeTool('t'));
     const full = estimateToolTokens(
