@@ -4913,6 +4913,75 @@ describe('Response-shaping metadata hints', () => {
   });
 });
 
+describe('response hints read the success responses, the same for every target (issue #126)', () => {
+  const string = { type: 'string' };
+  const object = (properties: object) => ({ type: 'object', properties });
+  const list = { type: 'array', items: object({ name: string }) };
+  const json = (schema: object) => ({ description: 'JSON', content: { 'application/json': { schema } } });
+  const LIST = { unboundedArray: true, largeResponseRisk: true };
+
+  const hintsOf = async (responses: Record<string, unknown>, options: GenerateOptions = {}) => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 'Pets', version: '1' },
+      paths: { '/pets': { get: { operationId: 'getPets', responses } } },
+    } as any);
+    return (await generator.generateTools(options))[0].metadata.responseHints;
+  };
+
+  describe.each([undefined, 'claude', 'openai', 'gemini', 'strict'] as const)('target %s', (target) => {
+    it.each([
+      ['a list', { 200: json(list) }],
+      ['a list and an error', { 200: json(list), 400: json(object({ message: string })) }],
+      ['a list and two errors', { 200: json(list), 400: json(object({ message: string })), 404: json(string) }],
+      ['a list and an error without a body', { 200: json(list), 404: { description: 'None' } }],
+      ['a second success with a list', { 200: json(object({ id: string })), 201: json(list) }],
+      ['ranges', { '4XX': json(object({ message: string })), '2xx': json(list) }],
+      ['a list below an object', { 200: json(object({ data: list })), 400: json(object({ message: string })) }],
+      ['a list in one shape of a success', { 200: json({ oneOf: [string, list] }) }],
+      ['a list that can be null', { 200: json({ ...list, nullable: true }) }],
+      ['a default response, when it is the only one', { default: json(list) }],
+    ])('has the hints for %s', async (_label, responses) => {
+      expect(await hintsOf(responses, { target })).toEqual(LIST);
+    });
+
+    it.each([
+      ['an error', { 200: json(object({ name: string })), 400: json(object({ errors: list })) }],
+      ['an error range', { 200: json(object({ name: string })), '4XX': json(list) }],
+      ['an error beside a success without a body', { 204: { description: 'Done' }, 422: json(list) }],
+      ['an error beside a success without a schema', { 200: { description: '', content: { a: {} } }, 422: json(list) }],
+      ['the only response, an error', { 404: json(list) }],
+      ['a redirect', { 200: json(string), 302: json(list) }],
+      ['a default response beside a success', { 200: json(string), default: json(list) }],
+      // Generation leaves the default out beside any numbered response, so no output schema describes this list
+      ['a default response beside an error', { 404: json(string), default: json(list) }],
+    ])('has none for a list in %s', async (_label, responses) => {
+      expect(await hintsOf(responses, { target })).toBeUndefined();
+    });
+
+    it('describes the preferred response alone with includeAllResponses: false', async () => {
+      const responses = { 200: json(string), 201: json(list), 400: json(list) };
+      const only = (preferred: number) =>
+        hintsOf(responses, { target, includeAllResponses: false, preferredStatusCodes: [preferred] });
+
+      expect(await only(200)).toBeUndefined();
+      expect(await only(201)).toEqual(LIST);
+      expect(await only(400)).toBeUndefined();
+    });
+
+    it('has them for a list cut at the depth limit, and for one a format resolver wrote', async () => {
+      const responses = { 200: json(list), 400: json(string) };
+      expect(await hintsOf(responses, { target, maxSchemaDepth: 1 })).toEqual(LIST);
+
+      // The resolver's schema carries no `x-status-code`
+      const formatResolvers = { page: () => ({ type: 'array' as const, items: {} }) };
+      const page = json({ type: 'string', format: 'page' });
+      expect(await hintsOf({ 200: page }, { target, formatResolvers })).toEqual(LIST);
+      expect(await hintsOf({ 200: json(string), 400: page }, { target, formatResolvers })).toBeUndefined();
+    });
+  });
+});
+
 describe('Review-fix regressions: lint on invalid specs, eager overlays', () => {
   const invalidDoc = (): any => ({
     openapi: '3.0.0',

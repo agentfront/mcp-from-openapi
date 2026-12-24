@@ -99,7 +99,9 @@ tool.metadata.responseHints;
 // undefined when there is nothing to know
 ```
 
-`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)). The array hints are computed on `outputSchema` only.
+`streaming` means the operation streams its response: the item schema is in `tool.metadata.responseStream`, not in `outputSchema` ([Response Schemas](./response-schemas.md#streaming-responses)).
+
+`unboundedArray` and `largeResponseRisk` are about the success responses that `outputSchema` describes: a list in an error response does not set them. A `default` response counts only when the output schema is its schema, which it is only when no response with a status of its own is described. The hints are the same with and without a client `target`.
 
 ---
 
