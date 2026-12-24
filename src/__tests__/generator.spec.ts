@@ -4614,6 +4614,50 @@ describe('Description strategies and response summaries', () => {
     });
   });
 
+  describe('a summary or description that is not text (issue #122)', () => {
+    const strategies = ['summaryOnly', 'descriptionOnly', 'combined', 'full'] as const;
+    const load = (fields: Record<string, unknown>, validate: boolean) =>
+      OpenAPIToolGenerator.fromJSON(
+        {
+          openapi: '3.0.3',
+          info: { title: 'Reports', version: '1' },
+          servers: [{ url: 'https://api.example.com' }],
+          paths: { '/r': { get: { operationId: 'r', responses: { 204: { description: 'OK' } }, ...fields } } },
+        },
+        { validate },
+      );
+
+    it.each([[2024], [null], [true], [['a']], [{ a: 1 }]])('makes the tool without it for %j', async (value) => {
+      for (const validate of [true, false]) {
+        const generator = await load({ summary: value, description: value }, validate);
+        for (const descriptionStrategy of strategies) {
+          const [tool] = await generator.generateTools({ descriptionStrategy });
+          expect(tool).not.toHaveProperty('title');
+          expect(tool.description).toBe(descriptionStrategy === 'full' ? 'Operation: r\n\nGET /r' : 'GET /r');
+          expect(tool.metadata.operationSummary).toBeUndefined();
+          expect(tool.metadata.operationDescription).toBeUndefined();
+        }
+        // Each once, whoever finds it: the validator or generation
+        expect(generator.getDiagnostics().map(({ code, path }) => [code, path])).toEqual([
+          ['INVALID_FIELD_TYPE', '/paths/~1r/get/summary'],
+          ['INVALID_FIELD_TYPE', '/paths/~1r/get/description'],
+        ]);
+      }
+    });
+
+    it('still uses the other one, and leaves text as it is', async () => {
+      const [described] = await (await load({ summary: 2024, description: ' The year. ' }, true)).generateTools();
+      expect(described.description).toBe('The year.');
+      expect(described).not.toHaveProperty('title');
+      expect(described.metadata.operationDescription).toBe(' The year. ');
+
+      const generator = await load({ summary: '', description: '2024' }, true);
+      const [text] = await generator.generateTools();
+      expect([text.title, text.description, text.metadata.operationSummary]).toEqual(['', '2024', '']);
+      expect(generator.getDiagnostics()).toEqual([]);
+    });
+  });
+
   it('extension description overrides beat the strategy', async () => {
     const spec = JSON.parse(JSON.stringify(describedSpec));
     spec.paths['/full'].get['x-mcp'] = { description: 'From extension.' };

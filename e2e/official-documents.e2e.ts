@@ -627,6 +627,8 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   // off, since the official schemas say `string`), anything else cannot be sent and the operation makes no tool
   'PARAMETER_NAME_NOT_STRING',
   'INVALID_PARAMETER_NAME',
+  // an operation's `summary` or `description` that is not text: the tool is made without it
+  'INVALID_FIELD_TYPE',
   // something else where a schema belongs (`null`): read as `{}`. Seen with `validate: false` too
   'INVALID_SCHEMA',
   // the tool is made, but no call of it can succeed: a required input whose schema is `false` or `{ not: {} }`

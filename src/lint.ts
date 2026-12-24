@@ -1,6 +1,6 @@
 import type { ParameterObject } from './types';
 import { isReferenceObject } from './types';
-import { analyzeParameters } from './parameter-resolver';
+import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
 import { messageText, operationLabel } from './validator';
 import {
@@ -446,7 +446,7 @@ export function lintDocument(document: object): LintResult {
       }
 
       // description quality
-      const prose = `${operation.summary ?? ''} ${operation.description ?? ''}`.trim();
+      const prose = `${textOf(operation.summary) ?? ''} ${textOf(operation.description) ?? ''}`.trim();
       if (prose.length === 0) {
         findings.push({
           severity: 'warning',

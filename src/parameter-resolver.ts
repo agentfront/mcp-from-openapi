@@ -896,8 +896,13 @@ function parameterSchema(schema: unknown, content: ParameterContent['kind']): Sc
   return schema === null && content === 'absent' ? {} : { type: 'string' };
 }
 
-/** `value` when it is a string: a description of another type is not one */
-function textOf(value: unknown): string | undefined {
+/**
+ * `value` when it is a string, else nothing: the one reading of a field the
+ * specification says is text (`summary`, `description`). YAML makes a number
+ * of `2024` and `null` of an empty line, and neither is a title or a
+ * description. Internal.
+ */
+export function textOf(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 

@@ -334,6 +334,26 @@ export function parameterContentDiagnostics(parameter: unknown, pointer: string)
 }
 
 /**
+ * The `INVALID_FIELD_TYPE` warnings for an operation's `summary` and
+ * `description` that are not text: `summary: 2024` is a number in YAML, an
+ * empty `summary:` is `null`. Warnings, unlike the other fields of a wrong
+ * type, because the tool needs neither, so the document still loads.
+ * `pointer` locates the operation. Shared with the generator.
+ */
+export function operationTextDiagnostics(operation: unknown, pointer: string): SpecDiagnostic[] {
+  return (['summary', 'description'] as const).flatMap((field) => {
+    const value = ownProperty(operation, field);
+    if (value === undefined || typeof value === 'string') return [];
+    return {
+      severity: 'warning' as const,
+      code: DIAGNOSTIC_CODES.INVALID_FIELD_TYPE,
+      message: `${field} must be a string, found ${describeValue(value)}; it is read as absent`,
+      path: appendPointer(pointer, field),
+    };
+  });
+}
+
+/**
  * The `DUPLICATE_PARAMETER` warning for a parameter dropped because a later
  * one in its own list (`kept`) has the same `name` and `in`. `listPointer`
  * locates the list. Shared with the generator.
@@ -395,6 +415,8 @@ export function duplicateParameterDiagnostic(
  * - Warnings, as generation copes with them: a parameter's `content` that
  *   does not hold exactly one media type (`INVALID_PARAMETER_CONTENT`), and
  *   a parameter list repeating a `name` and `in` (`DUPLICATE_PARAMETER`).
+ *   An operation's `summary` or `description` that is not text is an
+ *   `INVALID_FIELD_TYPE` warning; for every other field that code is an error.
  * - The schemas the operations use are read too (`schemaFindings`): `null`, or
  *   anything else that is no schema, where one belongs is an
  *   `INVALID_SCHEMA` warning, once per place however many operations use it.
@@ -738,6 +760,7 @@ export class Validator {
     const pointer = operationPointer(path, entry);
     const label = operationLabel(method, path);
     this.validateFieldTypes(operation, OPERATION_FIELD_TYPES, pointer, context);
+    warnings.push(...operationTextDiagnostics(operation, pointer).map(toFinding));
     for (const field of ['servers', 'security', 'responses']) {
       const entryTypes = field === 'servers' ? SERVER_FIELD_TYPES : {};
       this.validateEntries(ownProperty(operation, field), appendPointer(pointer, field), context, entryTypes);

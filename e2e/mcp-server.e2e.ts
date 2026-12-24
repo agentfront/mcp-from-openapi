@@ -212,9 +212,9 @@ describe('story: a success without a body beside a described error', () => {
 });
 
 
-describe('story: a mistake in one schema does not take the other tools away', () => {
-  /** The tools of a document with `GET /health` and `GET /pet`, which answers with `schema` */
-  const toolsWith = async (schema: unknown) => {
+describe('story: a mistake in one operation does not take the other tools away', () => {
+  /** The tools of a document with `GET /health` and `GET /pet`, which answers with `schema` and has the `fields` */
+  const toolsWith = async (schema: unknown, fields: Record<string, unknown> = {}) => {
     const generator = await OpenAPIToolGenerator.fromJSON({
       openapi: '3.1.0',
       info: { title: 'Pets', version: '1' },
@@ -225,6 +225,7 @@ describe('story: a mistake in one schema does not take the other tools away', ()
           get: {
             operationId: 'getPet',
             responses: { '200': { description: 'The pet', content: { 'application/json': { schema } } } },
+            ...fields,
           },
         },
       },
@@ -240,6 +241,14 @@ describe('story: a mistake in one schema does not take the other tools away', ()
       await pair.shutdown();
     }
   };
+
+  // YAML reads `summary: 2024` as a number and an empty `summary:` as `null`
+  it.each([2024, null])('lists every tool when a summary is %j (issue #122)', async (summary) => {
+    const { tools, codes } = await toolsWith({ type: 'object' }, { summary });
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(codes).toEqual(['INVALID_FIELD_TYPE']);
+  });
 
   // What an empty line of YAML (`name:`) makes of a schema
   it.each([

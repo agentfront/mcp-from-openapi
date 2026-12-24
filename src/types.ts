@@ -2242,6 +2242,11 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   INVALID_PARAMETER_NAME: 'INVALID_PARAMETER_NAME',
   /**
+   * An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool
+   * is made as if it were absent. A validator warning too; for every other field the code is a validation error only.
+   */
+  INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
+  /**
    * Validator warning, recorded with `validate: false` too: where a schema belongs, the document holds something
    * else, such as `null` for an empty `name:` in YAML. It is read as `{}`, which accepts any value; the message
    * says when it is left out instead.

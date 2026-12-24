@@ -75,6 +75,7 @@ import {
   readParameterContent,
   refusesBody,
   requestBodyMediaType,
+  textOf,
   type ParameterAnalysis,
   type ParameterSlot,
   type QuerystringProblem,
@@ -108,6 +109,7 @@ import {
   messageText,
   operationLabel,
   operationPointer,
+  operationTextDiagnostics,
   parameterContentDiagnostics,
   skippedOperationDiagnostics,
   versionError,
@@ -976,8 +978,8 @@ function composeDescription(
 ): string {
   // The method as sent: a standard one upper-cased, an additional one as written
   const fallback = `${wireMethod(method)} ${pathStr}`;
-  const summary = operation.summary?.trim();
-  const description = operation.description?.trim();
+  const summary = textOf(operation.summary)?.trim();
+  const description = textOf(operation.description)?.trim();
 
   switch (strategy) {
     case 'descriptionOnly':
@@ -1397,7 +1399,9 @@ export class OpenAPIToolGenerator {
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
-   *      `itemSchema` (a streamed upload); the tool takes no body input.
+   *      `itemSchema` (a streamed upload); the tool takes no body input;
+   *    - `INVALID_FIELD_TYPE`: an operation's `summary` or `description` is
+   *      not text, so the tool is made without it (a validator warning too).
    *
    * At most `MAX_DIAGNOSTICS` entries are kept, warnings in preference to
    * infos: once the list is full, a new warning takes the place of the most
@@ -2986,6 +2990,9 @@ export class OpenAPIToolGenerator {
     this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);
     if (ignoredBody !== undefined) this.addDiagnostic(ignoredBody);
+    for (const diagnostic of operationTextDiagnostics(operation, operationPointer(pathStr, entry))) {
+      this.addDiagnostic(diagnostic);
+    }
 
     // Extract security requirements, once: both the mapper and the metadata
     // read them (an operation's own `security` list replaces the document's)
@@ -3209,8 +3216,9 @@ export class OpenAPIToolGenerator {
         splitBodyDescription(operation, mapper),
       );
 
-    // Display title (MCP Tool.title): extension override, else operation summary
-    const title = overrides.title ?? operation.summary;
+    // Display title (MCP Tool.title): extension override, else operation summary. Only text: a client
+    // refuses the whole tool list over one title that is `null` or a number
+    const title = overrides.title ?? textOf(operation.summary);
 
     // Annotations: HTTP-method inference (opt-out) + extension overrides on top.
     // `method` is canonical, so a generateTool(path, 'GET') call infers like 'get'.
@@ -3578,8 +3586,8 @@ export class OpenAPIToolGenerator {
       path,
       method,
       operationId: operation.operationId,
-      operationSummary: operation.summary,
-      operationDescription: operation.description,
+      operationSummary: textOf(operation.summary),
+      operationDescription: textOf(operation.description),
       tags: operation.tags,
       deprecated: operation.deprecated,
     };
