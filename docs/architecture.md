@@ -139,7 +139,7 @@ Which operations a document has follows its declared version (`resolveOperationL
 - A newer 3.x minor version, both `openapi` and `swagger`, or a construct newer than the declared version (`query`, `additionalOperations` and `$self` in a 3.0 or 3.1 document are not read; `in: querystring` is read all the same; `trace`, `query` and `additionalOperations` in a Swagger 2.0 document are not read)
 - A parameter's `content` that does not hold exactly one media type, and a parameter list that repeats a name and location
 - Values the operation walk ignores (a path item that is not an object, a case variant of a standard method as an `additionalOperations` key, a `CONNECT` method)
-- Each list (`errors`, `warnings`) is capped at 1,000 entries, then one `DIAGNOSTICS_TRUNCATED` entry
+- Each list (`errors`, `warnings`) is capped at 1,000 entries, then one `DIAGNOSTICS_TRUNCATED` entry; the mistakes in schemas (`INVALID_SCHEMA`) at 100, then one that counts the others
 
 **Key files:** `src/validator.ts`
 

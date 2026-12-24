@@ -45,6 +45,21 @@ export function readStatusKey(key: string): ResponseStatus | undefined {
   return /^[1-5]\d{2}$/.test(key) ? Number(key) : undefined;
 }
 
+/** Response media types in order of preference; any other comes after these, in document order. */
+const RESPONSE_MEDIA_TYPE_PREFERENCES: readonly string[] = Object.freeze([
+  'application/json',
+  'application/hal+json',
+  'application/problem+json',
+  'application/xml',
+  'text/plain',
+  'text/html',
+]);
+
+/** The media type of a response's `content` its output schema is read from; `undefined` for an empty map. Internal. */
+export function responseMediaType(content: Record<string, unknown>): string | undefined {
+  return RESPONSE_MEDIA_TYPE_PREFERENCES.find((preference) => content[preference]) ?? Object.keys(content)[0];
+}
+
 /** Whether `status` is the range of `code`'s class (`'2XX'` covers 200 to 299). */
 function rangeCovers(status: ResponseStatus, code: number): boolean {
   return typeof status === 'string' && Number.isInteger(code) && Math.floor(code / 100) === Number(status[0]);
@@ -265,7 +280,7 @@ export class ResponseBuilder {
 
       if (this.yieldsSchema(response)) {
         candidates.push({ statusCode: code, response });
-      } else if (acceptsAnything(code, response.content, this.selectContentType(response.content!))) {
+      } else if (acceptsAnything(code, response.content, responseMediaType(response.content!))) {
         candidates.push({ statusCode: code, response, acceptsAnything: true });
       }
     }
@@ -292,7 +307,7 @@ export class ResponseBuilder {
     // 3.2 also allows a Reference Object here; like the rest of generation, read it as resolved
     return (
       !response.content ||
-      isPresentSchema((response.content as Record<string, MediaTypeObject>)[this.selectContentType(response.content)!]?.schema)
+      isPresentSchema((response.content as Record<string, MediaTypeObject>)[responseMediaType(response.content)!]?.schema)
     );
   }
 
@@ -312,7 +327,7 @@ export class ResponseBuilder {
     }
 
     // collectResponses only keeps responses that have a media type
-    const contentType = this.selectContentType(response.content)!;
+    const contentType = responseMediaType(response.content)!;
     // 3.2 also allows a Reference Object here; like the rest of generation, read it as resolved
     const mediaType = (response.content[contentType] ?? {}) as MediaTypeObject;
 
@@ -341,28 +356,6 @@ export class ResponseBuilder {
     (schema as any)['x-content-type'] = contentType;
 
     return schema;
-  }
-
-  /**
-   * Select the most appropriate content type
-   */
-  private selectContentType(content: Record<string, any>): string | undefined {
-    // Preference order for responses
-    const preferences = [
-      'application/json',
-      'application/hal+json',
-      'application/problem+json',
-      'application/xml',
-      'text/plain',
-      'text/html',
-    ];
-
-    for (const pref of preferences) {
-      if (content[pref]) return pref;
-    }
-
-    // Fallback to first available
-    return Object.keys(content)[0];
   }
 
   /**

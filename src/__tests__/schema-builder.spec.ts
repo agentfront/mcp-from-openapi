@@ -671,6 +671,18 @@ describe('SchemaBuilder.truncateDepth 2020-12 keyword coverage', () => {
     expect(result.dependentSchemas.flag.properties).toBeUndefined();
   });
 
+  it('should truncate schemas under dependencies, and keep its lists of property names', () => {
+    const dependencies = { flag: deep, a: ['b'] };
+    const result = SchemaBuilder.truncateDepth({ type: 'object', dependencies } as any, 1) as any;
+
+    expect(result.dependencies.flag.properties).toBeUndefined();
+    expect(result.dependencies.a).toEqual(['b']);
+    expect(result.dependencies.a).not.toBe(dependencies.a);
+    // At the last level the schemas go, but a list of names is no level
+    expect(SchemaBuilder.truncateDepth({ dependencies: { a: ['b'] } } as any, 0)).toEqual({ dependencies: { a: ['b'] } });
+    expect(SchemaBuilder.truncateDepth({ dependencies } as any, 0)).not.toHaveProperty('dependencies');
+  });
+
   it('should truncate schemas under prefixItems', () => {
     const result = SchemaBuilder.truncateDepth({ type: 'array', prefixItems: [deep, { type: 'number' }] } as any, 1) as any;
 

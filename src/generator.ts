@@ -66,14 +66,16 @@ import {
 } from 'openapi-spec';
 import type { ParserOptions } from '@apidevtools/json-schema-ref-parser';
 import type { FileHandle } from 'node:fs/promises';
-import { isNeverSchema, isPresentSchema, isReferenceObject } from './types';
+import { isNeverSchema, isPresentSchema, isReferenceObject, shareReadings, type KeywordReadings } from './types';
 import {
   ParameterResolver,
   analyzeParameters,
   describeContentWithoutSchema,
   isJsonMediaType,
   readParameterContent,
-  selectRequestMediaType,
+  refusesBody,
+  requestBodyMediaType,
+  textOf,
   type ParameterAnalysis,
   type ParameterSlot,
   type QuerystringProblem,
@@ -107,6 +109,7 @@ import {
   messageText,
   operationLabel,
   operationPointer,
+  operationTextDiagnostics,
   parameterContentDiagnostics,
   skippedOperationDiagnostics,
   versionError,
@@ -130,6 +133,8 @@ import {
   findSelfReferences,
   fragmentPointerTokens,
   localReferenceReader,
+  referenceFollower,
+  undecodedTokens,
   normalizeEscapes,
   parseDocumentUri,
   pointerTargetProblem,
@@ -143,9 +148,11 @@ import {
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
-import { copyReferenceSites, recordReferenceSite } from './reference-sites';
+import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
+import { schemaFindings } from './schema-findings';
+import { dropSchemaNames, holdsSchemaNames } from './schema-names';
+import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
-import { describedMediaTypes, preferredMediaType } from './media-type-schema';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -200,21 +207,6 @@ function matchesMethodFilter(filter: readonly string[], method: string, addition
       ? (additionalInAnyCase ? candidate.toLowerCase() : candidate) === additional
       : toStandardMethod(candidate) === standard,
   );
-}
-
-/** Whether `fetch` refuses a request of this method that has a body. */
-function refusesBody(method: string): boolean {
-  return method === 'get' || method === 'head';
-}
-
-/**
- * The media type of a request body's `content` that a tool reads: the one
- * `selectRequestMediaType` picks of those with a schema
- * (`describedMediaTypes`), and for GET and HEAD the preferred one of all, XML
- * before `application/hal+json` too (see `requestBodyInput`).
- */
-function requestBodyMediaType(method: string, content: Record<string, unknown>): string | undefined {
-  return refusesBody(method) ? preferredMediaType(content) : selectRequestMediaType(describedMediaTypes(content));
 }
 
 /**
@@ -722,6 +714,8 @@ interface PreparedDocument {
   external: boolean;
   /** Each reference to the document's own URI, by its `$ref` object: the reference tokens of its target */
   exact: ReadonlyMap<object, readonly string[]>;
+  /** Where each `#` reference leads that is read by an `$anchor` or `$id`, by its `$ref` object */
+  targets: ReadonlyMap<object, Place>;
 }
 
 /** Waits for the next turn of the event loop, after every pending promise reaction has run. */
@@ -882,8 +876,7 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
   if (properties && typeof properties === 'object') children.push(...Object.values(properties));
   for (const key of ['items', 'additionalProperties', 'contentSchema']) {
     const value = record[key];
-    if (Array.isArray(value)) children.push(...value); // tuple-style items
-    else if (value && typeof value === 'object') children.push(value);
+    if (value && typeof value === 'object') children.push(value);
   }
   for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
     if (Array.isArray(record[key])) children.push(...(record[key] as unknown[]));
@@ -988,8 +981,8 @@ function composeDescription(
 ): string {
   // The method as sent: a standard one upper-cased, an additional one as written
   const fallback = `${wireMethod(method)} ${pathStr}`;
-  const summary = operation.summary?.trim();
-  const description = operation.description?.trim();
+  const summary = textOf(operation.summary)?.trim();
+  const description = textOf(operation.description)?.trim();
 
   switch (strategy) {
     case 'descriptionOnly':
@@ -1234,6 +1227,12 @@ export class OpenAPIToolGenerator {
   private readonly operationLayout: OperationLayout;
   /** Validation of the (dereferenced) document: the document never changes after load, so it runs once */
   private validation?: Promise<ValidationResult>;
+  /** Whether a schema of the document can bring a name into a tool, once that is known (`holdsSchemaNames`) */
+  private schemaNames?: boolean;
+  /** What the keywords of the document's schemas hold, read once for all tools */
+  private readonly keywordReadings: KeywordReadings = new WeakMap();
+  /** Whether the findings on the document's schemas are recorded, with `validate: false` (validation finds them itself) */
+  private schemasRead = false;
   /** Diagnostics in the order first noticed, keyed by `diagnosticKey`; at most `MAX_DIAGNOSTICS` */
   private readonly diagnostics = new Map<string, SpecDiagnostic>();
   /** The keys of the `info` entries of `diagnostics`, in the order recorded: a warning can take the last one's place */
@@ -1362,7 +1361,9 @@ export class OpenAPIToolGenerator {
    *    too long to be used;
    * 2. at the first generation with validation on: the validator's warnings
    *    (`NO_OPERATION_ID`, `NO_SERVERS`, `FEATURE_NEWER_THAN_DECLARED_VERSION`,
-   *    ...). Validation errors never reach it: they throw `ParseError`.
+   *    `INVALID_SCHEMA`, ...; with validation off, at the first generation or
+   *    `lint()`, `INVALID_SCHEMA` alone, since it says what a tool's schema
+   *    leaves out). Validation errors never reach it: they throw `ParseError`.
    *    Validation runs once per generator and is not re-run if the document
    *    returned by `getDocument()` is changed;
    * 2b. for a Swagger 2.0 document, at the first generation or `lint()`
@@ -1405,7 +1406,9 @@ export class OpenAPIToolGenerator {
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
-   *      `itemSchema` (a streamed upload); the tool takes no body input.
+   *      `itemSchema` (a streamed upload); the tool takes no body input;
+   *    - `INVALID_FIELD_TYPE`: an operation's `summary` or `description` is
+   *      not text, so the tool is made without it (a validator warning too).
    *
    * At most `MAX_DIAGNOSTICS` entries are kept, warnings in preference to
    * infos: once the list is full, a new warning takes the place of the most
@@ -1622,7 +1625,16 @@ export class OpenAPIToolGenerator {
 
   /** The document in its declared version: dereferenced once that has run, else as loaded. What validation reads. */
   private declaredDocument(): OpenAPIDocument {
-    return this.dereferencedDocument ?? this.document;
+    return this.dereferencedDocument ?? this.loadedDocument();
+  }
+
+  /** The document as loaded, for validation. With `dereference: false` it knows how its references are read */
+  private loadedDocument(): OpenAPIDocument {
+    if (this.options.dereference) return this.document;
+    const document = { ...this.document };
+    const follow = referenceFollower(this.documentBase, true);
+    recordWrittenDocument(document, { document: this.document, follow, keepsReferences: true });
+    return document;
   }
 
   /**
@@ -1701,7 +1713,7 @@ export class OpenAPIToolGenerator {
       }
       return validator.validate(this.declaredDocument());
     }
-    return validator.validate(this.document);
+    return validator.validate(this.loadedDocument());
   }
 
   /**
@@ -1940,9 +1952,10 @@ export class OpenAPIToolGenerator {
    * `exact` maps the `$ref` objects that were references to the document's
    * own URI to the reference tokens of their (checked) target: they are
    * resolved by those tokens, exactly as `$RefParser` reads their fragment.
-   * Every other `$ref` keeps the reading it always had here (no
-   * percent-decoding, empty tokens skipped, `{}` for a pointer that leads
-   * nowhere).
+   * `targets` does the same for those read by a name of a schema (`$anchor`,
+   * `$id`: `schemaTargets`). Every other `$ref` keeps the reading it always
+   * had here (no percent-decoding, empty tokens skipped, `{}` for a pointer
+   * that leads nowhere).
    *
    * A `$ref` to a boolean schema (`false`, `true`) becomes that boolean, as
    * `$RefParser` makes it: an object placeholder would turn `false` (no value)
@@ -1952,16 +1965,12 @@ export class OpenAPIToolGenerator {
   private static dereferenceInternal(
     root: OpenAPIDocument,
     exact: ReadonlyMap<object, readonly string[]> = new Map(),
+    targets: ReadonlyMap<object, Place> = new Map(),
   ): OpenAPIDocument {
     const cache = new Map<string, unknown>();
     const resolvePointer = (ptr: string): unknown => {
-      const parts = ptr
-        .replace(/^#\/?/, '')
-        .split('/')
-        .filter((p) => p.length > 0)
-        .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
       let cur: unknown = root;
-      for (const p of parts) cur = (cur as Record<string, unknown> | undefined)?.[p];
+      for (const p of undecodedTokens(ptr)) cur = (cur as Record<string, unknown> | undefined)?.[p];
       return cur;
     };
 
@@ -1979,23 +1988,20 @@ export class OpenAPIToolGenerator {
     }
     const frames: WalkFrame[] = [];
     const pending = {};
-    // The value of a `$ref` (cached under `key`) to `target`: a boolean schema
+    // The value of a `$ref` (cached under `key`, if its text says it all) to `target`: a boolean schema
     // as it is; else a placeholder, cached first so a cycle back to it sees
     // it, filled once its walked target is known
     const byTarget = new Map<object, Record<string, unknown>>();
-    const refTo = (key: string, target: unknown): unknown => {
-      if (typeof target === 'boolean') {
-        cache.set(key, target);
-        return target;
-      }
+    const refTo = (key: string | undefined, target: unknown): unknown => {
+      const remember = <T>(value: T): T => {
+        if (key !== undefined) cache.set(key, value);
+        return value;
+      };
+      if (typeof target === 'boolean') return remember(target);
       // Every spelling of one pointer (`#//a`, `#a/`) shares the placeholder of its target
       const shared = target !== null && typeof target === 'object' ? byTarget.get(target) : undefined;
-      if (shared !== undefined) {
-        cache.set(key, shared);
-        return shared;
-      }
-      const placeholder: Record<string, unknown> = {};
-      cache.set(key, placeholder);
+      if (shared !== undefined) return remember(shared);
+      const placeholder = remember<Record<string, unknown>>({});
       if (target !== null && typeof target === 'object') byTarget.set(target, placeholder);
       frames.push({ children: [target], keys: null, next: 0, out: [], placeholder });
       return pending;
@@ -2018,6 +2024,8 @@ export class OpenAPIToolGenerator {
         for (const token of tokens) target = (target as Record<string, unknown>)[token];
         return refTo(key, target);
       }
+      const named = targets.get(node);
+      if (named !== undefined) return refTo(undefined, named.value);
       const ref = (node as { $ref?: unknown }).$ref;
       if (typeof ref === 'string' && ref.startsWith('#')) {
         const cached = cache.get(ref);
@@ -2112,7 +2120,10 @@ export class OpenAPIToolGenerator {
       });
     }
     // Before any `$ref` is read: dereferencing would drop the keywords beside a schema's `$ref`
-    if (getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings) wrapReferenceSiblings(copy);
+    // The versions in which that is so are those whose schemas are JSON Schema 2020-12, with its names
+    const named = getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings === true;
+    if (named) wrapReferenceSiblings(copy);
+    const targets = named ? schemaTargets(copy, undecodedTokens) : new Map<object, Place>();
     const exact = new Map<object, readonly string[]>();
     const base = this.documentBase;
     if (base !== undefined) {
@@ -2159,18 +2170,22 @@ export class OpenAPIToolGenerator {
         );
       }
     }
-    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact };
+    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets };
   }
 
   /** Dereferences the document into `dereferencedDocument`, throwing a `ParseError` on failure. */
   private async dereference(): Promise<void> {
-    const { copy, external, exact } = this.prepare();
+    const { copy, external, exact, targets } = this.prepare();
     // Internal-only refs (self-references included, once rewritten) →
     // dereference without `$RefParser` (no Node builtins, so this path runs on
     // V8 isolates / Cloudflare Workers, and under `secureDefaults`). External
     // refs → `$RefParser` (Node-only file/http resolvers).
     if (!external) {
-      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact);
+      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
+      recordWrittenDocument(this.dereferencedDocument, {
+        document: this.document,
+        follow: referenceFollower(this.documentBase),
+      });
       return;
     }
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
@@ -2195,10 +2210,15 @@ export class OpenAPIToolGenerator {
         },
       };
       const root = await this.refParserRoot();
+      const putBack = setAside(targets, refParserScopesIds(copy));
       // Without a base URI, as in earlier releases: relative refs resolve against the working directory
       this.dereferencedDocument = (await (root === undefined
         ? refParser.default.dereference(copy, refParserOptions)
         : refParser.default.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
+      putBack(this.dereferencedDocument);
+      // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
+      const document = this.dereferencedDocument;
+      recordWrittenDocument(document, { document, follow: referenceFollower(), keepsReferences: true });
     } catch (error: unknown) {
       // `$RefParser` rejects at the first failure while other reads may still run, and goes on
       // parsing what they deliver: start no more, and wait for those, so none outlives the rejection
@@ -2250,6 +2270,10 @@ export class OpenAPIToolGenerator {
         // `valid: false` always comes with at least one error
         throw new ParseError(invalidDocumentMessage(result.errors!), { errors: result.errors });
       }
+    } else if (!this.options.validate && !this.schemasRead) {
+      // Without validation too, a schema that is not read as written is never read so without a trace
+      this.schemasRead = true;
+      for (const diagnostic of schemaFindings(this.declaredDocument())) this.addDiagnostic(diagnostic);
     }
 
     if (this.swagger) this.upgradeOnce();
@@ -2986,6 +3010,9 @@ export class OpenAPIToolGenerator {
     this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);
     if (ignoredBody !== undefined) this.addDiagnostic(ignoredBody);
+    for (const diagnostic of operationTextDiagnostics(operation, operationPointer(pathStr, entry))) {
+      this.addDiagnostic(diagnostic);
+    }
 
     // Extract security requirements, once: both the mapper and the metadata
     // read them (an operation's own `security` list replaces the document's)
@@ -3039,11 +3066,11 @@ export class OpenAPIToolGenerator {
     // truncation cuts at (so work stays bounded by what the output keeps), and
     // both phases share the node budget
     const { maxDepth: maxSchemaDepth, maxNodes: maxSchemaNodes } = resolveSchemaLimits(options);
-    const schemaConversion = (depth: number) => ({
-      maxDepth: depth,
-      maxNodes: maxSchemaNodes,
-      sharedBudget: { nodes: 0, maxNodes: maxSchemaNodes * SHARED_CONVERSION_BUDGET_FACTOR },
-    });
+    const schemaConversion = (depth: number) => {
+      const sharedBudget = { nodes: 0, maxNodes: maxSchemaNodes * SHARED_CONVERSION_BUDGET_FACTOR };
+      shareReadings(sharedBudget, this.keywordReadings);
+      return { maxDepth: depth, maxNodes: maxSchemaNodes, sharedBudget };
+    };
 
     // Format resolution, then depth truncation (applied last, so the final
     // schemas are bounded). Floor of 1: depth 0 would strip the ROOT
@@ -3209,8 +3236,9 @@ export class OpenAPIToolGenerator {
         splitBodyDescription(operation, mapper),
       );
 
-    // Display title (MCP Tool.title): extension override, else operation summary
-    const title = overrides.title ?? operation.summary;
+    // Display title (MCP Tool.title): extension override, else operation summary. Only text: a client
+    // refuses the whole tool list over one title that is `null` or a number
+    const title = overrides.title ?? textOf(operation.summary);
 
     // Annotations: HTTP-method inference (opt-out) + extension overrides on top.
     // `method` is canonical, so a generateTool(path, 'GET') call infers like 'get'.
@@ -3236,6 +3264,14 @@ export class OpenAPIToolGenerator {
     removeInvalidMcpHeaders(resolvedInputSchema, this.apiKeyHeaders());
     let resolvedOutputSchema = output.finished;
     let itemSchema = stream.finished;
+
+    // A component used twice brings its `$id` or `$anchor` twice, which a client refuses. With
+    // `dereference: false` a `$ref` may still use the name, so it stays
+    if (this.options.dereference && (options.formatResolvers || (this.schemaNames ??= holdsSchemaNames(document)))) {
+      for (const schema of [resolvedInputSchema, resolvedOutputSchema, itemSchema]) {
+        if (schema) dropSchemaNames(schema);
+      }
+    }
 
     // Trimming controls (after depth truncation, before client targets so the
     // dialect transforms see the final trimmed shape). Description caps run
@@ -3578,8 +3614,8 @@ export class OpenAPIToolGenerator {
       path,
       method,
       operationId: operation.operationId,
-      operationSummary: operation.summary,
-      operationDescription: operation.description,
+      operationSummary: textOf(operation.summary),
+      operationDescription: textOf(operation.description),
       tags: operation.tags,
       deprecated: operation.deprecated,
     };

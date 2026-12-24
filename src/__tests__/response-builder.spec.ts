@@ -1035,7 +1035,8 @@ describe('ResponseBuilder: an example shows no writeOnly value', () => {
       'x-content-type': 'application/json',
       'x-status-code': 200,
     });
-    expect(build({ 200: json({ schema: { type: 'object', examples: 'no list' } }) }).examples).toBe('no list');
+    // `examples` that is no list is a mistake in the schema, which is left out
+    expect(build({ 200: json({ schema: { type: 'object', examples: 'no list' } }) })).not.toHaveProperty('examples');
   });
 
   it('and is left out when it takes too long to read, which the result says', () => {
