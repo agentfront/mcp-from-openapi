@@ -1,3 +1,11 @@
+## [2.11.3] - 2026-12-24
+
+### Fixed
+- Errors in schemas no longer block tool creation or cause tool list omissions.
+- Diagnoses unmatched overlay actions and ensures structured content in SDK examples.
+- Considers only success responses in schemas for precise output generation.
+- Aligns tool inputs with document descriptions.
+
 ## [2.11.2] - 2026-12-24
 
 ### Changed
