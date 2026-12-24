@@ -33,6 +33,33 @@ describe('a path value cannot change which resource a request names', () => {
     expect(() => buildHttpRequest(memberTool, { projectId: '42', memberId })).toThrow(RequestBuildError);
   });
 
+  it.each(['..;', '..;v=1', '.;', '.;v=1', '..;;', '..;a;b', ';', ';v=1', ';..'])(
+    'refuses %p, a dot or empty segment with parameters a server can leave out',
+    (memberId) => {
+      const refused = /has an empty or dot segment/;
+      expect(() => buildHttpRequest(memberTool, { projectId: '42', memberId })).toThrow(refused);
+      expect(() => buildHttpRequest(memberTool, { projectId: memberId, memberId: '7' })).toThrow(refused);
+    },
+  );
+
+  it('keeps a value with a `;` when a segment stands before it', () => {
+    for (const [memberId, sent] of [
+      ['a;v=1', 'a%3Bv%3D1'],
+      ['a..;', 'a..%3B'],
+      ['...;v', '...%3Bv'],
+      ['v1;..', 'v1%3B..'],
+    ]) {
+      const built = buildHttpRequest(memberTool, { projectId: '42', memberId });
+      expect(built.url).toBe(`https://api.example.com/v1/projects/42/members/${sent}`);
+    }
+  });
+
+  it('keeps a matrix parameter, whose segment starts with a `;`', () => {
+    const tool = toolFor('/v1/files/{name}', [pathParameter('name', 'matrix')]);
+    expect(buildHttpRequest(tool, { name: '..' }).url).toBe('https://api.example.com/v1/files/;name=..');
+    expect(buildHttpRequest(tool, { name: ';v=1' }).url).toBe('https://api.example.com/v1/files/;name=%3Bv%3D1');
+  });
+
   it.each(['', []])('refuses a value that removes the segment (%p)', (memberId) => {
     expect(() => buildHttpRequest(memberTool, { projectId: '42', memberId })).toThrow(RequestBuildError);
   });
@@ -143,6 +170,7 @@ describe('a path value cannot contain a slash', () => {
   it.each([
     ...['/', '/a', 'a/', 'a//b', './a', 'a/.', '../a', 'a/..', 'a/../b', 'a/%2e%2E/b', 'a/.%2e', '%2E/a'],
     ...['.', '..', '%2e', '%2e%2E', '.%2e'],
+    ...['..;', '..;v=1', 'a/..;/b', 'a/..;v=1', '.;/a', '%2e%2e;', '..%3b', 'a/.%2E%3Bv/b', 'a/;v=1/b', ';v=1/b', 'a/%3bv'],
   ])(
     'allowPathSlashes refuses %p: an empty, . or .. segment, in a value, an item, a property name or a property value',
     (text) => {
