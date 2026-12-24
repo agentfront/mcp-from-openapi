@@ -2235,7 +2235,11 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   NO_OPERATION_ID: 'NO_OPERATION_ID',
   /** An operation `generateTools` could not turn into a tool, for a reason no other code names. */
   TOOL_GENERATION_FAILED: 'TOOL_GENERATION_FAILED',
-  /** A parameter, request body or response generation needs is a reference that was not resolved. */
+  /**
+   * A parameter, request body or response generation needs is a reference that was not resolved. Validator warning
+   * too, recorded with `validate: false` as well: a `$ref` within the document leads to nothing, and what it stands
+   * for, such as a schema, is read as empty.
+   */
   UNRESOLVED_REFERENCE: 'UNRESOLVED_REFERENCE',
   /** A response key that is no status code (three digits from 100 to 599), range (`2XX`) or `default`: ignored. */
   INVALID_RESPONSE_KEY: 'INVALID_RESPONSE_KEY',

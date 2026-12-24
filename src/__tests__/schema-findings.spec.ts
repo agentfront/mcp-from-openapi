@@ -318,7 +318,7 @@ describe('references', () => {
     ]);
   });
 
-  it('ends on references that lead back to themselves, nowhere or to another document', () => {
+  it('ends on references that lead back to themselves or to another document', () => {
     const doc = document(
       {
         '/a': {
@@ -327,7 +327,6 @@ describe('references', () => {
             ...answers({ $ref: '#/components/schemas/Loop' }),
           },
         },
-        '/b': { get: answers({ $ref: '#/components/schemas/Missing' }) },
         '/c': { get: answers({ $ref: 'other.json#/Pet' }) },
         '/d': { $ref: 'other.json#/paths/d' },
         '/e': { get: answers({ $ref: '#' }) },
@@ -371,6 +370,115 @@ describe('references', () => {
     ]);
     expect(await new Validator().validate(generator.getDocument())).toEqual(written);
     expect(generator.getDiagnostics().map(({ path }) => path)).toEqual(written.warnings?.map(({ path }) => path));
+  });
+});
+
+describe('a reference that leads to nothing (issue #133)', () => {
+  const nowhere = (kind: string) => ({ $ref: `#/components/${kind}/Nope` });
+  const at = '/paths/~1a/get/responses/200/content/application~1json/schema';
+  const operations = {
+    '/a': { get: answers({ properties: { size: { $ref: '#size' }, code: nowhere('schemas') } }) },
+    '/b': { get: answers(nowhere('schemas')) },
+    '/c': {
+      post: {
+        parameters: [nowhere('parameters')],
+        requestBody: nowhere('requestBodies'),
+        responses: { 200: nowhere('responses') },
+      },
+    },
+    '/d': nowhere('pathItems'),
+  };
+  const unresolved = [
+    `${at}/properties/size: The $ref "#size" leads to nothing in the document; any value is accepted`,
+    `${at}/properties/code: The $ref "#/components/schemas/Nope" leads to nothing in the document; any value is accepted`,
+    '/paths/~1b/get/responses/200/content/application~1json/schema: The $ref "#/components/schemas/Nope" leads to nothing in the document; any value is accepted',
+    '/paths/~1c/post/parameters/0: The $ref "#/components/parameters/Nope" leads to nothing in the document; it is read as an empty object',
+    '/paths/~1c/post/requestBody: The $ref "#/components/requestBodies/Nope" leads to nothing in the document; it is read as an empty object',
+    '/paths/~1c/post/responses/200: The $ref "#/components/responses/Nope" leads to nothing in the document; it is read as an empty object',
+    '/paths/~1d: The $ref "#/components/pathItems/Nope" leads to nothing in the document; it is read as an empty object',
+  ];
+
+  it.each(['3.0.3', '3.1.0', '3.2.0'])('is found at its place in a %s document', (openapi) => {
+    const doc = document(operations, { openapi });
+    expect(found(doc)).toEqual(unresolved);
+    expect(new Set(schemaFindings(doc).map(({ code, severity }) => `${severity} ${code}`))).toEqual(
+      new Set(['warning UNRESOLVED_REFERENCE']),
+    );
+  });
+
+  it('says why it does not find a name written with escapes', async () => {
+    const $ref = '#/components/schemas/My%20Pet';
+    const doc = document({ '/a': { get: answers({ $ref }) } }, { components: { schemas: { 'My Pet': {} } } });
+    expect(found(doc)).toEqual([
+      `${at}: The $ref "${$ref}" leads to nothing in the document, where its percent-escapes are not decoded; any value is accepted`,
+    ]);
+
+    // Without dereferencing they are
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      document({ '/a': { get: answers({ $ref: '#/components/schemas/No%20Pet' }) } }),
+      { dereference: false },
+    );
+    const { warnings } = await generator.validate();
+    expect(warnings?.map(({ message }) => message)).toContain(
+      'The $ref "#/components/schemas/No%20Pet" leads to nothing in the document; the tool keeps it as written',
+    );
+  });
+
+  it('is found in a Swagger 2.0 document', () => {
+    const responses = { 200: { description: 'OK', schema: { $ref: '#/definitions/Nope' } } };
+    const doc = { swagger: '2.0', info: { title: 'Pets', version: '1' }, paths: { '/a': { get: { responses } } } };
+    expect(found(doc)).toEqual([
+      '/paths/~1a/get/responses/200/schema: The $ref "#/definitions/Nope" leads to nothing in the document; any value is accepted',
+    ]);
+  });
+
+  it('is named once where many operations share it, and not where a name of a schema leads', () => {
+    const schemas = {
+      Pet: { $id: 'https://example.com/pet', $defs: { tag: { $anchor: 'tag', type: 'int' } }, items: { $ref: '#tag' } },
+      Tag: { properties: { a: { $ref: '#/components/schemas/Nope' } } },
+    };
+    const pet = { anyOf: [{ $ref: '#/components/schemas/Pet' }, { $ref: '#/components/schemas/Tag' }] };
+    const doc = document({ '/a': { get: answers(pet) }, '/b': { get: answers(pet) } }, { components: { schemas } });
+    expect(paths(doc)).toEqual([
+      // Behind the anchor
+      '/components/schemas/Pet/$defs/tag/type',
+      '/components/schemas/Tag/properties/a',
+    ]);
+    // OpenAPI 3.0 has no anchors
+    expect(paths({ ...doc, openapi: '3.0.3' })).toEqual([
+      '/components/schemas/Pet/$defs/tag/type',
+      '/components/schemas/Pet/items',
+      '/components/schemas/Tag/properties/a',
+    ]);
+  });
+
+  it('is in the warnings and the diagnostics, and the document still loads', async () => {
+    for (const validate of [true, false]) {
+      const generator = await OpenAPIToolGenerator.fromJSON(document({ '/b': operations['/b'] }), { validate });
+      expect(await generator.generateTools()).toHaveLength(1);
+      const { valid, warnings } = await generator.validate();
+      expect(valid).toBe(true);
+      for (const list of [warnings, generator.getDiagnostics()])
+        expect(list?.filter(({ code }) => code === 'UNRESOLVED_REFERENCE').map(({ path }) => path)).toEqual([
+          '/paths/~1b/get/responses/200/content/application~1json/schema',
+        ]);
+    }
+  });
+
+  it('is kept by a tool made without dereferencing, which says so', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      document({ '/a': operations['/a'], '/d': operations['/d'] }),
+      { dereference: false },
+    );
+    const { warnings } = await generator.validate();
+    // What is no schema costs the tool, and generation reports that itself
+    expect(warnings?.filter(({ code }) => code === 'UNRESOLVED_REFERENCE')).toEqual([
+      expect.objectContaining({
+        path: `${at}/properties/size`,
+        message: 'The $ref "#size" leads to nothing in the document; the tool keeps it as written',
+      }),
+      expect.objectContaining({ path: `${at}/properties/code` }),
+    ]);
   });
 });
 
@@ -758,20 +866,22 @@ describe('limits', () => {
   });
 
   it('reads a component many operations share once', () => {
-    let reads = 0;
-    const properties = {
-      get name() {
-        reads++;
-        return null;
-      },
+    const readsOf = (count: number): number => {
+      let reads = 0;
+      const properties = {
+        get name() {
+          reads++;
+          return null;
+        },
+      };
+      const get = answers({ $ref: '#/components/schemas/Pet' });
+      const operations = Object.fromEntries(Array.from({ length: count }, (_, index) => [`/p${index}`, { get }]));
+      expect(paths(document(operations, { components: { schemas: { Pet: { properties } } } }))).toEqual([
+        '/components/schemas/Pet/properties/name',
+      ]);
+      return reads;
     };
-    const operations = Object.fromEntries(
-      Array.from({ length: 500 }, (_, index) => [`/p${index}`, { get: answers({ $ref: '#/components/schemas/Pet' }) }]),
-    );
-    expect(paths(document(operations, { components: { schemas: { Pet: { properties } } } }))).toEqual([
-      '/components/schemas/Pet/properties/name',
-    ]);
-    expect(reads).toBe(1);
+    expect(readsOf(500)).toBe(readsOf(1));
   });
 
   it('does not walk below a thousand levels, whatever the nesting', () => {

@@ -320,6 +320,27 @@ describe('story: one operation does not take the other tools away', () => {
     expect(accepts(tools[1].outputSchema, { home: { city: 'Rome' }, work: { city: 1 } })).toBe(false);
   });
 
+  // In JSON Schema a `$ref` can name a schema, or a place in the schema with the `$id` around it
+  it('checks a value against the schema an anchor names (issue #133)', async () => {
+    const address = {
+      $id: 'https://api.example.com/schemas/address',
+      type: 'object',
+      $defs: { zip: { type: 'string', maxLength: 5 } },
+      properties: { zip: { $ref: '#/$defs/zip' } },
+    };
+    const { tools, codes } = await toolsWith(
+      { type: 'object', properties: { size: { $ref: '#size' }, home: { $ref: '#/components/schemas/Address' } } },
+      {},
+      { Size: { $anchor: 'size', enum: ['S', 'M'] }, Address: address },
+    );
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(codes).toEqual([]);
+    expect(accepts(tools[1].outputSchema, { size: 'S', home: { zip: '12345' } })).toBe(true);
+    expect(accepts(tools[1].outputSchema, { size: 'big' })).toBe(false);
+    expect(accepts(tools[1].outputSchema, { home: { zip: '123456' } })).toBe(false);
+  });
+
   // What an empty line of YAML (`name:`) makes of a schema
   it.each([
     ['a property', { type: 'object', properties: { name: null } }],

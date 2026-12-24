@@ -19,7 +19,6 @@ import {
   describeValue,
   getSpecProfile,
   isSpecObject,
-  jsonPointer,
   listOperations,
   ownProperty,
   resolveOperationLayout,
@@ -31,20 +30,15 @@ import {
   SCHEMA_MAP_KEYWORDS,
   SCHEMA_SINGLE_KEYWORDS,
   isReferenceObject,
+  type DiagnosticCode,
+  type ReferenceObject,
 } from './types';
 import { readParameterContent, refusesBody, requestBodyMediaType } from './parameter-resolver';
 import { readStatusKey, responseMediaType } from './response-builder';
-import { referenceFollower, type ReferenceFollower } from './base-uri';
-import { writtenDocument } from './reference-sites';
+import { referenceFollower } from './base-uri';
+import { writtenDocument, type WrittenDocument } from './reference-sites';
 import { readKeywords } from './schema-keywords';
-
-/** A value of the document, linked to the one that holds it, so a pointer is built only for a finding */
-interface Place {
-  readonly value: unknown;
-  readonly within: Place | null;
-  readonly key: string;
-  readonly depth: number;
-}
+import { at, pointerOf, rootPlace, schemaTargets, type Place } from './schema-resources';
 
 /**
  * How many levels deep a place can be. A tool keeps 10 levels of a schema
@@ -88,16 +82,6 @@ const DESCRIPTIVE_SIBLINGS: ReadonlySet<string> = new Set(['$ref', 'summary', 'd
 
 const ANY_VALUE = 'any value is accepted';
 
-function at(place: Place, key: string | number): Place {
-  return { value: ownProperty(place.value, String(key)), within: place, key: String(key), depth: place.depth + 1 };
-}
-
-function pointerOf(place: Place): string {
-  const tokens: string[] = [];
-  for (let from = place; from.within !== null; from = from.within) tokens.push(jsonPointer(from.key));
-  return tokens.reverse().join('');
-}
-
 /** A Swagger 2.0 parameter that is no body, as the schema its keywords make */
 function simpleSchema(parameter: Place): Place {
   const keywords = SIMPLE_KEYWORDS.map((keyword) => [keyword, ownProperty(parameter.value, keyword)]);
@@ -119,13 +103,12 @@ function keysOf(place: Place): string[] {
  * `getDiagnostics()` name the same one.
  */
 export function schemaFindings(document: object): SpecDiagnostic[] {
-  const written = writtenDocument(document) ?? { document, follow: referenceFollower() };
-  return new SchemaWalk(written.document, written.follow).run();
+  return new SchemaWalk(writtenDocument(document) ?? { document, follow: referenceFollower() }).run();
 }
 
 /** The findings of the `inputs` of an Arazzo document's workflows, which `fromArazzo` converts like a schema of OpenAPI */
 export function workflowInputFindings(document: object): SpecDiagnostic[] {
-  return new SchemaWalk(document, referenceFollower()).runWorkflows();
+  return new SchemaWalk({ document, follow: referenceFollower() }).runWorkflows();
 }
 
 /** What an object is read as. An object can be read as two of them, when a YAML alias puts it in both places */
@@ -153,19 +136,20 @@ class SchemaWalk {
   private readonly seen = new Map<Role, Set<object>>();
   /** Where each Reference Object leads in the end */
   private readonly ends = new Map<object, Place>();
+  /** Where the references lead that are read by a name of a schema */
+  private readonly targets: ReadonlyMap<object, Place>;
   /** The schemas still to read, as they are found */
   private pending: Place[] = [];
 
-  constructor(
-    document: object,
-    private readonly follow: ReferenceFollower,
-  ) {
-    this.root = { value: document, within: null, key: '', depth: 0 };
+  constructor(private readonly written: WrittenDocument) {
+    const { document, follow } = written;
+    this.root = rootPlace(document);
     const version = detectSpecVersion(document);
     this.swagger = version.family === '2.0';
     this.siblings = getSpecProfile(version.family)?.schemaReferenceSiblings === true;
     const dialect = ownProperty(document, 'jsonSchemaDialect');
     this.tuples = this.siblings && typeof dialect === 'string' && TUPLE_DIALECT.test(dialect);
+    this.targets = this.siblings ? schemaTargets(document, follow) : new Map();
   }
 
   run(): SpecDiagnostic[] {
@@ -211,8 +195,11 @@ class SchemaWalk {
     const passed: object[] = [];
     while (isReferenceObject(found.value)) {
       const known = this.ends.get(found.value);
-      const next = known ?? this.target(found.value.$ref);
+      const next = known ?? this.target(found.value);
       if (next === undefined) break;
+      // Without dereferencing, generation reports it itself, and what it costs the tool
+      if (next.value === undefined && !this.written.keepsReferences)
+        this.reportNothing(found, 'it is read as an empty object');
       passed.push(found.value);
       // One that leads back here stays a reference
       this.ends.set(found.value, known ?? found);
@@ -223,9 +210,14 @@ class SchemaWalk {
     return found;
   }
 
-  /** The place in this document that `ref` leads to */
-  private target(ref: string): Place | undefined {
-    return this.follow(ref)?.reduce(at, this.root);
+  /** The place in this document that `reference` leads to; one without a value when there is nothing */
+  private target(reference: ReferenceObject): Place | undefined {
+    const named = this.targets.get(reference);
+    if (named !== undefined) return named;
+    const { $ref: ref } = reference;
+    // A `#name` that no schema has is a key the document does not have either
+    const tokens = this.written.follow(ref) ?? (ref.startsWith('#') ? [ref] : undefined);
+    return tokens?.reduce(at, this.root);
   }
 
   /** Whether `value` is an object, read as `role` for the first time */
@@ -241,7 +233,7 @@ class SchemaWalk {
     return true;
   }
 
-  private report(place: Place, message: string): void {
+  private report(place: Place, message: string, code: DiagnosticCode = DIAGNOSTIC_CODES.INVALID_SCHEMA): void {
     const holder = place.within?.value;
     const reported = this.reported.get(holder) ?? new Set();
     const text = `${place.key} ${message}`;
@@ -251,7 +243,7 @@ class SchemaWalk {
       this.omitted++;
       return;
     }
-    this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.INVALID_SCHEMA, message, path: pointerOf(place) });
+    this.findings.push({ severity: 'warning', code, message, path: pointerOf(place) });
   }
 
   private readParameters(owner: Place): void {
@@ -341,12 +333,26 @@ class SchemaWalk {
     this.report(place, `A schema must be an object or a boolean, found ${describeValue(place.value)}; ${consequence}`);
   }
 
+  /** The reference at `place` leads to nothing in its document, and what is made of it */
+  private reportNothing(place: Place, consequence: string): void {
+    const { $ref } = place.value as ReferenceObject;
+    // `#/components/schemas/My%20Pet` finds no `My Pet`: dereferencing has never decoded it (`undecodedTokens`)
+    const escaped = $ref.startsWith('#') && $ref.includes('%') && !this.written.keepsReferences;
+    const reading = escaped ? ', where its percent-escapes are not decoded' : '';
+    this.report(
+      place,
+      `The $ref ${describeValue($ref)} leads to nothing in the document${reading}; ${consequence}`,
+      DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
+    );
+  }
+
   private readSchema(place: Place, schema: Record<string, unknown>): void {
-    const ref = schema['$ref'];
     const keywords = Object.keys(schema);
-    if (typeof ref === 'string') {
-      const target = this.target(ref);
-      if (target !== undefined) this.pending.push(target);
+    if (isReferenceObject(schema)) {
+      const target = this.target(schema);
+      if (target !== undefined && target.value === undefined) {
+        this.reportNothing(place, this.written.keepsReferences ? 'the tool keeps it as written' : ANY_VALUE);
+      } else if (target !== undefined) this.pending.push(target);
       if (!this.siblings || keywords.every((key) => DESCRIPTIVE_SIBLINGS.has(key))) return;
     }
     for (const { path, message } of readKeywords(schema, this.tuples)?.problems ?? []) {

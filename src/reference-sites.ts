@@ -66,18 +66,20 @@ export function referenceAt(container: object, key: string | number, value: unkn
 export interface WrittenDocument {
   readonly document: object;
   readonly follow: ReferenceFollower;
+  /** The references it holds are not resolved any more: a tool has those of its schemas as written */
+  readonly keepsReferences?: boolean;
 }
 
 const written = new WeakMap<object, WrittenDocument>();
 
 /**
- * Record that `copy` is `document`, with its local references resolved or as
+ * Record that `copy` is `original`, with its local references resolved or as
  * written, and nothing read from elsewhere. The record is on the copy, which
  * one generator made for itself: two generators can load one document and
  * follow its references differently.
  */
-export function recordWrittenDocument(copy: object, document: object, follow: ReferenceFollower): void {
-  written.set(copy, { document, follow });
+export function recordWrittenDocument(copy: object, original: WrittenDocument): void {
+  written.set(copy, original);
 }
 
 /**

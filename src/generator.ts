@@ -151,6 +151,7 @@ import { parseYamlText } from './yaml-document';
 import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
+import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
@@ -713,6 +714,8 @@ interface PreparedDocument {
   external: boolean;
   /** Each reference to the document's own URI, by its `$ref` object: the reference tokens of its target */
   exact: ReadonlyMap<object, readonly string[]>;
+  /** Where each `#` reference leads that is read by an `$anchor` or `$id`, by its `$ref` object */
+  targets: ReadonlyMap<object, Place>;
 }
 
 /** Waits for the next turn of the event loop, after every pending promise reaction has run. */
@@ -1629,7 +1632,8 @@ export class OpenAPIToolGenerator {
   private loadedDocument(): OpenAPIDocument {
     if (this.options.dereference) return this.document;
     const document = { ...this.document };
-    recordWrittenDocument(document, this.document, referenceFollower(this.documentBase, true));
+    const follow = referenceFollower(this.documentBase, true);
+    recordWrittenDocument(document, { document: this.document, follow, keepsReferences: true });
     return document;
   }
 
@@ -1948,9 +1952,10 @@ export class OpenAPIToolGenerator {
    * `exact` maps the `$ref` objects that were references to the document's
    * own URI to the reference tokens of their (checked) target: they are
    * resolved by those tokens, exactly as `$RefParser` reads their fragment.
-   * Every other `$ref` keeps the reading it always had here (no
-   * percent-decoding, empty tokens skipped, `{}` for a pointer that leads
-   * nowhere).
+   * `targets` does the same for those read by a name of a schema (`$anchor`,
+   * `$id`: `schemaTargets`). Every other `$ref` keeps the reading it always
+   * had here (no percent-decoding, empty tokens skipped, `{}` for a pointer
+   * that leads nowhere).
    *
    * A `$ref` to a boolean schema (`false`, `true`) becomes that boolean, as
    * `$RefParser` makes it: an object placeholder would turn `false` (no value)
@@ -1960,6 +1965,7 @@ export class OpenAPIToolGenerator {
   private static dereferenceInternal(
     root: OpenAPIDocument,
     exact: ReadonlyMap<object, readonly string[]> = new Map(),
+    targets: ReadonlyMap<object, Place> = new Map(),
   ): OpenAPIDocument {
     const cache = new Map<string, unknown>();
     const resolvePointer = (ptr: string): unknown => {
@@ -1982,23 +1988,20 @@ export class OpenAPIToolGenerator {
     }
     const frames: WalkFrame[] = [];
     const pending = {};
-    // The value of a `$ref` (cached under `key`) to `target`: a boolean schema
+    // The value of a `$ref` (cached under `key`, if its text says it all) to `target`: a boolean schema
     // as it is; else a placeholder, cached first so a cycle back to it sees
     // it, filled once its walked target is known
     const byTarget = new Map<object, Record<string, unknown>>();
-    const refTo = (key: string, target: unknown): unknown => {
-      if (typeof target === 'boolean') {
-        cache.set(key, target);
-        return target;
-      }
+    const refTo = (key: string | undefined, target: unknown): unknown => {
+      const remember = <T>(value: T): T => {
+        if (key !== undefined) cache.set(key, value);
+        return value;
+      };
+      if (typeof target === 'boolean') return remember(target);
       // Every spelling of one pointer (`#//a`, `#a/`) shares the placeholder of its target
       const shared = target !== null && typeof target === 'object' ? byTarget.get(target) : undefined;
-      if (shared !== undefined) {
-        cache.set(key, shared);
-        return shared;
-      }
-      const placeholder: Record<string, unknown> = {};
-      cache.set(key, placeholder);
+      if (shared !== undefined) return remember(shared);
+      const placeholder = remember<Record<string, unknown>>({});
       if (target !== null && typeof target === 'object') byTarget.set(target, placeholder);
       frames.push({ children: [target], keys: null, next: 0, out: [], placeholder });
       return pending;
@@ -2021,6 +2024,8 @@ export class OpenAPIToolGenerator {
         for (const token of tokens) target = (target as Record<string, unknown>)[token];
         return refTo(key, target);
       }
+      const named = targets.get(node);
+      if (named !== undefined) return refTo(undefined, named.value);
       const ref = (node as { $ref?: unknown }).$ref;
       if (typeof ref === 'string' && ref.startsWith('#')) {
         const cached = cache.get(ref);
@@ -2115,7 +2120,10 @@ export class OpenAPIToolGenerator {
       });
     }
     // Before any `$ref` is read: dereferencing would drop the keywords beside a schema's `$ref`
-    if (getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings) wrapReferenceSiblings(copy);
+    // The versions in which that is so are those whose schemas are JSON Schema 2020-12, with its names
+    const named = getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings === true;
+    if (named) wrapReferenceSiblings(copy);
+    const targets = named ? schemaTargets(copy, undecodedTokens) : new Map<object, Place>();
     const exact = new Map<object, readonly string[]>();
     const base = this.documentBase;
     if (base !== undefined) {
@@ -2162,19 +2170,22 @@ export class OpenAPIToolGenerator {
         );
       }
     }
-    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact };
+    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets };
   }
 
   /** Dereferences the document into `dereferencedDocument`, throwing a `ParseError` on failure. */
   private async dereference(): Promise<void> {
-    const { copy, external, exact } = this.prepare();
+    const { copy, external, exact, targets } = this.prepare();
     // Internal-only refs (self-references included, once rewritten) →
     // dereference without `$RefParser` (no Node builtins, so this path runs on
     // V8 isolates / Cloudflare Workers, and under `secureDefaults`). External
     // refs → `$RefParser` (Node-only file/http resolvers).
     if (!external) {
-      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact);
-      recordWrittenDocument(this.dereferencedDocument, this.document, referenceFollower(this.documentBase));
+      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
+      recordWrittenDocument(this.dereferencedDocument, {
+        document: this.document,
+        follow: referenceFollower(this.documentBase),
+      });
       return;
     }
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
@@ -2199,10 +2210,15 @@ export class OpenAPIToolGenerator {
         },
       };
       const root = await this.refParserRoot();
+      const putBack = setAside(targets, refParserScopesIds(copy));
       // Without a base URI, as in earlier releases: relative refs resolve against the working directory
       this.dereferencedDocument = (await (root === undefined
         ? refParser.default.dereference(copy, refParserOptions)
         : refParser.default.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
+      putBack(this.dereferencedDocument);
+      // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
+      const document = this.dereferencedDocument;
+      recordWrittenDocument(document, { document, follow: referenceFollower(), keepsReferences: true });
     } catch (error: unknown) {
       // `$RefParser` rejects at the first failure while other reads may still run, and goes on
       // parsing what they deliver: start no more, and wait for those, so none outlives the rejection

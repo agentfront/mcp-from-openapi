@@ -1461,8 +1461,8 @@ describe('version-aware validation (issue #55)', () => {
     });
 
     it('warns about a media type that is not a Media Type Object, or declares itemSchema', async () => {
-      const result = await validate(
-        opParameters('3.2.0', [
+      const result = await validate({
+        ...opParameters('3.2.0', [
           { name: 'a', in: 'query', content: { 'application/json': null } },
           { name: 'b', in: 'query', content: { 'text/plain': 'x' } },
           { name: 'c', in: 'query', content: { 'application/jsonl': { itemSchema: { type: 'string' } } } },
@@ -1470,7 +1470,8 @@ describe('version-aware validation (issue #55)', () => {
           // before dereferencing a reference is normal: no warning
           { name: 'e', in: 'query', content: { 'application/json': { $ref: '#/components/mediaTypes/M' } } },
         ]),
-      );
+        components: { mediaTypes: { M: json } },
+      });
       expect(result.valid).toBe(true);
       expect(result.warnings?.map((w) => w.message.slice(w.message.indexOf('): ') + 3))).toEqual([
         'the media type "application/json" is not a Media Type Object (found null); the value is unconstrained',
@@ -1519,18 +1520,20 @@ describe('version-aware validation (issue #55)', () => {
 
     it('warns about a parameter listed twice in one list, at each one ignored, but not across levels', async () => {
       const limit = { name: 'limit', in: 'query', schema: { type: 'integer' } };
-      const result = await validate(
-        doc('3.1.0', {
+      const elsewhere = { $ref: '#/x-shared/page' };
+      const result = await validate({
+        ...doc('3.1.0', {
           '/a': {
             parameters: [limit, { ...limit, in: 'header' }, limit],
             get: {
               operationId: 'a',
               responses: ok,
-              parameters: [limit, { name: 'x', in: 'query', schema: {} }, limit, limit, { $ref: '#/x' }, { $ref: '#/x' }],
+              parameters: [limit, { name: 'x', in: 'query', schema: {} }, limit, limit, elsewhere, elsewhere],
             },
           },
         }),
-      );
+        'x-shared': { page: { name: 'page', in: 'query', schema: {} } },
+      });
       expect(result.valid).toBe(true);
       expect(result.warnings).toEqual([
         {

@@ -81,7 +81,7 @@ The base changes which URL a relative reference becomes, never which URLs may be
 
 ### Without dereferencing
 
-With `dereference: false`, nothing is fetched and the schemas of a tool keep their `$ref`s as the document has them (`{ $ref: '#/components/schemas/Order' }`), so the client has to know the components. `getDocument()` returns the document as it was loaded.
+With `dereference: false`, nothing is fetched and the schemas of a tool keep their `$ref`s as the document has them (`{ $ref: '#/components/schemas/Order' }`), so the client has to know the components. One that leads to nothing in the document is a warning (`UNRESOLVED_REFERENCE`). `getDocument()` returns the document as it was loaded.
 
 What is no schema is still read, as a tool cannot be made without it: a parameter (of an operation or a path item), a request body, a response and a security scheme that is a reference is replaced by what it names in the document. The reference is a fragment with a JSON Pointer (`#/components/parameters/Limit`; `~1`, `~0` and percent-encoding work), or the URI of the document (its [`documentUri`](#document-uri) or `$self`) with one, and can lead to another reference. Keywords beside the `$ref` are not used, as with `dereference: true`.
 
