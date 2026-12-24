@@ -1,4 +1,5 @@
 import type { JsonSchema, McpOpenAPITool, ToolAnnotations } from './types';
+import { isErrorStatus } from './response-builder';
 
 /**
  * A `registerTool`-shaped config for the official MCP TypeScript SDK.
@@ -48,16 +49,19 @@ export function toSdkTool<TSchema>(
  * violate this. Output schemas with any other root (arrays, scalars, and the
  * `includeAllResponses` status-union roots) are therefore OMITTED from the
  * SDK config; the full schema remains available on `tool.outputSchema`.
+ *
+ * So is a schema of an error response alone (its `x-status-code` is an error:
+ * the document describes no success, or only a stream): an SDK client checks
+ * the results of successful calls against it, and would refuse them all.
  */
 export function toSdkTool(
   tool: McpOpenAPITool,
   wrapper?: SdkSchemaWrapper<unknown>,
 ): [name: string, config: SdkToolConfig<unknown>] {
   const wrapSchema = wrapper?.fromJsonSchema ?? ((schema: JsonSchema) => schema);
+  const root = tool.outputSchema as Record<string, unknown> | undefined;
   const outputSchema =
-    tool.outputSchema !== undefined && (tool.outputSchema as Record<string, unknown>)['type'] === 'object'
-      ? tool.outputSchema
-      : undefined;
+    root?.['type'] === 'object' && !isErrorStatus(root['x-status-code']) ? tool.outputSchema : undefined;
 
   return [
     tool.name,
