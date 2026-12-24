@@ -51,6 +51,21 @@ export function selectRequestMediaType(content: Record<string, unknown>): string
   return Object.keys(content).find((name) => isJson(name) && ownProperty(content, name)) ?? selected;
 }
 
+/** Whether `fetch` refuses a request of this method that has a body. Internal. */
+export function refusesBody(method: string): boolean {
+  return method === 'get' || method === 'head';
+}
+
+/**
+ * The media type of a request body's `content` that a tool reads: the one
+ * `selectRequestMediaType` picks of those with a schema
+ * (`describedMediaTypes`), and for GET and HEAD the preferred one of all, XML
+ * before `application/hal+json` too (see `requestBodyInput` in the generator). Internal.
+ */
+export function requestBodyMediaType(method: string, content: Record<string, unknown>): string | undefined {
+  return refusesBody(method) ? preferredMediaType(content) : selectRequestMediaType(describedMediaTypes(content));
+}
+
 /**
  * A parameter's `content`, as generation reads it:
  *
@@ -500,7 +515,7 @@ export class ParameterResolver {
         name: param.name,
         location: param.in as ParameterLocation,
         required: isRequired(param),
-        schema: typeof param.schema === 'boolean' || isSpecObject(param.schema) ? param.schema : { type: 'string' },
+        schema: parameterSchema(param.schema, content.kind),
         description: textOf(param.description),
         style: param.style,
         explode: param.explode,
@@ -869,6 +884,16 @@ const RESERVED_PARAMETER_ANNOTATIONS = [
 /** A path parameter is always required (a path has no place without it); another only when `required: true` */
 function isRequired(param: ParameterObject): boolean {
   return param.in === 'path' || param.required === true;
+}
+
+/**
+ * The schema of a parameter that is not read from `content`. `null`, alone, is
+ * an empty schema (`schema:` in YAML), which accepts any value; nothing, and
+ * anything else that is no schema, is read as text.
+ */
+function parameterSchema(schema: unknown, content: ParameterContent['kind']): SchemaOrBoolean {
+  if (typeof schema === 'boolean' || isSpecObject(schema)) return schema;
+  return schema === null && content === 'absent' ? {} : { type: 'string' };
 }
 
 /** `value` when it is a string: a description of another type is not one */

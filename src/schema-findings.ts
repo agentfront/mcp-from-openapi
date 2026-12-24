@@ -1,0 +1,311 @@
+/**
+ * What is wrong in the schemas a document's tools are made from, each mistake
+ * with where the document wrote it.
+ *
+ * `toJsonSchema` reads a broken schema as well as it can (`null` as `{}`), so
+ * one mistake does not cost a tool. It cannot say so: it runs once per tool
+ * and knows no place in the document. This walk does, once per document: it
+ * goes through the schemas of the operations, follows their local references,
+ * and reads each schema once however many operations share it. The Validator
+ * reports the findings, and so does generation with `validate: false`.
+ *
+ * Internal: not part of the barrel.
+ *
+ * @module
+ */
+import {
+  detectSpecVersion,
+  describeValue,
+  getSpecProfile,
+  isSpecObject,
+  jsonPointer,
+  listOperations,
+  ownProperty,
+  resolveOperationLayout,
+  type SpecDiagnostic,
+} from 'openapi-spec';
+import {
+  DIAGNOSTIC_CODES,
+  MAX_DIAGNOSTICS,
+  SCHEMA_LIST_KEYWORDS,
+  SCHEMA_MAP_KEYWORDS,
+  SCHEMA_SINGLE_KEYWORDS,
+  isReferenceObject,
+} from './types';
+import { readParameterContent, refusesBody, requestBodyMediaType } from './parameter-resolver';
+import { readStatusKey, responseMediaType } from './response-builder';
+import { referenceFollower, type ReferenceFollower } from './base-uri';
+import { writtenDocument } from './reference-sites';
+
+/** A value of the document, linked to the one that holds it, so a pointer is built only for a finding */
+interface Place {
+  readonly value: unknown;
+  readonly within: Place | null;
+  readonly key: string;
+  readonly depth: number;
+}
+
+/**
+ * How many levels deep a place can be. A tool keeps 10 levels of a schema
+ * unless told otherwise, and a document nested a million levels deep would
+ * give every finding a pointer of megabytes.
+ */
+const MAX_PLACE_DEPTH = 1_000;
+
+/** Keywords whose value is a map of subschemas, by name */
+const MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', ...SCHEMA_MAP_KEYWORDS]);
+const LIST_KEYWORDS: ReadonlySet<string> = new Set(SCHEMA_LIST_KEYWORDS);
+/** Keywords holding one subschema, where a value that is no schema reads as `{}` */
+const OPEN_KEYWORDS: ReadonlySet<string> = new Set(['items', 'additionalProperties']);
+/** The other keywords holding one subschema: `{}` there would refuse more than nothing at all, so they are left out */
+const OMITTED_KEYWORDS: ReadonlySet<string> = new Set(['not', ...SCHEMA_SINGLE_KEYWORDS]);
+
+/** The keywords of a `$ref` object that only describe: dereferencing drops them (`wrapReferenceSiblings`) */
+const DESCRIPTIVE_SIBLINGS: ReadonlySet<string> = new Set(['$ref', 'summary', 'description', 'title', '$comment']);
+
+const ANY_VALUE = 'any value is accepted';
+const LEFT_OUT = 'it is left out';
+
+function at(place: Place, key: string | number): Place {
+  return { value: ownProperty(place.value, String(key)), within: place, key: String(key), depth: place.depth + 1 };
+}
+
+function pointerOf(place: Place): string {
+  const tokens: string[] = [];
+  for (let from = place; from.within !== null; from = from.within) tokens.push(jsonPointer(from.key));
+  return tokens.reverse().join('');
+}
+
+/** The keys of a map of the document; none when it is not one */
+function keysOf(place: Place): string[] {
+  return isSpecObject(place.value) ? Object.keys(place.value) : [];
+}
+
+/**
+ * The findings of `document`, at most one more than `MAX_DIAGNOSTICS` (so a
+ * list that keeps that many sees that it is cut), each once, in the order of
+ * the operations.
+ *
+ * A dereferenced document is read as it was written, when that is known
+ * (`writtenDocument`): a component used by a hundred operations then has one
+ * place, `/components/schemas/<name>`, and `validate()` and
+ * `getDiagnostics()` name the same one.
+ */
+export function schemaFindings(document: object): SpecDiagnostic[] {
+  const written = writtenDocument(document) ?? { document, follow: referenceFollower() };
+  return new SchemaWalk(written.document, written.follow).run();
+}
+
+/** What an object is read as. An object can be read as two of them, when a YAML alias puts it in both places */
+type Role =
+  | ('path item' | 'parameters' | 'parameter' | 'parameter content' | 'body' | 'body of GET or HEAD')
+  | ('responses' | 'response' | 'response content' | 'media type' | 'schema');
+
+/**
+ * Everything a document can use in several places is read once in each `Role`:
+ * a document of N operations sharing one part of size N would else cost N * N.
+ */
+class SchemaWalk {
+  private readonly findings: SpecDiagnostic[] = [];
+  /** The findings, as text: a value that is no object, and so cannot be remembered, is still reported once */
+  private readonly reported = new Set<string>();
+  private readonly root: Place;
+  private readonly swagger: boolean;
+  /** Whether the keywords beside a schema's `$ref` apply too (OpenAPI 3.1 and later) */
+  private readonly siblings: boolean;
+  /** The objects read, by what they were read as */
+  private readonly seen = new Map<Role, Set<object>>();
+  /** Where each Reference Object leads in the end */
+  private readonly ends = new Map<object, Place>();
+  /** The schemas still to read, as they are found */
+  private pending: Place[] = [];
+
+  constructor(
+    document: object,
+    private readonly follow: ReferenceFollower,
+  ) {
+    this.root = { value: document, within: null, key: '', depth: 0 };
+    const version = detectSpecVersion(document);
+    this.swagger = version.family === '2.0';
+    this.siblings = getSpecProfile(version.family)?.schemaReferenceSiblings === true;
+  }
+
+  run(): SpecDiagnostic[] {
+    const layout = resolveOperationLayout(detectSpecVersion(this.root.value));
+    const paths = this.child(this.root, 'paths');
+    for (const path of keysOf(paths)) {
+      const item = this.child(paths, path);
+      if (isReferenceObject(item.value) || !this.first(item.value, 'path item')) continue;
+      const { operations } = listOperations(item.value, { layout });
+      if (operations.length > 0) this.readParameters(item);
+      for (const { method, source } of operations) {
+        const operation = this.child(source === 'fixed' ? item : this.child(item, 'additionalOperations'), method);
+        this.readParameters(operation);
+        this.readRequestBody(this.child(operation, 'requestBody'), method);
+        this.readResponses(this.child(operation, 'responses'));
+      }
+      this.readPending();
+    }
+    return this.findings;
+  }
+
+  /** `place[key]`, or what it refers to in this document */
+  private child(place: Place, key: string | number): Place {
+    let found = at(place, key);
+    const passed: object[] = [];
+    while (isReferenceObject(found.value)) {
+      const known = this.ends.get(found.value);
+      const next = known ?? this.target(found.value.$ref);
+      if (next === undefined) break;
+      passed.push(found.value);
+      // One that leads back here stays a reference
+      this.ends.set(found.value, known ?? found);
+      found = next;
+      if (known !== undefined) break;
+    }
+    for (const reference of passed) this.ends.set(reference, found);
+    return found;
+  }
+
+  /** The place in this document that `ref` leads to */
+  private target(ref: string): Place | undefined {
+    return this.follow(ref)?.reduce(at, this.root);
+  }
+
+  /** Whether `value` is an object, read as `role` for the first time */
+  private first(value: unknown, role: Role): value is Record<string, unknown> {
+    return isSpecObject(value) && this.once(value, role);
+  }
+
+  private once(value: object, role: Role): boolean {
+    let seen = this.seen.get(role);
+    if (seen === undefined) this.seen.set(role, (seen = new Set()));
+    if (seen.has(value)) return false;
+    seen.add(value);
+    return true;
+  }
+
+  private report(place: Place, message: string): void {
+    if (this.findings.length > MAX_DIAGNOSTICS) return;
+    const path = pointerOf(place);
+    const text = `${path} ${message}`;
+    if (this.reported.has(text)) return;
+    this.reported.add(text);
+    this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.INVALID_SCHEMA, message, path });
+  }
+
+  private readParameters(owner: Place): void {
+    const list = this.child(owner, 'parameters');
+    if (!Array.isArray(list.value) || !this.once(list.value, 'parameters')) return;
+    for (let index = 0; index < list.value.length; index++) {
+      const parameter = this.child(list, index);
+      if (!this.first(parameter.value, 'parameter')) continue;
+      const schema = at(parameter, 'schema');
+      if (this.swagger) {
+        if (parameter.value['in'] === 'body') this.pending.push(schema);
+        continue;
+      }
+      // As `ParameterResolver` reads it: `content` when there is no schema, and always for a querystring
+      const content = this.child(parameter, 'content');
+      const absent = schema.value === undefined || (schema.value === null && (content.value ?? null) !== null);
+      if (parameter.value['in'] !== 'querystring' && !absent) this.pending.push(schema);
+      else if (this.first(content.value, 'parameter content')) {
+        const read = readParameterContent({ content: content.value });
+        if (read.kind === 'media') this.readMediaTypes(content, read.mediaType);
+      }
+    }
+  }
+
+  private readRequestBody(body: Place, method: string): void {
+    const content = this.child(body, 'content');
+    // Those two methods read a media type chosen in another way (`requestBodyMediaType`)
+    if (this.first(content.value, refusesBody(method) ? 'body of GET or HEAD' : 'body')) {
+      this.readMediaTypes(content, requestBodyMediaType(method, this.resolved(content)));
+    }
+  }
+
+  private readResponses(responses: Place): void {
+    if (!this.first(responses.value, 'responses')) return;
+    for (const status of keysOf(responses)) {
+      if (status !== 'default' && readStatusKey(status) === undefined) continue;
+      const response = this.child(responses, status);
+      if (!this.first(response.value, 'response')) continue;
+      if (this.swagger) {
+        const schema = at(response, 'schema');
+        // The conversion to OpenAPI 3.0 leaves this one out, and so the output is the one of an empty response
+        if (schema.value === null) this.reportValue(schema, 'the response is read as one without a body');
+        else this.pending.push(schema);
+        continue;
+      }
+      const content = this.child(response, 'content');
+      if (!this.first(content.value, 'response content')) continue;
+      this.readMediaTypes(content, responseMediaType(this.resolved(content)));
+      // The stream has a media type of its own (`ResponseBuilder.buildStream`)
+      const streams = keysOf(content).map((mediaType) => at(this.child(content, mediaType), 'itemSchema'));
+      const stream = streams.find(({ value }) => typeof value === 'boolean' || isSpecObject(value));
+      if (stream) this.pending.push(stream);
+    }
+  }
+
+  /** A `content` map with the media types it refers to in place, as generation reads it */
+  private resolved(content: Place): Record<string, unknown> {
+    return Object.fromEntries(keysOf(content).map((mediaType) => [mediaType, this.child(content, mediaType).value]));
+  }
+
+  /** The schema of the media type generation reads, and a `null` one of any other, which is why that is read */
+  private readMediaTypes(content: Place, selected: string | undefined): void {
+    for (const mediaType of keysOf(content)) {
+      const media = this.child(content, mediaType);
+      const schema = at(media, 'schema');
+      if (mediaType !== selected && schema.value !== null) continue;
+      // Only an object remembers that it was read: here the Media Type Object does it for its schema
+      if (!isSpecObject(schema.value) && !this.first(media.value, 'media type')) continue;
+      if (schema.value === null) this.reportValue(schema, 'the media type is read as one without a schema');
+      else this.pending.push(schema);
+    }
+  }
+
+  /** Reads the schemas found, and those they hold, level by level: the shortest way to each is its place */
+  private readPending(): void {
+    for (const place of this.pending) {
+      if (this.findings.length > MAX_DIAGNOSTICS) break;
+      const { value } = place;
+      if (value === undefined || typeof value === 'boolean') continue;
+      if (!isSpecObject(value)) this.reportValue(place, ANY_VALUE);
+      else if (this.first(value, 'schema') && place.depth < MAX_PLACE_DEPTH) this.readSchema(place, value);
+    }
+    this.pending = [];
+  }
+
+  /** `place` holds something that is no schema, and what is made of it */
+  private reportValue(place: Place, consequence: string): void {
+    this.report(place, `A schema must be an object or a boolean, found ${describeValue(place.value)}; ${consequence}`);
+  }
+
+  private readSchema(place: Place, schema: Record<string, unknown>): void {
+    const ref = schema['$ref'];
+    const keywords = Object.keys(schema);
+    if (typeof ref === 'string') {
+      const target = this.target(ref);
+      if (target !== undefined) this.pending.push(target);
+      if (!this.siblings || keywords.every((key) => DESCRIPTIVE_SIBLINGS.has(key))) return;
+    }
+    for (const keyword of keywords) this.readKeyword(at(place, keyword));
+  }
+
+  private readKeyword(place: Place): void {
+    const { key: keyword, value } = place;
+    if (MAP_KEYWORDS.has(keyword)) {
+      for (const name of keysOf(place)) this.pending.push(at(place, name));
+    } else if (LIST_KEYWORDS.has(keyword) || (keyword === 'items' && Array.isArray(value))) {
+      // The Swagger 2.0 conversion leaves a list of `items` out (`SWAGGER_NOT_CONVERTED`)
+      if (!Array.isArray(value) || (this.swagger && keyword === 'items')) return;
+      value.forEach((_, index) => this.pending.push(at(place, index)));
+    } else if (OPEN_KEYWORDS.has(keyword)) {
+      this.pending.push(place);
+    } else if (OMITTED_KEYWORDS.has(keyword)) {
+      if (isSpecObject(value)) this.pending.push(place);
+      else if (value !== undefined && typeof value !== 'boolean') this.reportValue(place, `\`${keyword}\` is left out`);
+    }
+  }
+}

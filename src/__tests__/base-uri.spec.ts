@@ -12,6 +12,7 @@ import {
   fragmentPointerTokens,
   isSameDocument,
   localReferenceReader,
+  referenceFollower,
   parseDocumentUri,
   pointerTargetProblem,
   readSelfField,
@@ -883,5 +884,38 @@ describe('localReferenceReader', () => {
     expect(read).toBe(count);
     // The product of both would be 200 million steps
     expect(elapsed).toBeLessThan(3000);
+  });
+});
+
+describe('referenceFollower', () => {
+  const OWN = 'https://example.com/api/openapi.yaml';
+  const { base } = resolveDocumentBase({}, v('3.0.3'), OWN);
+
+  it('reads a `#` reference as dereferencing does, or decoded', () => {
+    const undecoded = referenceFollower();
+    const decoded = referenceFollower(undefined, true);
+    for (const [ref, as, asDecoded] of [
+      ['#', [], []],
+      ['#/a/b~1c~0d', ['a', 'b/c~d'], ['a', 'b/c~d']],
+      ['#/a%20b', ['a%20b'], ['a b']],
+      ['#//a/', ['a'], ['', 'a', '']],
+      ['#a', ['a'], undefined],
+    ] as const) {
+      expect([ref, undecoded(ref), decoded(ref)]).toEqual([ref, as, asDecoded]);
+    }
+  });
+
+  it.each([false, true])('reads one that names the document decoded, whatever `decoded` is: %p', (decoded) => {
+    const follow = referenceFollower(base, decoded);
+    const tokens = follow(`${OWN}#/a%20b`);
+    expect(tokens).toEqual(['a b']);
+    expect(follow('openapi.yaml#/a')).toEqual(['a']);
+    // Resolved once
+    expect(follow(`${OWN}#/a%20b`)).toBe(tokens);
+  });
+
+  it('does not follow one into another document, or without a URI to tell', () => {
+    expect(referenceFollower(base)('other.yaml#/a')).toBeUndefined();
+    expect(referenceFollower()(`${OWN}#/a`)).toBeUndefined();
   });
 });

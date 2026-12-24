@@ -7927,6 +7927,7 @@ describe('OpenAPI 3.2 parameters and responses (issue #55)', () => {
           ['5', 'query', 'text/plain', false],
         ]);
         expect(diagnostics(generator)).toEqual([
+          ['INVALID_SCHEMA', '/paths/~1a/get/parameters/3/content/application~1json/schema'],
           ['PARAMETER_NAME_NOT_STRING', '/paths/~1a/get/parameters/4/name'],
           ['INVALID_PARAMETER_CONTENT', '/paths/~1a/get/parameters/0'],
           ['INVALID_PARAMETER_CONTENT', '/paths/~1a/get/parameters/1'],

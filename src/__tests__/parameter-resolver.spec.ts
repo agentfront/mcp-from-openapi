@@ -795,6 +795,25 @@ describe('ParameterResolver: boolean schemas', () => {
 // OpenAPI 3.1.1 4.8.14.3 and 3.2.0 4.14.7, "Considerations for File Uploads": "a PNG image as a binary file" is
 // `image/png: {}`, "arbitrary JSON without constraints beyond being syntactically valid" is `application/json: {}`; in
 // 3.0.4 (4.7.14.1) `schema` is not required.
+describe('ParameterResolver: a parameter with an empty schema (issue #123)', () => {
+  it('accepts any value for `schema: null`, and is still text without a schema or with an unusable `content`', () => {
+    const { inputSchema } = resolve({
+      parameters: [
+        { name: 'empty', in: 'query', schema: null },
+        { name: 'absent', in: 'query' },
+        { name: 'number', in: 'query', schema: 7 },
+        { name: 'beside', in: 'query', schema: null, content: {} },
+      ],
+    });
+    expect(inputSchema.properties).toEqual({
+      empty: { 'x-parameter-location': 'query' },
+      absent: { type: 'string', 'x-parameter-location': 'query' },
+      number: { type: 'string', 'x-parameter-location': 'query' },
+      beside: { type: 'string', 'x-parameter-location': 'query' },
+    });
+  });
+});
+
 describe('ParameterResolver: a request body without a schema', () => {
   const bodyOf = (content: unknown, extra: Record<string, unknown> = {}, options = {}) =>
     resolve({ requestBody: { content, ...extra } }, undefined, options);

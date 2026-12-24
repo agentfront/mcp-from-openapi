@@ -73,7 +73,8 @@ import {
   describeContentWithoutSchema,
   isJsonMediaType,
   readParameterContent,
-  selectRequestMediaType,
+  refusesBody,
+  requestBodyMediaType,
   type ParameterAnalysis,
   type ParameterSlot,
   type QuerystringProblem,
@@ -130,6 +131,8 @@ import {
   findSelfReferences,
   fragmentPointerTokens,
   localReferenceReader,
+  referenceFollower,
+  undecodedTokens,
   normalizeEscapes,
   parseDocumentUri,
   pointerTargetProblem,
@@ -143,9 +146,9 @@ import {
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
-import { copyReferenceSites, recordReferenceSite } from './reference-sites';
+import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
+import { schemaFindings } from './schema-findings';
 import { classifyMediaType } from './media-type';
-import { describedMediaTypes, preferredMediaType } from './media-type-schema';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -200,21 +203,6 @@ function matchesMethodFilter(filter: readonly string[], method: string, addition
       ? (additionalInAnyCase ? candidate.toLowerCase() : candidate) === additional
       : toStandardMethod(candidate) === standard,
   );
-}
-
-/** Whether `fetch` refuses a request of this method that has a body. */
-function refusesBody(method: string): boolean {
-  return method === 'get' || method === 'head';
-}
-
-/**
- * The media type of a request body's `content` that a tool reads: the one
- * `selectRequestMediaType` picks of those with a schema
- * (`describedMediaTypes`), and for GET and HEAD the preferred one of all, XML
- * before `application/hal+json` too (see `requestBodyInput`).
- */
-function requestBodyMediaType(method: string, content: Record<string, unknown>): string | undefined {
-  return refusesBody(method) ? preferredMediaType(content) : selectRequestMediaType(describedMediaTypes(content));
 }
 
 /**
@@ -1234,6 +1222,8 @@ export class OpenAPIToolGenerator {
   private readonly operationLayout: OperationLayout;
   /** Validation of the (dereferenced) document: the document never changes after load, so it runs once */
   private validation?: Promise<ValidationResult>;
+  /** Whether the findings on the document's schemas are recorded, with `validate: false` (validation finds them itself) */
+  private schemasRead = false;
   /** Diagnostics in the order first noticed, keyed by `diagnosticKey`; at most `MAX_DIAGNOSTICS` */
   private readonly diagnostics = new Map<string, SpecDiagnostic>();
   /** The keys of the `info` entries of `diagnostics`, in the order recorded: a warning can take the last one's place */
@@ -1362,7 +1352,9 @@ export class OpenAPIToolGenerator {
    *    too long to be used;
    * 2. at the first generation with validation on: the validator's warnings
    *    (`NO_OPERATION_ID`, `NO_SERVERS`, `FEATURE_NEWER_THAN_DECLARED_VERSION`,
-   *    ...). Validation errors never reach it: they throw `ParseError`.
+   *    `INVALID_SCHEMA`, ...; with validation off, at the first generation or
+   *    `lint()`, `INVALID_SCHEMA` alone, since it says what a tool's schema
+   *    leaves out). Validation errors never reach it: they throw `ParseError`.
    *    Validation runs once per generator and is not re-run if the document
    *    returned by `getDocument()` is changed;
    * 2b. for a Swagger 2.0 document, at the first generation or `lint()`
@@ -1622,7 +1614,15 @@ export class OpenAPIToolGenerator {
 
   /** The document in its declared version: dereferenced once that has run, else as loaded. What validation reads. */
   private declaredDocument(): OpenAPIDocument {
-    return this.dereferencedDocument ?? this.document;
+    return this.dereferencedDocument ?? this.loadedDocument();
+  }
+
+  /** The document as loaded, for validation. With `dereference: false` it knows how its references are read */
+  private loadedDocument(): OpenAPIDocument {
+    if (this.options.dereference) return this.document;
+    const document = { ...this.document };
+    recordWrittenDocument(document, this.document, referenceFollower(this.documentBase, true));
+    return document;
   }
 
   /**
@@ -1701,7 +1701,7 @@ export class OpenAPIToolGenerator {
       }
       return validator.validate(this.declaredDocument());
     }
-    return validator.validate(this.document);
+    return validator.validate(this.loadedDocument());
   }
 
   /**
@@ -1955,13 +1955,8 @@ export class OpenAPIToolGenerator {
   ): OpenAPIDocument {
     const cache = new Map<string, unknown>();
     const resolvePointer = (ptr: string): unknown => {
-      const parts = ptr
-        .replace(/^#\/?/, '')
-        .split('/')
-        .filter((p) => p.length > 0)
-        .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
       let cur: unknown = root;
-      for (const p of parts) cur = (cur as Record<string, unknown> | undefined)?.[p];
+      for (const p of undecodedTokens(ptr)) cur = (cur as Record<string, unknown> | undefined)?.[p];
       return cur;
     };
 
@@ -2171,6 +2166,7 @@ export class OpenAPIToolGenerator {
     // refs → `$RefParser` (Node-only file/http resolvers).
     if (!external) {
       this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact);
+      recordWrittenDocument(this.dereferencedDocument, this.document, referenceFollower(this.documentBase));
       return;
     }
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
@@ -2250,6 +2246,10 @@ export class OpenAPIToolGenerator {
         // `valid: false` always comes with at least one error
         throw new ParseError(invalidDocumentMessage(result.errors!), { errors: result.errors });
       }
+    } else if (!this.options.validate && !this.schemasRead) {
+      // Without validation too, a schema that is not read as written is never read so without a trace
+      this.schemasRead = true;
+      for (const diagnostic of schemaFindings(this.declaredDocument())) this.addDiagnostic(diagnostic);
     }
 
     if (this.swagger) this.upgradeOnce();

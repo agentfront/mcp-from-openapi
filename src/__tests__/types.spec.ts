@@ -1016,6 +1016,38 @@ describe('toJsonSchema charges every keyword it copies (issue #50)', () => {
   });
 });
 
+describe('toJsonSchema on a value that is no schema (issue #123)', () => {
+  const convert = (schema: unknown) => toJsonSchema(schema as object);
+
+  it.each([[null], [7], ['text'], [['a', 'list']]])('reads %j as {}, at the root and in a property', (value) => {
+    expect(convert(value)).toEqual({});
+    expect(convert({ type: 'object', properties: { name: value, id: { type: 'string' } } })).toEqual({
+      type: 'object',
+      properties: { name: {}, id: { type: 'string' } },
+    });
+  });
+
+  it('reads null as {} in every map and list of schemas, and as items and additionalProperties', () => {
+    const maps = { properties: { a: null }, patternProperties: { a: null }, $defs: { a: null }, dependentSchemas: { a: null } };
+    expect(convert(maps)).toEqual({ properties: { a: {} }, patternProperties: { a: {} }, $defs: { a: {} }, dependentSchemas: { a: {} } });
+    expect(convert({ allOf: [null], anyOf: [null], prefixItems: [null] })).toEqual({ allOf: [{}], anyOf: [{}], prefixItems: [{}] });
+    expect(convert({ items: null, additionalProperties: null })).toEqual({ items: {}, additionalProperties: {} });
+  });
+
+  it('accepts what the rest of the schema accepts: no `not`, and `anyOf` in place of `oneOf`', () => {
+    // `{ not: {} }` accepts nothing, and beside `{}` every other member of a `oneOf` is a second match
+    expect(convert({ type: 'object', not: null })).toEqual({ type: 'object' });
+    expect(convert({ oneOf: [{ type: 'string' }, null] })).toEqual({ anyOf: [{ type: 'string' }, {}] });
+  });
+
+  it('leaves out the other keywords that hold one schema, and keeps their booleans', () => {
+    expect(convert({ type: 'array', contains: null, unevaluatedItems: 'x', if: 1, then: [], else: false })).toEqual({
+      type: 'array',
+      else: false,
+    });
+  });
+});
+
 describe('toJsonSchema on boolean schemas', () => {
   const NEVER = { not: {} };
 

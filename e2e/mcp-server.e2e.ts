@@ -210,3 +210,49 @@ describe('story: a success without a body beside a described error', () => {
     },
   );
 });
+
+
+describe('story: a mistake in one schema does not take the other tools away', () => {
+  /** The tools of a document with `GET /health` and `GET /pet`, which answers with `schema` */
+  const toolsWith = async (schema: unknown) => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.1.0',
+      info: { title: 'Pets', version: '1' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: {
+        '/health': { get: { operationId: 'health', responses: { '204': { description: 'Up' } } } },
+        '/pet': {
+          get: {
+            operationId: 'getPet',
+            responses: { '200': { description: 'The pet', content: { 'application/json': { schema } } } },
+          },
+        },
+      },
+    });
+    return { tools: await generator.generateTools(), codes: generator.getDiagnostics().map(({ code }) => code) };
+  };
+  /** The names a real client lists */
+  const listed = async (tools: McpOpenAPITool[]): Promise<string[]> => {
+    const pair = await startMcpPair(tools, async () => ({ content: [] }));
+    try {
+      return (await pair.client.listTools()).tools.map(({ name }) => name);
+    } finally {
+      await pair.shutdown();
+    }
+  };
+
+  // What an empty line of YAML (`name:`) makes of a schema
+  it.each([
+    ['a property', { type: 'object', properties: { name: null } }],
+    ['a member of allOf', { type: 'object', allOf: [null] }],
+    ['items', { type: 'object', properties: { tags: { type: 'array', items: null } } }],
+    ['additionalProperties', { type: 'object', additionalProperties: null }],
+    ['not', { type: 'object', not: null }],
+  ])('lists every tool when %s is empty (issue #123)', async (_place, schema) => {
+    const { tools, codes } = await toolsWith(schema);
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(accepts(tools[1].outputSchema, { name: 'Rex', tags: ['good', 1] })).toBe(true);
+    expect(codes).toEqual(['INVALID_SCHEMA']);
+  });
+});

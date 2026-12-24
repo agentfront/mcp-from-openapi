@@ -8,6 +8,7 @@ import {
   type ParameterSlot,
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
+import { schemaFindings } from './schema-findings';
 import {
   LATEST_SPEC_FAMILY,
   SPEC_DIAGNOSTIC_CODES,
@@ -394,6 +395,9 @@ export function duplicateParameterDiagnostic(
  * - Warnings, as generation copes with them: a parameter's `content` that
  *   does not hold exactly one media type (`INVALID_PARAMETER_CONTENT`), and
  *   a parameter list repeating a `name` and `in` (`DUPLICATE_PARAMETER`).
+ * - The schemas the operations use are read too (`schemaFindings`): `null`, or
+ *   anything else that is no schema, where one belongs is an
+ *   `INVALID_SCHEMA` warning, once per place however many operations use it.
  * - `$self` (3.2 and later) must be a string in the form of a URI reference,
  *   without a fragment (`INVALID_SELF`, an error). In a 3.0 or 3.1 document
  *   it is a `FEATURE_NEWER_THAN_DECLARED_VERSION` warning. The rules the
@@ -537,6 +541,9 @@ export class Validator {
         code: 'INVALID_SECURITY_SCHEME',
       });
     }
+
+    // Last, so they never take the place of another warning in a list that is cut
+    warnings.push(...schemaFindings(document).map(toFinding));
 
     return {
       valid: errors.items.length === 0,
@@ -867,7 +874,8 @@ export class Validator {
     errors: FindingList,
   ): void {
     if (location === 'body') {
-      if (!isSpecObject(param['schema'])) {
+      // `schema: null` (an empty `schema:` in YAML) is read as `{}`, with a warning (`schemaFindings`)
+      if (!isSpecObject(param['schema']) && param['schema'] !== null) {
         errors.push({
           message: `Parameter '${name}' (in: body) missing schema: a body parameter is described by a Schema Object`,
           path: `${paramPath}`,
@@ -1044,7 +1052,8 @@ export class Validator {
             code: 'QUERYSTRING_PARAMETER_WITHOUT_CONTENT',
           });
         }
-      } else if (!isPresentSchema(param['schema']) && !param['content']) {
+      } else if (!isPresentSchema(param['schema']) && param['schema'] !== null && !param['content']) {
+        // `schema: null` (an empty `schema:` in YAML) is read as `{}`, with a warning (`schemaFindings`)
         errors.push({
           message: `Parameter '${name}' missing schema or content`,
           path: `${paramPath}`,
