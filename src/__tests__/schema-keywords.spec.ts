@@ -361,8 +361,8 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
   });
 
   it('is read in no more time than its length takes', () => {
-    for (const long of ['1'.repeat(200_000), '{1'.repeat(100_000)])
-      expect(unicodePattern(`\\-{${long}`)).toBe(`-{${long}`.replace(/\{/g, '\\{'));
+    expect(unicodePattern(`\\-{${'1'.repeat(200_000)}`)).toBe(`-\\{${'1'.repeat(200_000)}`);
+    expect(unicodePattern(`\\-${'{1'.repeat(100_000)}`)).toBe(`-${'\\{1'.repeat(100_000)}`);
     expect(unicodePattern(`\\-${'['.repeat(200_000)}`)).toBeUndefined();
     expect(unicodePattern(`[${'[:a'.repeat(100_000)}]x]`)).toBe(`[${'[:a'.repeat(100_000)}]x\\]`);
     expect(unicodePattern(`[\\w-${'\\:'.repeat(100_000)}]`)).toBe(`[\\w\\-${':'.repeat(100_000)}]`);
