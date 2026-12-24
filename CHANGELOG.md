@@ -1,3 +1,16 @@
+## [2.11.2] - 2026-12-24
+
+### Changed
+- A request body whose media type has no `schema` (`image/png: {}`, `application/json: {}`) is one input, `body`, required when the request body is: bytes for a binary type, any value for JSON, an object for a form, a string for text and XML. The tool had no body input before. Next to a parameter called `body` the two inputs are `queryBody` (`pathBody`, `headerBody`) and `bodyBody`. A media type with a schema is used before one without. `GET` and `HEAD` operations are read as before.
+- A success response without a `schema` accepts any value in the output schema, which described only the other responses before. A tool whose only described response was `default` has no `outputSchema` now.
+
+### Fixed
+- The comma that joins a list or an object in a query (`style: form`, `explode: false`) is sent raw, and a comma inside an item is `%2C`: `['a,b', 'c']` is `ids=a%2Cb,c`. It was `ids=a%2Cb%2Cc`, and `ids=a,b,c` with `allowReserved: true`.
+- The brackets in a query name are percent-encoded: `f%5Ba%5D=1`, not `f[a]=1`. This holds for `deepObject` and for names such as `ids[]`.
+- A list in a `multipart/form-data` body without an Encoding Object is one part per item, so files in a list are sent. It was one part with the JSON text of the list. An empty list has no part, and a `null` item is the text `null`.
+- An object in a `multipart/form-data` body without an Encoding Object is a part with `Content-Type: application/json`. The body is then a `Blob` instead of a `FormData`: send `request.headers['content-type']`, which has its boundary.
+- A JSON media type with parameters or a `+json` suffix (`application/json; charset=utf-8`, `application/vnd.api+json`) is chosen before XML, for a request body and for a parameter whose `content` lists several media types. The inputs are those of the JSON type.
+
 ## [2.11.1] - 2026-12-23
 
 ### Added
