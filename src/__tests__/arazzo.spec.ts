@@ -483,6 +483,22 @@ describe('fromArazzo schema node budget', () => {
     expect(onDiagnostic).not.toHaveBeenCalled();
     expect(generator.getDiagnostics().map((d) => d.code)).toEqual(['SCHEMA_DEPTH_REDUCED']);
   });
+
+  it('reports a shared overlay action for each raw source it matches nothing in', async () => {
+    const findings: Array<[string, string | undefined]> = [];
+    await fromArazzo(arazzoWith([simpleWorkflow()]), {
+      sources: sources(),
+      loadOptions: {
+        overlays: {
+          overlay: '1.0.0',
+          actions: [{ target: "$.paths['/pets/{petId}'].get", update: { summary: 'Get a pet' } }],
+        },
+      },
+      onDiagnostic: (diagnostic, source) => findings.push([diagnostic.code, source]),
+    });
+
+    expect(findings).toEqual([['OVERLAY_TARGET_UNMATCHED', 'orders']]);
+  });
 });
 
 describe('fromArazzo input parsing errors', () => {

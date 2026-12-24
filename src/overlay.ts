@@ -310,14 +310,35 @@ function deepMerge(target: Record<string, unknown>, update: Record<string, unkno
 
 /**
  * Apply an OpenAPI Overlay 1.0 document to a spec, returning a NEW document
- * (the input is never mutated). Actions run in order; targets that match
- * nothing are skipped silently, per the Overlay specification.
+ * (the input is never mutated). Actions run in order. An action whose target
+ * matches nothing succeeds and changes nothing, per the Overlay
+ * specification; for overlays given as `LoadOptions.overlays`, the generator
+ * reports each such action in `getDiagnostics()`
+ * (`OVERLAY_TARGET_UNMATCHED`).
  *
  * Update semantics: object targets deep-merge the update, array targets
  * append it, primitive targets are replaced. `remove: true` deletes matched
  * nodes (array elements are spliced, preserving order).
  */
 export function applyOverlay<T extends object>(document: T, overlay: OverlayDocument): T {
+  return applyOverlayActions(document, overlay).document;
+}
+
+/** An overlay action whose target matched nothing when its turn came. */
+export interface UnmatchedAction {
+  /** Its place in the overlay's `actions`, counted from 0 */
+  index: number;
+  target: string;
+}
+
+/**
+ * `applyOverlay`, which also says which actions matched nothing. Internal
+ * (not exported from the package): the generator turns them into diagnostics.
+ */
+export function applyOverlayActions<T extends object>(
+  document: T,
+  overlay: OverlayDocument,
+): { document: T; unmatched: UnmatchedAction[] } {
   if (!overlay || typeof overlay !== 'object' || !Array.isArray(overlay.actions)) {
     throw new OverlayError('Overlay document must have an actions array', {});
   }
@@ -334,6 +355,7 @@ export function applyOverlay<T extends object>(document: T, overlay: OverlayDocu
     );
   }
 
+  const unmatched: UnmatchedAction[] = [];
   for (const [index, action] of overlay.actions.entries()) {
     if (!action || typeof action !== 'object' || typeof action.target !== 'string') {
       throw new OverlayError(`Overlay action #${index} must have a string target`, { index });
@@ -350,6 +372,7 @@ export function applyOverlay<T extends object>(document: T, overlay: OverlayDocu
     for (const segment of segments) {
       matches = dedupeMatches(applySegment(matches, segment));
     }
+    if (matches.length === 0) unmatched.push({ index, target: action.target });
 
     if (action.remove === true) {
       // Group removals by parent: object keys delete directly; each array
@@ -395,5 +418,5 @@ export function applyOverlay<T extends object>(document: T, overlay: OverlayDocu
     }
   }
 
-  return result;
+  return { document: result, unmatched };
 }
