@@ -1399,7 +1399,7 @@ An explicit code beats a range of its own class where the rules say so: always f
 | `2XX`, `4XX`, with `preferredStatusCodes: [404, 200]` | `2` | `'4XX'` |
 | `2XX`, `3XX`, `299`, with `preferredStatusCodes: [201]` | `299` | `299` |
 
-With the default `includeAllResponses: true` every response is a `oneOf` variant, each with its own `x-status-code`: `[200, '2XX']` for the first row (JavaScript lists integer keys first, so explicit codes come before ranges). A streamed response (OpenAPI 3.2 `itemSchema`) is chosen the same way: for `{ '2XX': <stream> }` `metadata.responseStream.statusCode` was `2` and is `'2XX'`, and for `{ 404, '2XX' }`, both streaming, it was `404` and is `'2XX'`.
+With the default `includeAllResponses: true` every response is an `anyOf` variant, each with its own `x-status-code`: `[200, '2XX']` for the first row (JavaScript lists integer keys first, so explicit codes come before ranges). A streamed response (OpenAPI 3.2 `itemSchema`) is chosen the same way: for `{ '2XX': <stream> }` `metadata.responseStream.statusCode` was `2` and is `'2XX'`, and for `{ 404, '2XX' }`, both streaming, it was `404` and is `'2XX'`.
 
 What to check:
 
