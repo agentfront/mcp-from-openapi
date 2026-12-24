@@ -128,10 +128,10 @@ export interface SchemaConversionOptions {
 }
 
 /** Structural keywords whose value is a map of subschemas (besides `properties`). */
-const SCHEMA_MAP_KEYWORDS = ['patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const;
+export const SCHEMA_MAP_KEYWORDS = ['patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const;
 
 /** Single-subschema keywords (besides `items`/`additionalProperties`/`not`); `unevaluated*` may be boolean. */
-const SCHEMA_SINGLE_KEYWORDS = [
+export const SCHEMA_SINGLE_KEYWORDS = [
   'contains',
   'propertyNames',
   'if',

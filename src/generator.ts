@@ -96,6 +96,7 @@ import {
 import { applyClientTarget } from './client-targets';
 import { applyOverlay } from './overlay';
 import { lintDocument, PAGINATION_PARAM, type LintResult } from './lint';
+import { scoreOperations, type GeneratedOperation, type ScoreReport } from './score';
 import {
   Validator,
   duplicateParameterDiagnostic,
@@ -1644,6 +1645,29 @@ export class OpenAPIToolGenerator {
     return lintDocument(this.getDocument());
   }
 
+  /**
+   * Score how well an agent can use the tools this document makes, 0 to 100:
+   * can it find each tool, fill in its inputs, understand its answer and
+   * afford its size? The tools scored are the ones `generateTools(options)`
+   * makes, so pass the options you generate with. Each issue says what it
+   * costs and how to fix it, and `fixes` ranks them by what they gain.
+   *
+   * An invalid document is scored too, with at most 50, as is one with a
+   * tool whose schema is not valid JSON Schema (validation does not look
+   * into schemas). An operation that makes no tool scores 0, with the
+   * reason. Throws only what `lint()` throws for a document that cannot be
+   * read, and the `SchemaError` of `maxTotalSchemaNodes`. Records the
+   * diagnostics `generateTools` records.
+   */
+  async score(options: GenerateOptions = {}): Promise<ScoreReport> {
+    await this.initialize(false);
+    // With `validate: false` the warnings stay out of `getDiagnostics()`, as in generation
+    const validation = this.options.validate
+      ? await this.validateOnce()
+      : await new Validator().validate(this.declaredDocument());
+    return scoreOperations(this.generateOperations(options), validation.errors ?? [], options, this.swagger);
+  }
+
   // NOTE: internal/private-address blocking + IPv4-mapped-IPv6 decoding now live
   // in `ssrf.ts` (`isBlockedHostname` / `isBlockedAddress` / `decodeIpv4MappedIpv6`),
   // shared by the spec-URL fetch (`fromURL`) and the `$ref` resolver below, and
@@ -2227,14 +2251,18 @@ export class OpenAPIToolGenerator {
    */
   async generateTools(options: GenerateOptions = {}): Promise<McpOpenAPITool[]> {
     await this.initialize();
+    return this.generateOperations(options).flatMap(({ tool }) => tool ?? []);
+  }
 
+  /** Every operation the options select, in order, with the tool it makes or the reason it makes none */
+  private generateOperations(options: GenerateOptions): GeneratedOperation[] {
     const document = this.getDocument();
-    const tools: McpOpenAPITool[] = [];
+    const operations: GeneratedOperation[] = [];
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
 
     if (!isSpecObject(document.paths)) {
-      return tools;
+      return operations;
     }
 
     // Deterministic ordering (MCP 2026-07-28 SHOULD): paths sorted by code
@@ -2271,6 +2299,7 @@ export class OpenAPIToolGenerator {
           // The entry found by the walk is built directly: looking it up again
           // per operation would make a large path item quadratic
           let tool = this.buildToolGuarded(pathStr, pathItem, entry, options);
+          const { name } = tool;
           // Resolve tool-name collisions (e.g. duplicate operationIds) with a
           // stable, content-derived suffix — the (method, path) pair is unique
           // per operation, so the suffixed name is deterministic across runs.
@@ -2300,25 +2329,27 @@ export class OpenAPIToolGenerator {
           }
           schemaNodes.charge(tool);
           usedNames.add(tool.name);
-          tools.push(tool);
+          operations.push({ path: pathStr, pathItem, entry, tool, ...(tool.name !== name && { takenName: name }) });
         } catch (error: unknown) {
           if (runFailures.has(error as object)) throw error;
-          // Skipped on purpose: the reason is already a diagnostic
-          if (skippedOperations.has(error as object)) continue;
           /* c8 ignore next */
           const errorMessage = error instanceof Error ? error.message : String(error);
-          console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, errorMessage);
-          this.addDiagnostic({
-            severity: 'warning',
-            code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
-            message: `${operationLabel(method, pathStr)} makes no tool: ${messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH)}`,
-            path: operationPointer(pathStr, entry),
-          });
+          // One skipped on purpose has its reason in a diagnostic already
+          if (!skippedOperations.has(error as object)) {
+            console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, errorMessage);
+            this.addDiagnostic({
+              severity: 'warning',
+              code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
+              message: `${operationLabel(method, pathStr)} makes no tool: ${messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH)}`,
+              path: operationPointer(pathStr, entry),
+            });
+          }
+          operations.push({ path: pathStr, pathItem, entry, reason: messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH) });
         }
       }
     }
 
-    return tools;
+    return operations;
   }
 
   /**

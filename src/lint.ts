@@ -141,7 +141,7 @@ function measureSchema(root: unknown): SchemaShape {
 }
 
 /** Does a schema tree carry an `example`/`examples` keyword anywhere? Cycle-safe, any depth. */
-function schemaHasExample(root: unknown): boolean {
+export function schemaHasExample(root: unknown): boolean {
   const seen = new Set<unknown>();
   const pending: unknown[] = [root];
   while (pending.length > 0) {
@@ -182,8 +182,8 @@ interface ParameterSummary {
 /** At most this many names are listed in a message */
 const LISTED_NAMES = 10;
 
-/** `names` for a message, at most `LISTED_NAMES` of them: `a, b, c and 7 more` */
-function listNames(names: string[]): string {
+/** `names` for a message, at most `LISTED_NAMES` of them: `a, b, c and 7 more`. Internal. */
+export function listNames(names: string[]): string {
   const listed = names
     .slice(0, LISTED_NAMES)
     .map((name) => messageText(name))

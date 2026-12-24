@@ -35,6 +35,7 @@ async generateTool(path: string, method: string, options?: GenerateOptions): Pro
 getDocument(): OpenAPIDocument
 async validate(): Promise<ValidationResult>
 async lint(): Promise<LintResult>
+async score(options?: GenerateOptions): Promise<ScoreReport>
 getDiagnostics(): SpecDiagnostic[]
 getSpecVersion(): SpecVersionInfo
 ```
@@ -60,6 +61,8 @@ interface SpecDiagnostic {
 **`getSpecVersion()`** returns the declared version as `detectSpecVersion` reads it (after overlays), as a copy. `status` says whether the version can be processed and `family` which rules apply. A Swagger 2.0 document reports `{ status: 'supported', field: 'swagger', family: '2.0' }`, before and after its conversion.
 
 **`lint()`** lints the overlay-patched, dereferenced document for agent-readiness (see [Curation](./curation.md#lint)); validation never gates it. A Swagger 2.0 document is converted first and its OpenAPI 3.0 form is linted, so the findings are those of its tools; loaded with `dereference: false` it throws the `ParseError` of `DEREFERENCE_REQUIRED`.
+
+**`score(options)`** rates how well an agent can use the tools `generateTools(options)` makes, from 0 to 100, with what each issue costs and how to fix it (see [Score](./score.md)). Validation never gates it: an invalid document is scored too, with at most 50, and an operation that makes no tool counts as 0. It records the diagnostics `generateTools(options)` records and throws what `lint()` throws.
 
 **`getDocument()`** returns the generator's own document (not a copy): as loaded after overlays, dereferenced once generation, `lint()` or `validate()` (for a document that references other documents) has run, and, for a Swagger 2.0 document, the OpenAPI 3.0.3 conversion once generation or `lint()` has run. See [The three states of `getDocument()`](./openapi-versions.md#the-three-states-of-getdocument).
 
@@ -354,6 +357,26 @@ Agent-readiness lint with severity-ranked findings and fix hints; `generator.lin
 
 ```typescript
 lintDocument(document: object): LintResult
+```
+
+### SCORE_WEIGHTS / SCORE_RUBRIC_VERSION
+
+The points of each category of [`generator.score()`](./score.md) (`{ discovery: 30, inputs: 30, outputs: 25, size: 15 }`) and the version of its rules. Types: `ScoreReport`, `ToolScore`, `ScoreIssue`, `ScoreFix`, `ScoreCategory` (`'discovery' | 'inputs' | 'outputs' | 'size'`), `ScoreGrade` (`'A' | 'B' | 'C' | 'D' | 'F'`).
+
+```typescript
+interface ScoreReport {
+  rubricVersion: number;
+  score: number; // 0 to 100
+  grade: ScoreGrade;
+  valid: boolean; // the document passes validation
+  categories: Record<ScoreCategory, number>; // 0 to 100 each
+  toolCount: number;
+  tokens: number; // of names, descriptions and input schemas
+  outputSchemaTokens: number;
+  issues: ScoreIssue[]; // about the whole document
+  fixes: ScoreFix[]; // { code, tools, gain, hint }, what to fix first
+  tools: ToolScore[]; // one per operation the options select
+}
 ```
 
 ### toSdkTool

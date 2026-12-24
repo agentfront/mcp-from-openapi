@@ -89,6 +89,10 @@ export type { OverlayDocument, OverlayAction } from './overlay';
 export { lintDocument } from './lint';
 export type { LintResult, LintFinding, LintSeverity } from './lint';
 
+// Agent-readiness score (`generator.score()`)
+export { SCORE_RUBRIC_VERSION, SCORE_WEIGHTS } from './score';
+export type { ScoreReport, ToolScore, ScoreIssue, ScoreFix, ScoreCategory, ScoreGrade } from './score';
+
 // Error exports
 export { OpenAPIToolError, LoadError, SsrfError, ParseError, ValidationError, GenerationError, SchemaError, RequestBuildError, OverlayError, ArazzoError } from './errors';
 

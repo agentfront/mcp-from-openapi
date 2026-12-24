@@ -1,0 +1,42 @@
+# Score: can an agent use this API?
+
+A script that scores a spec from the command line: how well an agent can use its tools, what to fix first, and which tools need it most. With a minimum it exits with 1 below it, so a CI job can keep a spec from getting worse.
+
+## What it demonstrates
+
+- `generator.score()` — 0 to 100 points for the tools a spec makes, with a grade and four categories
+- `report.fixes` — each kind of issue once, ranked by what the score gains when it is fixed everywhere
+- `report.tools` — every operation with its score, its issues and the JSON Pointer that says where to fix them
+
+## Run it
+
+```bash
+yarn build
+node examples/score/example.mjs ./openapi.yaml
+node examples/score/example.mjs https://petstore3.swagger.io/api/v3/openapi.json 80   # exits with 1 below 80
+```
+
+```text
+87 of 100, grade B: 19 tool(s), about 2343 tokens
+  discovery  96
+  inputs     85
+  outputs    71
+  size       100
+
+What to fix first:
+  +5 missing-error-schema, 19 tool(s)
+    Write one error schema that lists its properties, and use it in every error response.
+  ...
+
+The tools that need it most:
+  75 deletePet, DELETE /pet/{petId} (/paths/~1pet~1{petId}/delete)
+    -10 The agent has to fill in a credential itself: api_key.
+    -5 The description has only 14 characters: 'Deletes a pet.'.
+  ...
+```
+
+In your own project the script works as it is, with `mcp-from-openapi` installed. It is plain JavaScript, so that Node runs it without a build step.
+
+[example.e2e.ts](./example.e2e.ts) runs it on two of the [vendored real specs](https://github.com/agentfront/mcp-from-openapi/tree/main/e2e/fixtures), as part of `yarn build && yarn test:e2e`.
+
+Related docs: [Score](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/score.md) · [Curation](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/curation.md)
