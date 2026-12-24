@@ -1,5 +1,7 @@
 /** Runs the example as its README does: from the command line, with the built package. */
 import { spawnSync } from 'child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { fixturePath } from '../../e2e/helpers/fixtures';
 
@@ -13,13 +15,14 @@ describe('example: score', () => {
     expect(status).toBe(0);
     expect(stdout).toContain('87 of 100, grade B: 19 tool(s), about 2343 tokens\n  discovery  96\n');
     expect(stdout).toContain('What to fix first:\n  +5 missing-error-schema, 19 tool(s)\n');
-    expect(stdout).toContain('  75 deletePet, DELETE /pet/{petId} (/paths/~1pet~1{petId}/delete)\n    -10 The agent has to fill in a credential itself: api_key.\n');
+    expect(stdout).toContain('  75 deletePet (/paths/~1pet~1{petId}/delete)\n    -10 The agent has to fill in a credential itself: api_key.\n');
   });
 
   it('says first what concerns the whole API', () => {
     const { stdout } = run(fixturePath('github-trimmed-3.0.json'));
 
     expect(stdout).toContain('78 tool(s) take about');
+    expect(stdout).toContain('Load only the tools a task needs');
     expect(stdout.indexOf('Load only the tools a task needs')).toBeLessThan(stdout.indexOf('What to fix first:'));
   });
 
@@ -35,9 +38,28 @@ describe('example: score', () => {
     expect(run('http://127.0.0.1/openapi.json').stderr).toContain('Host "127.0.0.1" maps to a blocked internal address');
   });
 
-  it('says how it is used when the spec is missing or the minimum is no number', () => {
-    const usage = { status: 2, stderr: 'Usage: node example.mjs <file or URL> [minimum score]\n' };
+  it('says how it is used when the spec is missing or the minimum is no score', () => {
+    const usage = { status: 2, stderr: 'Usage: node example.mjs <file or URL> [minimum score, 0 to 100]\n' };
     expect(run()).toMatchObject(usage);
-    expect(run(fixturePath('petstore-3.0.yaml'), '9O')).toMatchObject(usage);
+    for (const minimum of ['', ' ', '9O', '-1', '101', '-Infinity']) {
+      expect(run(fixturePath('petstore-3.0.yaml'), minimum)).toMatchObject(usage);
+    }
+  });
+
+  it('prints nothing of a spec that a terminal or a CI log would obey', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'score-example-'));
+    try {
+      const evil = '\u001b[2J\u009b2J\n::error::pwned\n';
+      const operation = { operationId: evil, summary: evil, parameters: [{ name: evil, in: 'query', schema: {} }], responses: {} };
+      const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 } } } };
+      writeFileSync(join(folder, 'openapi.json'), JSON.stringify(spec));
+
+      const { status, stdout, stderr } = run(join(folder, 'openapi.json'));
+      expect(status).toBe(0);
+      expect(stdout).toContain('The tools that need it most:');
+      expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::/m);
+    } finally {
+      rmSync(folder, { recursive: true });
+    }
   });
 });

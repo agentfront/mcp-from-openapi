@@ -29,7 +29,7 @@ What to fix first:
   ...
 
 The tools that need it most:
-  75 deletePet, DELETE /pet/{petId} (/paths/~1pet~1{petId}/delete)
+  75 deletePet (/paths/~1pet~1{petId}/delete)
     -10 The agent has to fill in a credential itself: api_key.
     -5 The description has only 14 characters: 'Deletes a pet.'.
   ...
