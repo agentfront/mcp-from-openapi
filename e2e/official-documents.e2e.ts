@@ -628,6 +628,8 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   'REQUIRED_INPUT_ACCEPTS_NOTHING',
   // the tool is made, with a schema cut shallower than maxSchemaDepth: at that depth it exceeds maxSchemaNodes
   'SCHEMA_DEPTH_REDUCED',
+  // the tool is made, without examples that take too long to clean of readOnly or writeOnly values
+  'EXAMPLES_OMITTED',
   // the tool is made, but a call with some values cannot be built: a JSON cookie value that holds `"` or `,`, an API key
   // in the query string next to a whole query string that is not form-encoded
   'COOKIE_CONTENT_NOT_SENDABLE',

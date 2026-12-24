@@ -1061,3 +1061,67 @@ describe('resolveSchemaLimits', () => {
     expect(resolveSchemaLimits({ maxSchemaNodes: -4 }).maxNodes).toBe(1);
   });
 });
+
+describe('omitMarkedProperties: the examples of a schema', () => {
+  const omit = (schema: object, keyword: 'readOnly' | 'writeOnly' = 'readOnly') =>
+    SchemaBuilder.omitMarkedProperties(schema as any, keyword) as any;
+  const id = { type: 'integer', readOnly: true };
+  const secret = { type: 'string', writeOnly: true };
+  const pet = { type: 'object', properties: { id, secret, name: { type: 'string' } } };
+  const value = { id: 1, secret: 's', name: 'Rex' };
+
+  it('show no property that is left out, at every depth they are written at', () => {
+    const schema = {
+      type: 'object',
+      properties: { pet: { ...pet, examples: [value, 'text', null] } },
+      examples: [{ pet: value, extra: value }],
+    };
+    expect(omit(schema)).toMatchObject({
+      properties: { pet: { examples: [{ secret: 's', name: 'Rex' }, 'text', null] } },
+      // Nothing says what `extra` is
+      examples: [{ pet: { secret: 's', name: 'Rex' }, extra: value }],
+    });
+    expect(omit(schema, 'writeOnly').examples).toEqual([{ pet: { id: 1, name: 'Rex' }, extra: value }]);
+    // The schema it is given is not changed
+    expect(schema.examples[0].pet).toBe(value);
+  });
+
+  it.each([
+    ['the items of a list', { type: 'array', items: pet }, [value], [{ name: 'Rex' }]],
+    ['the items of a tuple', { type: 'array', prefixItems: [{}, pet] }, [1, value], [1, { name: 'Rex' }]],
+    ['the values of a map', { type: 'object', additionalProperties: pet }, { a: value }, { a: { name: 'Rex' } }],
+    ['a member of allOf', { allOf: [{ type: 'object' }, pet] }, value, { name: 'Rex' }],
+    ['a variant of anyOf', { anyOf: [{ type: 'string' }, pet] }, value, { name: 'Rex' }],
+    ['a variant of oneOf, in a list', { type: 'array', items: { oneOf: [true, pet] } }, [value], [{ name: 'Rex' }]],
+    ['two variants, one without the marks', { anyOf: [pet, { properties: { id: {}, secret: {} } }] }, value, value],
+  ])('reads %s', (_label, schema: object, example, expected) => {
+    expect(omit(omit({ ...schema, examples: [example] }), 'writeOnly').examples).toEqual([expected]);
+  });
+
+  it('keep an own __proto__ key and stay as they are without a marked property', () => {
+    const example = JSON.parse('{"id":1,"__proto__":{"id":2}}');
+    const [kept] = omit({ ...pet, examples: [example] }).examples;
+    expect(JSON.stringify(kept)).toBe('{"__proto__":{"id":2}}');
+
+    const plain = { type: 'object', properties: { name: {} }, examples: [value] };
+    expect(omit(plain)).toBe(plain);
+  });
+
+  it('are left out when they take too long to read, and only they', () => {
+    // Every order of `a` and `b` leads to other schemas (see marked-values.spec.ts)
+    const states: any[] = Array.from({ length: 40 }, () => ({ type: 'object', properties: { id } }));
+    states.forEach((state, index) => {
+      const next = states[index + 1] ?? {};
+      state.properties.b = index === 0 ? state : next;
+      state.properties.a = index === 0 ? { allOf: [state, next] } : next;
+    });
+    const loop: any = { id: 1 };
+    loop.a = loop.b = loop;
+
+    const schema = { ...pet, properties: { ...pet.properties, state: { ...states[0], examples: [loop] } }, examples: [value] };
+    const omitted = omit(schema);
+    expect(omitted.examples).toEqual([{ secret: 's', name: 'Rex' }]);
+    expect(omitted.properties.state).not.toHaveProperty('examples');
+    expect(Object.keys(omitted.properties.state.properties)).toEqual(['b', 'a']);
+  });
+});

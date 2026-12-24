@@ -85,6 +85,8 @@ await generator.generateTools({
 });
 ```
 
+`descriptionStrategy` says what the description of a tool is made of: `summaryOnly` (the default) and `descriptionOnly` take one of the two and fall back to the other, `combined` takes both, and `full` adds `Operation: <operationId>` and `METHOD path`. When the properties of the request body are separate inputs, `full` also adds the description of the body (`Request body: ...`), which no input can carry. When the body is one `body` input, its description is on that input, whatever the strategy.
+
 ## Response hints
 
 `tool.metadata.responseHints` flags the tools that need paging or truncation _before_ the first oversized response (Claude Code caps tool results at 25K tokens):

@@ -2,6 +2,7 @@ import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 import { SchemaError } from './errors';
 import { chargeBudget, copyJsonValue, mapSlots, MAX_VALUE_DEPTH, type CopyBudget } from './json-copy';
+import { MCP_HEADER_KEYWORD } from './mcp-header';
 import { setOwnProperty } from 'openapi-spec';
 
 /**
@@ -552,7 +553,9 @@ export function requireAllProperties(schema: JsonSchema): JsonSchema {
       };
       const type = prop['type'];
       if (typeof type === 'string' && type !== 'null') {
-        setOwnProperty(rewritten, name, withNullEnum({ ...prop, type: [type, 'null'] }));
+        // An MCP client refuses a tool that declares a header for an input of more than one type
+        const { [MCP_HEADER_KEYWORD]: _header, ...rest } = prop;
+        setOwnProperty(rewritten, name, withNullEnum({ ...rest, type: [type, 'null'] }));
       } else if (Array.isArray(type) && !type.includes('null')) {
         setOwnProperty(rewritten, name, withNullEnum({ ...prop, type: [...type, 'null'] }));
       } else {

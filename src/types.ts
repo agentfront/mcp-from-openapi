@@ -1608,7 +1608,11 @@ export const DEFAULT_MAX_REFERENCED_BYTES = 100 * 1024 * 1024;
  */
 export interface LoadOptions {
   /**
-   * Whether to dereference $refs in schemas
+   * Whether to dereference the document. With `false`, schemas keep their
+   * `$ref`s and nothing is fetched; a parameter, request body, response or
+   * security scheme that is a reference is still read when it stays inside
+   * the document, and otherwise reported (`UNRESOLVED_REFERENCE`,
+   * `UNRESOLVED_SECURITY_SCHEME`). A Swagger 2.0 document needs `true`.
    * @default true
    */
   dereference?: boolean;
@@ -1851,7 +1855,9 @@ export interface GenerateOptions {
    * - `summaryOnly` (default): summary, else description, else `METHOD path`
    * - `descriptionOnly`: description, else summary, else `METHOD path`
    * - `combined`: summary + blank line + description (whichever exist)
-   * - `full`: summary, description, `Operation: <id>`, and `METHOD path`
+   * - `full`: summary, description, `Request body: <its description>` when the
+   *   body's properties are separate inputs (else it is on the `body` input),
+   *   `Operation: <id>`, and `METHOD path`
    * An `x-mcp`-family description override always wins over the strategy.
    * @default 'summaryOnly'
    */
@@ -1892,7 +1898,9 @@ export interface GenerateOptions {
    * Include OpenAPI parameter-level and media-type-level `example`/`examples`
    * values in generated schemas (as JSON Schema `examples` arrays). These
    * override schema-level examples where present. Schema-level `example`
-   * keywords are always normalized to `examples` regardless of this option.
+   * keywords are always normalized to `examples` regardless of this option;
+   * those of an object body's schema and its `allOf` members are split over
+   * the inputs its properties become.
    * @default false
    */
   includeExamples?: boolean;
@@ -2230,6 +2238,14 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * generating the tool fails with a `SchemaError`.
    */
   SCHEMA_DEPTH_REDUCED: 'SCHEMA_DEPTH_REDUCED',
+  /**
+   * Examples of a tool's input, output or stream item schema are left out.
+   * One must not show a value its schema marks `readOnly` (an input) or
+   * `writeOnly` (an output), and here the examples and the schemas repeat or
+   * contain each other so much that finding these values takes more steps
+   * than `maxSchemaNodes` allows. The tool is still made.
+   */
+  EXAMPLES_OMITTED: 'EXAMPLES_OMITTED',
   /**
    * Every Security Requirement of an operation was dropped, so no way to
    * authenticate is known: the operation makes no tool.
