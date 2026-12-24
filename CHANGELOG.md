@@ -1,10 +1,25 @@
-## [2.11.3] - 2026-12-24
+## [2.11.3] - 2026-12-25
+
+### Added
+- Diagnostic codes, all warnings: `INVALID_SCHEMA` (a keyword with a value a schema validator refuses, left out of the tool), `UNRESOLVED_REFERENCE` (a `$ref` within the document that finds nothing), `OVERLAY_TARGET_UNMATCHED` (an overlay action whose target matches nothing) and `EXAMPLES_OMITTED` (examples left out because finding their `readOnly` or `writeOnly` values takes too many steps).
+
+### Changed
+- A path value that is `..;v=1`, or that has another dot segment before a `;`, is refused like `..`. So is one that starts with a `;`, except in matrix style.
+- `x-mcp-header` is set only where the MCP specification allows it: for a header of the type `string`, `integer` or `boolean` that takes no credential. `mapper.key` has the header's name in every case.
+- An optional request body that accepts only `{}` is no input any more.
+- `metadata.responseHints` describes the success responses only, with and without a target. It and `lint()` know more names of paging parameters, such as `pageToken`, `$top` and `page[size]`, and `lint()` warns `unpaginated-list` only where a list is returned.
+- Examples of a schema reach the inputs. They count against an explicit `maxTotalSchemaNodes`. An example shows no `readOnly` value in an input and no `writeOnly` value in an output.
+- With `dereference: false`, an operation makes no tool when its body, a parameter or its only security scheme is a reference that cannot be read. `getDiagnostics()` names it.
+- With `dereference: true`, the default, the schemas of a tool have no `$id`, `$anchor`, `$dynamicAnchor` and `$schema`, unless a reference left in them needs the name.
 
 ### Fixed
-- Errors in schemas no longer block tool creation or cause tool list omissions.
-- Diagnoses unmatched overlay actions and ensures structured content in SDK examples.
-- Considers only success responses in schemas for precise output generation.
-- Aligns tool inputs with document descriptions.
+- The `description` of a request body reaches the tool, and an example of a JSON object body reaches the inputs of its properties.
+- With `dereference: false`, parameters, bodies, responses and security schemes from `components` are read. A `$ref` parameter was an input named `undefined`, and a `$ref` body was lost.
+- With a client target, a tool whose success has no body has no output schema. It had the schema of its error.
+- A mistake in a schema (`type: int`, `enum: []`) costs its keyword, not the tool or the whole tool list. An empty schema (`name:` in YAML) accepts any value, and a `summary` or `description` that is not text is read as absent. `validate()` and `getDiagnostics()` name each mistake and its place.
+- A component with an `$id` or `$anchor` can be used twice in one tool, and a `$ref` to an `$anchor`, or within a schema with its own `$id`, finds its schema (OpenAPI 3.1 and 3.2). The input was an empty schema.
+- A body whose `properties` is a list is one input, `body`. It was the inputs `0`, `1` and so on.
+- The SDK example in the README returns `structuredContent` and marks a failed call with `isError`.
 
 ## [2.11.2] - 2026-12-24
 
