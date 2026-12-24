@@ -14,7 +14,10 @@ import {
   readParameterContent,
   selectRequestMediaType,
 } from '../parameter-resolver';
+import Ajv2020 from 'ajv/dist/2020';
 import { GenerationError } from '../errors';
+import { OpenAPIToolGenerator } from '../generator';
+import { buildHttpRequest } from '../request-builder';
 
 const resolve = (operation: Record<string, unknown>, pathParameters?: unknown[], options = {}) =>
   new ParameterResolver(undefined, options).resolve(operation, pathParameters as any);
@@ -795,6 +798,25 @@ describe('ParameterResolver: boolean schemas', () => {
 // OpenAPI 3.1.1 4.8.14.3 and 3.2.0 4.14.7, "Considerations for File Uploads": "a PNG image as a binary file" is
 // `image/png: {}`, "arbitrary JSON without constraints beyond being syntactically valid" is `application/json: {}`; in
 // 3.0.4 (4.7.14.1) `schema` is not required.
+describe('ParameterResolver: a parameter with an empty schema (issue #123)', () => {
+  it('accepts any value for `schema: null`, and is still text without a schema or with an unusable `content`', () => {
+    const { inputSchema } = resolve({
+      parameters: [
+        { name: 'empty', in: 'query', schema: null },
+        { name: 'absent', in: 'query' },
+        { name: 'number', in: 'query', schema: 7 },
+        { name: 'beside', in: 'query', schema: null, content: {} },
+      ],
+    });
+    expect(inputSchema.properties).toEqual({
+      empty: { 'x-parameter-location': 'query' },
+      absent: { type: 'string', 'x-parameter-location': 'query' },
+      number: { type: 'string', 'x-parameter-location': 'query' },
+      beside: { type: 'string', 'x-parameter-location': 'query' },
+    });
+  });
+});
+
 describe('ParameterResolver: a request body without a schema', () => {
   const bodyOf = (content: unknown, extra: Record<string, unknown> = {}, options = {}) =>
     resolve({ requestBody: { content, ...extra } }, undefined, options);
@@ -883,6 +905,124 @@ describe('ParameterResolver: a request body without a schema', () => {
   it('reads a media type without a value (YAML `application/json:`) and an itemSchema of null as no schema', () => {
     expect(inputOf({ 'application/json': null })).toEqual({ body: { 'x-parameter-location': 'body' } });
     expect(inputOf({ 'text/plain': { itemSchema: null } })).toEqual({ body: { type: 'string', 'x-parameter-location': 'body' } });
+  });
+});
+
+/** A keyword with a wrong value is left out of the schema, but a request is made as the document's keywords say */
+describe('ParameterResolver: a body whose schema holds a mistake (issue #115)', () => {
+  const name = { type: 'string' };
+  const inputs = (schema: object, contentType = 'application/json') =>
+    resolve({ requestBody: { required: true, content: { [contentType]: { schema } } } });
+
+  it.each([
+    { patternProperties: { '(?i)^x-': name }, additionalProperties: false },
+    { patternProperties: 5, additionalProperties: false },
+    { patternProperties: { '(?i)^x-': name } },
+    { oneOf: { type: 'object' } },
+    { anyOf: [] },
+    { if: 5, then: { required: ['tag'] } },
+    { minProperties: '1' },
+    { dependentRequired: { name: 'tag' } },
+    { propertyNames: 'x' },
+    { unevaluatedProperties: 'false' },
+    // Here the mistake is below the keyword that goes
+    { not: { type: 'int' } },
+    { not: { properties: { tag: { anyOf: [null] } } } },
+    { allOf: [{ type: 'object', not: { required: true } }] },
+  ])('is still one input with %j', async (keywords) => {
+    for (const contentType of ['application/json', 'application/x-www-form-urlencoded', 'multipart/form-data']) {
+      const { mapper } = inputs({ type: 'object', properties: { name }, ...keywords }, contentType);
+      expect(mapper).toMatchObject([{ inputKey: 'body', wholeBody: true }]);
+    }
+  });
+
+  it('is sent with the properties the document does not name', async () => {
+    const schema = {
+      type: 'object',
+      properties: { name },
+      patternProperties: { '(?i)^x-': name },
+      additionalProperties: false,
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.1.0',
+      info: { title: 'Pets', version: '1' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: {
+        '/pets': {
+          post: {
+            operationId: 'add',
+            requestBody: { required: true, content: { 'application/json': { schema } } },
+            responses: { 204: { description: 'Done' } },
+          },
+        },
+      },
+    });
+    const [tool] = await generator.generateTools();
+    const body = { name: 'Rex', 'x-tag': 'good' };
+
+    expect(new Ajv2020({ strict: false }).validate(tool.inputSchema, { body })).toBe(true);
+    expect((await buildHttpRequest(tool, { body })).body).toBe(JSON.stringify(body));
+  });
+
+  it.each([
+    { type: 'int' },
+    { required: true },
+    { properties: { name: { type: 'String' } } },
+    { additionalProperties: false, minLength: '1' },
+    { allOf: [{ properties: { tag: { type: 'int' } } }] },
+    // A nullable body without a `type` is one input: this one has a `type`, though a wrong one
+    { type: 'Object', nullable: true },
+    { type: '', nullable: true },
+    { type: null, 'x-nullable': true },
+    { type: undefined, nullable: 1, 'x-nullable': true },
+  ])('is split into inputs as before with %j', (keywords) => {
+    const { mapper } = inputs({ type: 'object', properties: { name }, ...keywords });
+    expect(mapper.map(({ inputKey, wholeBody }) => [inputKey, wholeBody])).toContainEqual(['name', undefined]);
+  });
+
+  // A cycle takes these keywords away, with a mistake beside them or without
+  it.each([
+    [{ pattern: 'a\\-b' }, 'not'],
+    [{ title: 5 }, 'not'],
+    [{ unevaluatedProperties: 'false' }, 'allOf'],
+  ])('is split into inputs with %j, where a cycle below its `%s` decides', (keywords, keyword) => {
+    const node: Record<string, unknown> = { type: 'object', properties: {} };
+    (node['properties'] as Record<string, unknown>)['next'] = node;
+    const { mapper } = inputs({ properties: { name }, ...keywords, [keyword]: keyword === 'allOf' ? [node] : node });
+    expect(mapper[0].wholeBody).toBeUndefined();
+    expect(mapper.map(({ inputKey }) => inputKey)).toContain('name');
+  });
+
+  it('does not make a file of a part', () => {
+    const properties = {
+      profile: { type: 'Object', contentMediaType: 'application/json' },
+      photo: { contentMediaType: 'image/png', contentEncoding: 5 },
+      file: { contentMediaType: 'image/png', title: 5 },
+      raw: { type: 'file', required: true },
+      either: { type: ['file', 'nul'] },
+    };
+    const { mapper } = inputs({ type: 'object', properties }, 'multipart/form-data');
+    expect(mapper.map(({ inputKey, serialization }) => [inputKey, serialization?.binary])).toEqual([
+      ['profile', undefined],
+      ['photo', undefined],
+      ['file', true],
+      ['raw', true],
+      ['either', true],
+    ]);
+  });
+
+  it('reads a property that two members define as the document wrote both', () => {
+    const upload = { type: 'string', format: 'binary' };
+    const parts = (first: object, second: object) =>
+      inputs({ allOf: [{ properties: { part: first } }, { properties: { part: second } }] }, 'multipart/form-data');
+
+    // With one `type` each says another thing, so the part is no file
+    expect(parts(upload, { type: 'String' }).mapper[0].serialization?.binary).toBeUndefined();
+    expect(parts({ contentMediaType: 'image/png' }, { type: 'String' }).mapper[0].serialization?.binary).toBeUndefined();
+    expect(parts(upload, { title: 5 }).mapper[0].serialization?.binary).toBe(true);
+    // The last `readOnly` counts, and only `true` keeps the property out of a request
+    expect(parts({ readOnly: true }, { readOnly: 1 }).mapper[0].inputKey).toBe('part');
+    expect(parts({ readOnly: 1 }, { readOnly: true }).mapper[0].inputKey).toBe('body');
   });
 });
 
@@ -1018,7 +1158,8 @@ describe('ParameterResolver: examples of a body whose properties are the inputs'
     expect(examplesOf({ schema: whole, example: { a: 'b' } }, { includeExamples: true })).toEqual({
       body: [{ a: 'b' }],
     });
-    expect(examplesOf({ schema: { type: 'array', items: {}, examples: 'no list' } })).toEqual({ body: 'no list' });
+    // `examples` is a list in JSON Schema: another value is left out, as any keyword with a mistake
+    expect(examplesOf({ schema: { type: 'array', items: {}, examples: 'no list' } })).toEqual({ body: undefined });
   });
 
   it('splits no example of a schema with more than 1,000 values, which would use up the nodes of the tool', () => {

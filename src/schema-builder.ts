@@ -529,6 +529,7 @@ export class SchemaBuilder {
     '$defs',
     'definitions',
     'dependentSchemas',
+    'dependencies',
   ] as const;
 
   /** Keys whose value is a single schema (or, for `items`, a tuple array) */
@@ -593,7 +594,9 @@ export class SchemaBuilder {
       let stripped = false;
       for (const key of Object.keys(copyRecord)) {
         const value = copyRecord[key];
-        if (!kinds.has(key) || !isObject(value)) continue;
+        // `dependencies` holds schemas, lists of property names, or both: only schemas are cut
+        const namesOnly = key === 'dependencies' && isObject(value) && Object.values(value).every(Array.isArray);
+        if (!kinds.has(key) || !isObject(value) || namesOnly) continue;
         delete copyRecord[key];
         stripped = true;
         opened ||= !DEFINITION_KEYWORDS.has(key) && (kinds.get(key) === 'schema' || Object.keys(value).length > 0);

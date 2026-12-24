@@ -266,7 +266,7 @@ The reference becomes a local one before dereferencing, and it is held to this:
 - **The pointer may not pass through another `$ref`.** `#/components/schemas/Alias/properties`, where `Alias` is `{ "$ref": "#/components/schemas/Pet" }`, is refused with the same rule (`its pointer goes through another $ref (at "#/components/schemas/Alias"), which is not followed`): the two dereferencers the library uses would not agree on it.
 - **Keywords next to the `$ref` are dropped**, as for any `#/...` reference (the siblings were kept when the document was fetched again). In a document declaring 3.1 or later, the constraints beside a schema's `$ref` apply instead ([`$ref` beside other keywords](./openapi-versions.md#ref-beside-other-keywords)).
 
-An ordinary local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded, and one that leads nowhere becomes `{}` without an error. Only a reference that names the document by URI is checked.
+An ordinary local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded, and one that leads nowhere becomes `{}`, with a warning (`UNRESOLVED_REFERENCE`) and no error. Only a reference that names the document by URI is checked.
 
 The limits:
 

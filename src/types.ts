@@ -26,8 +26,9 @@ import type {
   SchemaOrBoolean,
   StandardMethod,
 } from 'openapi-spec';
-import { SPEC_DIAGNOSTIC_CODES, setOwnProperty } from 'openapi-spec';
+import { SPEC_DIAGNOSTIC_CODES, isSpecObject, setOwnProperty } from 'openapi-spec';
 import { SchemaError } from './errors';
+import { readKeywords, rememberLost } from './schema-keywords';
 import { isExtensionKey, referenceAt } from './reference-sites';
 
 /**
@@ -128,10 +129,17 @@ export interface SchemaConversionOptions {
 }
 
 /** Structural keywords whose value is a map of subschemas (besides `properties`). */
-const SCHEMA_MAP_KEYWORDS = ['patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const;
+export const SCHEMA_MAP_KEYWORDS = [
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  // Of older drafts, and validators still read it. An entry can also be a list of property names, which is no schema
+  'dependencies',
+] as const;
 
 /** Single-subschema keywords (besides `items`/`additionalProperties`/`not`); `unevaluated*` may be boolean. */
-const SCHEMA_SINGLE_KEYWORDS = [
+export const SCHEMA_SINGLE_KEYWORDS = [
   'contains',
   'propertyNames',
   'if',
@@ -142,14 +150,31 @@ const SCHEMA_SINGLE_KEYWORDS = [
   'unevaluatedProperties',
 ] as const;
 
+/** Keywords whose value is a list of subschemas (besides a tuple `items`). */
+export const SCHEMA_LIST_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const;
+
 /** Map-of-schemas keywords whose subschemas apply to the instance (`$defs`/`definitions` never do) */
-const APPLIED_SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', 'patternProperties', 'dependentSchemas']);
+const APPLIED_SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
+  'properties',
+  'patternProperties',
+  'dependentSchemas',
+  'dependencies',
+]);
 
 /** Keywords holding only definitions: a subschema there never applies to the instance */
 export const DEFINITION_KEYWORDS: ReadonlySet<string> = new Set(['$defs', 'definitions']);
 
 /** In-place applicators that collect annotations: what `unevaluatedProperties`/`unevaluatedItems` read */
-const ANNOTATING_APPLICATORS = ['allOf', 'anyOf', 'oneOf', 'if', 'then', 'else', 'dependentSchemas'] as const;
+const ANNOTATING_APPLICATORS = [
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'if',
+  'then',
+  'else',
+  'dependentSchemas',
+  'dependencies',
+] as const;
 
 /**
  * Keeps `schema` accepting every value the document's accepts when some of its subschemas accept more
@@ -198,7 +223,8 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
  * - OpenAPI 3.0 `nullable: true` -> `type: [..., 'null']` union
  * - OpenAPI 3.0 boolean `exclusiveMinimum`/`exclusiveMaximum` -> numeric form
  * - OpenAPI `example` (singular) -> `examples` array (2020-12 keyword)
- * - OpenAPI-only `xml` metadata is dropped
+ * - OpenAPI-only `xml` metadata is dropped, and so is `id`, which JSON Schema
+ *   draft 4 used for what is `$id` since: validators refuse it
  * - Swagger 2.0 constructs, whatever version the document declares:
  *   `x-nullable` (without `nullable`) reads as `nullable`, `type: file` is
  *   `type: string, format: binary`, and a string `discriminator` becomes
@@ -212,6 +238,14 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
  *   boolean keyword value and conversion copies it (`additionalProperties`,
  *   `items: false`, `not: false`, `contains`, `propertyNames`, `if`/`then`/
  *   `else`, `contentSchema`, `unevaluated*`), the boolean is kept as written
+ * - A value that is no schema, where one belongs (`null` for an empty `name:`
+ *   in YAML), is read as `{}`, or left out under a keyword where `{}` could
+ *   refuse values (`not`, `if`, `contains`, ...)
+ * - A keyword whose value JSON Schema does not allow (`type: int`, `required:
+ *   true`) or a validator refuses (`enum: []`) is left out, a `pattern` that
+ *   only the `u` flag refuses (`\\-`) is written without the needless
+ *   backslash, and a list of `items` becomes `prefixItems`
+ *   (src/schema-keywords.ts)
  *
  * A subschema shared by several parents (a `$ref` target, after
  * dereferencing) is converted once and the result is reused, so the output
@@ -232,6 +266,8 @@ export function toJsonSchema(schema: object | boolean, options: SchemaConversion
     cut: false,
     lowWater: Infinity,
     loosened: new WeakSet(),
+    mistaken: undefined,
+    readings: (options.sharedBudget && sharedReadings.get(options.sharedBudget)) ?? new WeakMap(),
   };
   // Any object converts (a Schema or Reference Object of any version, or a
   // schema-shaped object the caller built); a boolean becomes its object form
@@ -289,8 +325,28 @@ interface ConversionState {
   cut: boolean;
   /** Lowest stack index a cycle cut in the subtree being converted pointed at. */
   lowWater: number;
-  /** Results that accept more than their schema: a `{}` placeholder, and a result holding one (`keepAccepting`). */
+  /** Results that accept more than their schema over a cut or a cycle: a `{}` placeholder, and a result holding one. */
   readonly loosened: WeakSet<object>;
+  /** Results that do so over a mistake in the document (`loseMistaken`); `undefined` until there is one */
+  mistaken: WeakSet<object> | undefined;
+  readonly readings: KeywordReadings;
+}
+
+/** What `readKeywords` gave for each schema read so far. Internal */
+export type KeywordReadings = WeakMap<object, ReturnType<typeof readKeywords>>;
+
+const sharedReadings = new WeakMap<object, KeywordReadings>();
+
+/**
+ * Makes the conversions with this `sharedBudget` keep what they read of a
+ * schema's keywords in `readings`, and take it from there. `readKeywords`
+ * looks at every name of a `required` and compiles every pattern, which no
+ * budget counts, and many tools can share one schema. Only for a document
+ * that does not change while `readings` is in use: the generator's. Any other
+ * conversion remembers for itself alone. Internal.
+ */
+export function shareReadings(sharedBudget: object, readings: KeywordReadings): void {
+  sharedReadings.set(sharedBudget, readings);
 }
 
 interface CachedConversion {
@@ -311,12 +367,14 @@ interface CachedConversion {
  * children are converted, and the slots their results fill.
  */
 interface ConversionFrame {
-  /** The source schema; `null` for a non-object one, which needs no cycle or sharing bookkeeping */
-  node: object | null;
+  /** The source schema */
+  node: object;
   depth: number;
   result: Record<string, unknown>;
   /** Wrap the finished result in `anyOf: [result, {type: 'null'}]` (a type-less `nullable`) */
   wrapNullable: boolean;
+  /** The schema without its keywords with a wrong value, when it has any (`readKeywords`) */
+  reading: ReturnType<typeof readKeywords>;
   /**
    * The children to convert, in order, four entries each: the container and
    * key their result is stored at, the child schema, and its depth
@@ -417,9 +475,12 @@ function visitSchema(
     charge(state, 1);
     return { not: {} } as JsonSchema;
   }
-  if (node === null || typeof node !== 'object') {
-    // Degenerate schemas have no children to share or cycle through
-    return enterSchema(schema, depth, null, state, frames);
+  if (!isSpecObject(node)) {
+    // No schema where one belongs: `null` for the empty `name:` of a YAML document, a number, a list.
+    // It names a value and says nothing about it, so it is read as `{}`. The Validator reports it
+    const empty = {} as JsonSchema;
+    (state.mistaken ??= new WeakSet()).add(empty);
+    return empty;
   }
   const cached = state.cache.get(node);
   if (cached && cached.depth <= depth && (cached.selfContained || isReusable(node, state))) {
@@ -431,10 +492,10 @@ function visitSchema(
     state.lowWater = Math.min(state.lowWater, onStack);
     return placeholder(state);
   }
-  return enterSchema(schema, depth, node, state, frames);
+  return enterSchema(schema, depth, state, frames);
 }
 
-/** `{}` in place of a schema the conversion does not reach (below `maxDepth`, or a cycle): it accepts any value */
+/** `{}` in place of a schema the conversion does not reach (below `maxDepth`, or a cycle) or cannot read: it accepts any value */
 function placeholder(state: ConversionState): JsonSchema {
   const schema = {} as JsonSchema;
   state.loosened.add(schema);
@@ -456,7 +517,7 @@ function charge(state: ConversionState, cost: number): void {
 }
 
 /**
- * The array a schema list (`items` tuple, `allOf`/`anyOf`/`oneOf`,
+ * The array a schema list (`allOf`/`anyOf`/`oneOf`,
  * `prefixItems`) converts into, with a slot queued for each member at
  * `depth`. Holes stay holes, as with `.map`, but each costs a node like a
  * member — it serializes as `null` — so an array longer than the budget left
@@ -481,7 +542,8 @@ function queueMembers(members: unknown[], depth: number, slots: unknown[], state
  * result, store the result for reuse, and pop the node off the path.
  */
 function finishSchema(frame: ConversionFrame, state: ConversionState): JsonSchema {
-  const loosened = keepAccepting(frame.result, (value) => state.loosened.has(value as object));
+  const mistaken = loseMistaken(frame, state) || frame.reading?.loosened === true;
+  const cut = keepAccepting(frame.result, (value) => state.loosened.has(value as object));
   let result = frame.result as JsonSchema;
   if (frame.wrapNullable) {
     // Hoist pure annotation keywords onto the wrapper so descriptions and
@@ -497,20 +559,33 @@ function finishSchema(frame: ConversionFrame, state: ConversionState): JsonSchem
     wrapper['anyOf'] = [inner, { type: 'null' }];
     result = wrapper as JsonSchema;
   }
-  if (loosened) state.loosened.add(result);
-  const node = frame.node;
-  if (node) {
-    state.cache.set(node, {
-      result,
-      depth: state.cut ? frame.depth : -1,
-      cut: state.cut,
-      selfContained: !state.cut && state.lowWater > frame.index,
-    });
-    state.stack.delete(node);
-    state.cut ||= frame.outerCut;
-    state.lowWater = Math.min(state.lowWater, frame.outerLowWater);
-  }
+  if (cut) state.loosened.add(result);
+  if (mistaken) (state.mistaken ??= new WeakSet()).add(result);
+  state.cache.set(frame.node, {
+    result,
+    depth: state.cut ? frame.depth : -1,
+    cut: state.cut,
+    selfContained: !state.cut && state.lowWater > frame.index,
+  });
+  state.stack.delete(frame.node);
+  state.cut ||= frame.outerCut;
+  state.lowWater = Math.min(state.lowWater, frame.outerLowWater);
   return result;
+}
+
+/**
+ * Keeps a finished schema accepting what the document's does where one of its
+ * subschemas is one of `state.mistaken`, and returns whether one is. Notes
+ * every keyword the schema lost over a mistake, its own (`frame.reading`)
+ * included, but none that a cut or a cycle takes from it anyway.
+ */
+function loseMistaken({ result, reading }: ConversionFrame, { loosened, mistaken }: ConversionState): boolean {
+  if (reading === undefined && mistaken === undefined) return false;
+  const written: Record<string, unknown> = { ...result, ...reading?.lost };
+  keepAccepting(written, (value) => loosened.has(value as object));
+  const holdsOne = mistaken !== undefined && keepAccepting(result, (value) => mistaken.has(value as object));
+  rememberLost(result, Object.fromEntries(Object.entries(written).filter(([keyword]) => result[keyword] === undefined)));
+  return holdsOne;
 }
 
 /**
@@ -549,7 +624,7 @@ function forEachChildSchema(node: object, visit: (child: object, weight: 0 | 1) 
     edge(items, 1);
   }
   edge(record['additionalProperties'], 1);
-  for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const) {
+  for (const key of SCHEMA_LIST_KEYWORDS) {
     const members = record[key];
     if (Array.isArray(members)) {
       for (const child of members) edge(child, key === 'allOf' ? 0 : 1);
@@ -672,14 +747,20 @@ function findCyclicNodes(root: object, maxDepth: number, maxNodes: number): Set<
  * - a string `discriminator` (the 2.0 form, a property name) becomes the
  *   OpenAPI 3 object `{ propertyName }`, so no later step meets a string.
  *
- * `nullable` is the schema's own `nullable` keyword (already taken out).
+ * `nullable` is the schema's own `nullable` keyword (already taken out), and
+ * `lost` holds the keywords left out over a mistake: `nullable: 1` still is a
+ * `nullable`, and a `type` list with a wrong name beside `file` an upload.
  */
-function normalizeSwaggerKeywords(result: Record<string, unknown>, nullable: unknown): boolean {
+function normalizeSwaggerKeywords(
+  result: Record<string, unknown>,
+  nullable: unknown,
+  lost: Readonly<Record<string, unknown>>,
+): boolean {
   let effective = nullable;
   // Dropped whenever it is a boolean, also next to `nullable`, so a converted schema converts to itself
   const xNullable = result['x-nullable'];
   if (typeof xNullable === 'boolean') {
-    if (nullable === undefined) effective = xNullable;
+    if (nullable === undefined && lost['nullable'] === undefined) effective = xNullable;
     delete result['x-nullable'];
   }
 
@@ -689,6 +770,8 @@ function normalizeSwaggerKeywords(result: Record<string, unknown>, nullable: unk
     result['format'] = 'binary';
   } else if (Array.isArray(type) && type.includes('file')) {
     result['type'] = [...new Set(type.map((name: unknown) => (name === 'file' ? 'string' : name)))];
+    result['format'] = 'binary';
+  } else if (Array.isArray(lost['type']) && lost['type'].includes('file')) {
     result['format'] = 'binary';
   }
 
@@ -705,36 +788,38 @@ function normalizeSwaggerKeywords(result: Record<string, unknown>, nullable: unk
 function enterSchema(
   schema: SchemaObject,
   depth: number,
-  node: object | null,
   state: ConversionState,
   frames: ConversionFrame[],
 ): JsonSchema | typeof PENDING {
   // Converting copies every keyword: a schema with thousands of them, reached
   // by many paths, must not slip under the budget by counting once each time
-  if (node) charge(state, Object.keys(node).length);
+  charge(state, Object.keys(schema).length);
+  // One wrong value (`type: int`) and a validator refuses the whole schema: it is read without them. The
+  // Validator reports each
+  if (!state.readings.has(schema)) state.readings.set(schema, readKeywords(schema));
+  const reading = state.readings.get(schema);
   const frame: ConversionFrame = {
-    node,
+    node: schema,
     depth,
     result: {},
     wrapNullable: false,
+    reading,
     slots: [],
     next: 0,
     outerCut: state.cut,
     outerLowWater: state.lowWater,
     index: state.stack.size,
   };
-  if (node) {
-    // The subtree below this node tracks its own depth cuts and cycle targets
-    state.cut = false;
-    state.lowWater = Infinity;
-    state.stack.set(node, frame.index);
-  }
+  // The subtree below this schema tracks its own depth cuts and cycle targets
+  state.cut = false;
+  state.lowWater = Infinity;
+  state.stack.set(schema, frame.index);
   const childDepth = depth + 1;
   const slots = frame.slots;
 
   // Handle OpenAPI 3.0 boolean exclusiveMaximum/exclusiveMinimum
   // by converting them to JSON Schema Draft 7 numeric format
-  const { exclusiveMaximum, exclusiveMinimum, maximum, minimum, ...rest } = schema;
+  const { exclusiveMaximum, exclusiveMinimum, maximum, minimum, ...rest } = (reading?.schema ?? schema) as SchemaObject;
   // OpenAPI-only keywords pulled out of the JSON Schema output. `nullable` and
   // `example` carry validation/annotation meaning and are converted below; `xml`
   // is serialization metadata with no JSON Schema equivalent.
@@ -745,30 +830,33 @@ function enterSchema(
 
   const result: Record<string, unknown> = { ...cleanRest };
   delete result['xml'];
+  // JSON Schema draft 4 called `$id` so. No reference uses it, and Ajv refuses a schema that has it
+  delete result['id'];
   frame.result = result;
 
   // Swagger 2.0 constructs, read whatever version the document declares (a
   // 2.0 document is converted before this, but a 3.x one can carry them too)
-  const isNullable = normalizeSwaggerKeywords(result, nullable);
+  const lost = reading?.lost ?? {};
+  const isNullable = normalizeSwaggerKeywords(result, nullable, lost);
 
   // A specification extension the document wrote as a `$ref` is given back as
   // written: a `$ref` there is no Reference Object, and the value resolved in
   // its place can be a whole schema graph (src/reference-sites.ts). A `$ref`
   // deeper inside an extension is given back when the value is copied
   // (`SchemaBuilder.truncateDepth`)
-  if (node) {
-    for (const key of Object.keys(result)) {
-      if (!isExtensionKey(key)) continue;
-      const ref = referenceAt(node, key, result[key]);
-      if (ref !== undefined) result[key] = { $ref: ref };
-    }
+  for (const key of Object.keys(result)) {
+    if (!isExtensionKey(key)) continue;
+    const ref = referenceAt(schema, key, result[key]);
+    if (ref !== undefined) result[key] = { $ref: ref };
   }
 
   // OpenAPI 3.0 `nullable: true` -> JSON Schema type union with 'null'.
   // Type-less nullable schemas (compositions, enum-only) can't take a type
   // union — they are wrapped in `anyOf: [<schema>, { type: 'null' }]` at the
-  // end of processing instead, so nullability is never silently lost.
-  if (isNullable) {
+  // end of processing instead, so nullability is never silently lost. One that
+  // lost its `type` over a mistake accepts `null` as it is, and a wrapped body
+  // could not be split into its properties.
+  if (isNullable && lost['type'] === undefined) {
     const type = result['type'];
     if (type === undefined) {
       frame.wrapNullable = true;
@@ -831,7 +919,7 @@ function enterSchema(
 
   // Nested schemas are converted too, so all of them are valid JSON Schema.
   // Their containers are built now; each slot is filled as its child finishes.
-  if (result['properties'] && typeof result['properties'] === 'object') {
+  if (result['properties'] !== undefined) {
     const props: Record<string, JsonSchema> = {};
     for (const [key, value] of Object.entries(result['properties'] as Record<string, SchemaObject | ReferenceObject>)) {
       slots.push(props, key, value, childDepth);
@@ -839,29 +927,27 @@ function enterSchema(
     result['properties'] = props;
   }
 
-  const items = result['items'];
-  if (items) {
-    if (Array.isArray(items)) {
-      result['items'] = queueMembers(items, childDepth, slots, state);
-    } else {
-      slots.push(result, 'items', items, childDepth);
-    }
+  // Whatever `items` or `additionalProperties` holds is converted, `null` included: `visitSchema` reads it as
+  // `{}`. The booleans that conversion keeps stay
+  if (result['items'] !== undefined && result['items'] !== false) {
+    slots.push(result, 'items', result['items'], childDepth);
   }
 
-  if (result['additionalProperties'] && typeof result['additionalProperties'] === 'object') {
-    slots.push(result, 'additionalProperties', result['additionalProperties'], childDepth);
+  const additionalProperties = result['additionalProperties'];
+  if (additionalProperties !== undefined && typeof additionalProperties !== 'boolean') {
+    slots.push(result, 'additionalProperties', additionalProperties, childDepth);
   }
 
   for (const key of ['allOf', 'anyOf', 'oneOf'] as const) {
     const members = result[key];
-    if (members && Array.isArray(members)) {
+    if (Array.isArray(members)) {
       // allOf members merge into their parent (request-body flattening hoists
       // them), so they don't consume depth — see SchemaConversionOptions.maxDepth
       result[key] = queueMembers(members, key === 'allOf' ? depth : childDepth, slots, state);
     }
   }
 
-  if (result['not']) {
+  if (result['not'] !== undefined && result['not'] !== false) {
     slots.push(result, 'not', result['not'], childDepth);
   }
 
@@ -870,20 +956,18 @@ function enterSchema(
   // Map-of-schemas keywords:
   for (const key of SCHEMA_MAP_KEYWORDS) {
     const value = result[key];
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (value !== undefined) {
       const mapped: Record<string, JsonSchema> = {};
       for (const [name, sub] of Object.entries(value as Record<string, SchemaObject | ReferenceObject>)) {
-        slots.push(mapped, name, sub, childDepth);
+        if (key === 'dependencies' && Array.isArray(sub)) setOwnProperty(mapped, name, sub);
+        else slots.push(mapped, name, sub, childDepth);
       }
       result[key] = mapped;
     }
   }
-  // Single-schema keywords (`unevaluated*` may be boolean — object guard skips those):
+  // Single-schema keywords; a boolean is kept
   for (const key of SCHEMA_SINGLE_KEYWORDS) {
-    const value = result[key];
-    if (value && typeof value === 'object') {
-      slots.push(result, key, value, childDepth);
-    }
+    if (isSpecObject(result[key])) slots.push(result, key, result[key], childDepth);
   }
   // Array-of-schemas keyword:
   const prefixItems = result['prefixItems'];
@@ -2151,7 +2235,11 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   NO_OPERATION_ID: 'NO_OPERATION_ID',
   /** An operation `generateTools` could not turn into a tool, for a reason no other code names. */
   TOOL_GENERATION_FAILED: 'TOOL_GENERATION_FAILED',
-  /** A parameter, request body or response generation needs is a reference that was not resolved. */
+  /**
+   * A parameter, request body or response generation needs is a reference that was not resolved. Validator warning
+   * too, recorded with `validate: false` as well: a `$ref` within the document leads to nothing, and what it stands
+   * for, such as a schema, is read as empty.
+   */
   UNRESOLVED_REFERENCE: 'UNRESOLVED_REFERENCE',
   /** A response key that is no status code (three digits from 100 to 599), range (`2XX`) or `default`: ignored. */
   INVALID_RESPONSE_KEY: 'INVALID_RESPONSE_KEY',
@@ -2241,6 +2329,18 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * error (`MISSING_PARAMETER_NAME` for an absent, `null` or empty one).
    */
   INVALID_PARAMETER_NAME: 'INVALID_PARAMETER_NAME',
+  /**
+   * An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool
+   * is made as if it were absent. A validator warning too; for every other field the code is a validation error only.
+   */
+  INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
+  /**
+   * Validator warning, recorded with `validate: false` too: a mistake in a schema. Where a schema belongs, the
+   * document holds something else, such as `null` for an empty `name:` in YAML, which is read as `{}`; or a keyword
+   * has a value JSON Schema does not allow (`type: int`, `required: true`), and is left out of the tool. Either way
+   * the tool accepts a little more than the document meant; the message says what was made of the value.
+   */
+  INVALID_SCHEMA: 'INVALID_SCHEMA',
   /**
    * A required input of a tool (a parameter, a body property, a whole body)
    * has a schema that accepts no value (`false`, or `{ not: {} }`), so no
@@ -2340,7 +2440,10 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   UNSUPPORTED_STREAMING_REQUEST_BODY: 'UNSUPPORTED_STREAMING_REQUEST_BODY',
   /** A request body's `content` lists no media type: the tool takes no body input. */
   REQUEST_BODY_WITHOUT_MEDIA_TYPE: 'REQUEST_BODY_WITHOUT_MEDIA_TYPE',
-  /** The list reached `MAX_DIAGNOSTICS`; later findings are not recorded. */
+  /**
+   * The list reached `MAX_DIAGNOSTICS`; later findings are not recorded. Or the document's schemas hold more
+   * than 100 mistakes, and the message counts the `INVALID_SCHEMA` warnings that are not listed.
+   */
   DIAGNOSTICS_TRUNCATED: 'DIAGNOSTICS_TRUNCATED',
 } as const);
 

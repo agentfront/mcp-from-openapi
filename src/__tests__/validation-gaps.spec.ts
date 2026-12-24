@@ -77,6 +77,26 @@ describe('the validator checks the types generation reads', () => {
     expect(await errorsOf(documentWith(fields))).toEqual([['INVALID_FIELD_TYPE', path]]);
   });
 
+  it('only warns about an operation summary or description, which a tool can do without (issue #122)', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith({ operation: { summary: 2024, description: null } }));
+    expect(await generator.validate()).toEqual({
+      valid: true,
+      errors: undefined,
+      warnings: [
+        {
+          code: 'INVALID_FIELD_TYPE',
+          message: 'summary must be a string, found 2024; it is read as absent',
+          path: '/paths/~1p/get/summary',
+        },
+        {
+          code: 'INVALID_FIELD_TYPE',
+          message: 'description must be a string, found null; it is read as absent',
+          path: '/paths/~1p/get/description',
+        },
+      ],
+    });
+  });
+
   it.each<[string, Record<string, unknown>, string]>([
     ['required', { required: 'no' }, 'required'],
     ['description', { description: {} }, 'description'],

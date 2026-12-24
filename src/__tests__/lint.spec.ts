@@ -721,6 +721,11 @@ describe('lintDocument on malformed input', () => {
   const docWith = (paths: unknown): any => ({ openapi: '3.0.0', info: { title: 'T', version: '1' }, paths });
   const codes = (doc: any): string[] => lintDocument(doc).findings.map((f) => f.code);
 
+  it('takes no summary or description that generation does not use (issue #122)', () => {
+    const operation = { ...clean(), summary: 20242024202420242024, description: { text: 'A perfectly reasonable text.' } };
+    expect(codes(docWith({ '/a': { get: operation } }))).toContain('missing-description');
+  });
+
   it.each([
     ['a string', 'abc'],
     ['a number', 5],
