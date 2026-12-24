@@ -29,6 +29,8 @@ import {
 import { GenerationError } from './errors';
 import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
+import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
+import { MarkedValues, recordLostExamples } from './marked-values';
 
 /**
  * The media type of a `content` map that is read: the preferred one
@@ -402,6 +404,8 @@ export class ParameterResolver {
       parametersByName.get(param.name)!.push(info);
     }
 
+    const marks = new MarkedValues('readOnly', this.schemaConversion.maxNodes);
+
     // Process request body
     // A content map with no media type is no body
     const contentType = isSpecObject(requestBody?.content) ? selectRequestMediaType(describedMediaTypes(requestBody.content)) : undefined;
@@ -417,8 +421,17 @@ export class ParameterResolver {
         const mediaExamples = this.includeExamples
           ? collectExampleValues(mediaType.example, mediaType.examples)
           : undefined;
-        /* c8 ignore next -- both sides of ?? tested: true by required body tests, false by optional body tests */
-        this.extractBodyParameters(schema, parametersByName, requestBody!.required ?? false, contentType, mediaExamples, mediaType.encoding);
+        this.extractBodyParameters(
+          schema,
+          marks,
+          parametersByName,
+          /* c8 ignore next -- both sides of ?? tested: true by required body tests, false by optional body tests */
+          requestBody!.required ?? false,
+          contentType,
+          textOf(requestBody!.description),
+          mediaExamples,
+          mediaType.encoding,
+        );
       }
     }
 
@@ -426,6 +439,7 @@ export class ParameterResolver {
     const properties: Record<string, JsonSchema> = {};
     const required: string[] = [];
     const mapper: ParameterMapper[] = [];
+    const withBodyExamples: string[] = [];
 
     // A name used once keeps it; one used in several locations is renamed, never onto another input's key
     const taken = new Set([...parametersByName].filter(([, params]) => params.length === 1).map(([name]) => name));
@@ -440,6 +454,7 @@ export class ParameterResolver {
         if (param.required) {
           required.push(inputKey);
         }
+        if (param.bodyExamples) withBodyExamples.push(inputKey);
 
         mapper.push(mapperEntry(inputKey, originalName, param));
       });
@@ -460,6 +475,8 @@ export class ParameterResolver {
       ...(required.length > 0 && { required }),
       additionalProperties: false,
     };
+    if (withBodyExamples.length > 0) inputsWithBodyExamples.set(inputSchema, withBodyExamples);
+    if (marks.lost) recordLostExamples(inputSchema);
 
     return { inputSchema, mapper, ignored };
   }
@@ -521,13 +538,19 @@ export class ParameterResolver {
   }
 
   /**
-   * Extract parameters from request body schema
+   * Extract parameters from request body schema. `description` is the Request
+   * Body Object's own: it goes on the one `body` input. A body whose
+   * properties become inputs has no input it describes; the generator writes
+   * it into the tool's description (`descriptionStrategy: 'full'`).
+   * Its examples are shown without what `marks` leaves out.
    */
   private extractBodyParameters(
     schema: SchemaOrBoolean | ReferenceObject,
+    marks: MarkedValues,
     parametersByName: Map<string, ParameterInfo[]>,
     required: boolean,
     contentType: string,
+    description?: string,
     mediaExamples?: unknown[],
     encoding?: Record<string, any>,
     prefix = '',
@@ -549,6 +572,10 @@ export class ParameterResolver {
       const requiredBody =
         required &&
         !Object.entries(flattened.properties).some(([name, property]) => requiredFields.has(name) && !isReadOnly(property));
+      // An example of the whole body is split over the inputs its properties
+      // become: { example: { name: 'Ada' } } -> name: ['Ada']
+      const mediaParts = examplesByProperty([mediaExamples ?? []], schema, marks);
+      const schemaParts = examplesByProperty(isLargeExample(flattened.examples) ? [] : flattened.examples, schema, marks);
 
       for (const [propName, propSchema] of Object.entries(flattened.properties)) {
         /* c8 ignore next -- prefix is only used internally and defaults to '' */
@@ -560,20 +587,19 @@ export class ParameterResolver {
         // input that accepts no value)
         if (typeof propSchema === 'object' && !isReadOnly(propSchema)) {
           const propEncoding = ownProperty(encoding, propName) as Record<string, unknown> | undefined;
-          // Distribute media-type-level whole-body examples onto the
-          // flattened properties: { example: { name: 'Ada' } } -> name: ['Ada']
-          const propExamples = mediaExamples
-            ?.map((ex) =>
-              ex !== null && typeof ex === 'object' && !Array.isArray(ex) ? ownProperty(ex, propName) : undefined,
-            )
-            .filter((value) => value !== undefined);
+          // The property's own examples say more about it than those of the body's schema
+          const own = propSchema.examples;
+          const hasOwnExamples = Array.isArray(own) && own.length > 0;
+          const mediaPart = mediaParts.get(propName);
+          const schemaPart = mediaPart || hasOwnExamples ? undefined : schemaParts.get(propName);
           const info: ParameterInfo = {
             name: fullName,
             location: 'body',
             required: isRequired,
             schema: propSchema as JsonSchema,
             description: (propSchema as any).description,
-            examples: propExamples && propExamples.length > 0 ? propExamples : undefined,
+            examples: mediaPart ?? schemaPart,
+            bodyExamples: schemaPart !== undefined,
             serialization: {
               contentType,
               ...(propEncoding && { encoding: { [propName]: propEncoding } }),
@@ -589,15 +615,25 @@ export class ParameterResolver {
         }
       }
     } else {
+      // A request without this body says all that one with it can say
+      if (!required && acceptsNoProperty(schema)) return;
       // Whole-body parameter: non-object bodies (arrays, primitives, binary)
       // and root oneOf/anyOf unions that cannot be flattened into properties.
       const bodyParamName = prefix || 'body';
+      const examples = marks.omit(
+        mediaExamples ?? (Array.isArray(jsonSchema.examples) ? jsonSchema.examples : []),
+        schema,
+      );
       const info: ParameterInfo = {
         name: bodyParamName,
         location: 'body',
         required,
-        schema: jsonSchema,
-        examples: mediaExamples,
+        // When the steps ran out, its own examples could show a readOnly property
+        schema: examples ? jsonSchema : withoutExamples(jsonSchema),
+        // As for a parameter, it replaces the description of the schema, which is often shared by many operations
+        description,
+        examples,
+        bodyExamples: mediaExamples === undefined && examples !== undefined && examples.length > 0,
         wholeBody: true,
         serialization: {
           contentType,
@@ -639,9 +675,9 @@ export class ParameterResolver {
     // Add parameter metadata. `x-parameter-location` is the mapper type
     // (`query` for a whole-query parameter)
     (schema as any)['x-parameter-location'] = param.location;
-    if (param.location === 'header') {
-      // Original wire header name (conflict renames only change the inputKey)
-      (schema as any)['x-mcp-header'] = param.name;
+    // The name of the API's header: a conflict rename only changes the input key
+    if (param.location === 'header' && canDeclareMcpHeader(param.name, schema)) {
+      schema[MCP_HEADER_KEYWORD] = param.name;
     }
     if (param.style) {
       (schema as any)['x-parameter-style'] = param.style;
@@ -767,9 +803,7 @@ export class ParameterResolver {
 
       // In the input schema: every scheme when `true`, the listed ones when an array; always in the mapper
       const schemeInInput = includeInInput === true || (Array.isArray(includeInInput) && includeInInput.includes(scheme));
-      if (schemeInInput && paramLocation === 'header') {
-        (schema as any)['x-mcp-header'] = headerKey;
-      }
+      // Without `x-mcp-header`: a header shows the credential to every proxy between the client and the server
       entries.push({
         entry: { inputKey, type: paramLocation, key: headerKey, required: !choice, security: securityInfo },
         ...(schemeInInput && { schema }),
@@ -825,7 +859,7 @@ function isIgnoredHeaderParameter(name: string): boolean {
 
 /** The annotations `buildParameterSchema` writes, never taken from the document */
 const RESERVED_PARAMETER_ANNOTATIONS = [
-  'x-mcp-header',
+  MCP_HEADER_KEYWORD,
   'x-parameter-style',
   'x-parameter-explode',
   'x-parameter-content-type',
@@ -869,6 +903,8 @@ interface ParameterInfo {
   allowReserved?: boolean;
   deprecated?: boolean;
   examples?: unknown[];
+  /** `examples` are those of the body's schema */
+  bodyExamples?: boolean;
   wholeBody?: boolean;
   /** The value is the whole query string (OpenAPI 3.2 `in: querystring`) */
   wholeQuery?: boolean;
@@ -998,10 +1034,91 @@ const WHOLE_BODY_KEYWORDS = [
 interface FlattenedObjectBody {
   properties: Record<string, JsonSchema>;
   required: Set<string>;
+  /**
+   * The `examples` lists of the schema and its `allOf` members, each value
+   * one of the whole body, in the order an annotation is taken from them
+   * (`mergeDefinitions`): the schema's, then the last member's first
+   */
+  examples: unknown[][];
 }
 
 /**
- * Collect the property map and required set of an object schema, merging
+ * The inputs of a `resolve` result that show the examples of the body's
+ * schema. Kept beside the result, as its type is public.
+ */
+const inputsWithBodyExamples = new WeakMap<object, string[]>();
+
+/**
+ * `schema`, what later steps made of the input schema `resolved`, without the
+ * examples of the body's schema; `undefined` when it shows none. Nobody asked
+ * for them, so they are the first to go when a schema is too large: they must
+ * not cost the tool its depth, or the tool itself.
+ */
+export function withoutBodyExamples(resolved: JsonSchema, schema: JsonSchema): JsonSchema | undefined {
+  const inputs = inputsWithBodyExamples.get(resolved);
+  if (!inputs) return undefined;
+  const properties = { ...schema.properties };
+  for (const input of inputs) setOwnProperty(properties, input, withoutExamples(properties[input] as JsonSchema));
+  return { ...schema, properties };
+}
+
+/**
+ * The most values the examples of a body's schema may hold together to be
+ * split over the inputs: nobody asked for them, and a client reads each value
+ * of a tool, so a larger one would cost more than it explains.
+ */
+const MAX_SPLIT_EXAMPLE_VALUES = 1_000;
+
+/** Whether `examples` hold more than `MAX_SPLIT_EXAMPLE_VALUES` values (one that contains itself does); counts no further */
+function isLargeExample(examples: unknown[]): boolean {
+  const pending = [...examples];
+  for (let counted = 0; pending.length > 0; counted++) {
+    if (counted + pending.length > MAX_SPLIT_EXAMPLE_VALUES) return true;
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object') continue;
+    const children: unknown[] = Array.isArray(value) ? value : Object.values(value);
+    if (children.length > MAX_SPLIT_EXAMPLE_VALUES) return true;
+    pending.push(...children);
+  }
+  return false;
+}
+
+/** `schema` without its own `examples` */
+function withoutExamples(schema: JsonSchema): JsonSchema {
+  const { examples: _examples, ...rest } = schema;
+  return rest;
+}
+
+/**
+ * What the examples of a whole body say of each property: its values in the
+ * first of `lists` that has any. An example that is not an object has none.
+ *
+ * They are read against `schema`, the body's as the document has it: what is
+ * `readOnly` in it is left out also where the converted schema ends
+ * (`maxDepth`), as a value can go deeper.
+ */
+function examplesByProperty(lists: unknown[][], schema: unknown, marks: MarkedValues): Map<string, unknown[]> {
+  const byProperty = new Map<string, unknown[]>();
+  const sendable = marks.omit(lists.flat(), schema) ?? [];
+  let start = 0;
+  for (const { length } of lists) {
+    const parts = new Map<string, unknown[]>();
+    for (const example of sendable.slice(start, (start += length))) {
+      if (!isSpecObject(example)) continue;
+      for (const [name, value] of Object.entries(example)) {
+        if (value === undefined || byProperty.has(name)) continue;
+        const values = parts.get(name);
+        if (values) values.push(value);
+        else parts.set(name, [value]);
+      }
+    }
+    for (const [name, values] of parts) byProperty.set(name, values);
+  }
+  return byProperty;
+}
+
+/**
+ * Collect the property map, required set and examples of an object schema, merging
  * `allOf` members (in order). Returns 'whole' when the schema — or ANY allOf
  * member, at any depth — carries a keyword named properties cannot say
  * (`WHOLE_BODY_KEYWORDS`: a `oneOf`/`anyOf` union, `not`, `if`, a property
@@ -1065,8 +1182,9 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
   }
 
   // Backward — own properties, then members from last to first: each key's
-  // definitions, last assigned first
+  // definitions, last assigned first, and the examples of the whole body
   const values = new Map<string, unknown[]>();
+  const examples: unknown[][] = [];
   const assigned = new Set<object>();
   const pending: unknown[] = [schema];
   while (pending.length > 0) {
@@ -1082,6 +1200,7 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
         values.set(key, definitions);
       }
     }
+    if (Array.isArray(record['examples'])) examples.push(record['examples']);
     // Pushed in order, so the last member is assigned first
     if (Array.isArray(record['allOf'])) {
       for (const child of record['allOf'] as unknown[]) pending.push(child);
@@ -1090,7 +1209,7 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
 
   const properties: Record<string, JsonSchema> = {};
   for (const key of keys) setOwnProperty(properties, key, mergeDefinitions(values.get(key)!.reverse()));
-  return { properties, required };
+  return { properties, required, examples };
 }
 
 /**
@@ -1106,6 +1225,77 @@ function flattenObjectBody(schema: JsonSchema): FlattenedObjectBody | undefined 
   const collected = collectObjectMembers(schema);
   if (collected === 'whole') return undefined;
   return Object.values(collected.properties).some((property) => !isReadOnly(property)) ? collected : undefined;
+}
+
+/** Keywords that say something about a closed object or make it refuse more: with them it accepts no property either */
+const CLOSED_OBJECT_KEYWORDS: ReadonlySet<string> = new Set([
+  ...ANNOTATION_KEYWORDS,
+  // They name the schema, or schemas that only a reference uses
+  '$schema',
+  '$id',
+  '$anchor',
+  '$defs',
+  'definitions',
+  'example',
+  'externalDocs',
+  'xml',
+  'required',
+  'minProperties',
+  'maxProperties',
+  'dependentRequired',
+  'propertyNames',
+  'enum',
+  'const',
+  'not',
+]);
+
+/**
+ * Whether `{}` is certainly all that a body accepts: an object that is closed
+ * (an `OPENING_KEYWORDS` keyword is `false`) and names no property a request
+ * sends, over the schema and its `allOf` members.
+ *
+ * The body is then no input, so a wrong yes takes a value away from the
+ * caller, and a wrong no only leaves an input nobody needs. Any keyword that
+ * is not known to be harmless therefore makes it a no: one that can hold or
+ * evaluate a property (`$ref`, `anyOf`, `if`, `patternProperties`, ...), and
+ * `additionalProperties` with a schema beside `unevaluatedProperties: false`,
+ * which allows what the first describes. So does a type that is not said to be
+ * only `object`, and `x-nullable: true`, which is read as `nullable` in every
+ * version: the body can be `null`. `schema` is the document's: a converted one
+ * can have lost a keyword below its last level.
+ */
+function acceptsNoProperty(schema: unknown): boolean {
+  let closed = false;
+  let onlyObject = false;
+  const names = new Set<string>();
+  const readOnly = new Set<string>();
+  // A set grows while it is read, and holds a repeated member once
+  const members = new Set<unknown>([schema]);
+  for (const member of members) {
+    if (!isSpecObject(member)) return false;
+    for (const [keyword, value] of Object.entries(member)) {
+      if (keyword === 'type') {
+        onlyObject ||= value === 'object' || (Array.isArray(value) && value.length === 1 && value[0] === 'object');
+      } else if (keyword === 'additionalProperties' || keyword === 'unevaluatedProperties') {
+        if (value !== false) return false;
+        closed = true;
+      } else if (keyword === 'allOf' && Array.isArray(value)) {
+        for (const child of value) members.add(child);
+      } else if (keyword === 'properties' && isSpecObject(value)) {
+        for (const [name, property] of Object.entries(value)) {
+          // Two definitions that say different things leave it open whether it is sent
+          if (isSpecObject(property) && property['readOnly'] === false) return false;
+          names.add(name);
+          if (isReadOnly(property)) readOnly.add(name);
+        }
+      } else if (
+        keyword === 'x-nullable' ? value === true : !CLOSED_OBJECT_KEYWORDS.has(keyword) && !keyword.startsWith('x-')
+      ) {
+        return false;
+      }
+    }
+  }
+  return closed && onlyObject && names.size === readOnly.size;
 }
 
 /** A readOnly property is never sent in a request (OpenAPI Schema Object `readOnly`) */
