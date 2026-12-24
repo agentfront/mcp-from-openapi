@@ -20,6 +20,7 @@ import { ArazzoError, SchemaError } from './errors';
 import { collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression } from './arazzo-expressions';
 import { inferAnnotationsFromMethod } from './annotations';
 import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
+import { workflowInputFindings } from './schema-findings';
 import { dropSchemaNames } from './schema-names';
 import { applyClientTarget } from './client-targets';
 import { BUILTIN_FORMAT_RESOLVERS, resolveSchemaFormats } from './format-resolver';
@@ -141,6 +142,8 @@ export interface FromArazzoOptions {
    * - a workflow's input or output schema cut shallower than `maxSchemaDepth`
    *   to fit `maxSchemaNodes` (`SCHEMA_DEPTH_REDUCED`, with a `path` into the
    *   Arazzo document and no `source`);
+   * - what is wrong in the schemas of the workflows' `inputs`, and left out of
+   *   the tools (`INVALID_SCHEMA`, `path` and `source` likewise);
    * - then the diagnostics of each generator `fromArazzo` created for a raw
    *   document in `sources` (`source`: its name; `path` points into that
    *   document), a step's tool cut shallower among them.
@@ -1418,7 +1421,7 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
   }
   // Every tool is made: the findings about the workflows, then those of the generators made here
   if (options.onDiagnostic) {
-    for (const finding of findings) options.onDiagnostic(finding);
+    for (const finding of [...findings, ...workflowInputFindings(doc)]) options.onDiagnostic(finding);
     for (const name of sources.created) {
       for (const diagnostic of sources.generators.get(name)!.getDiagnostics()) options.onDiagnostic(diagnostic, name);
     }

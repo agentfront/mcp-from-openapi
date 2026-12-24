@@ -2,8 +2,9 @@
  * What is wrong in the schemas a document's tools are made from, each mistake
  * with where the document wrote it.
  *
- * `toJsonSchema` reads a broken schema as well as it can (`null` as `{}`), so
- * one mistake does not cost a tool. It cannot say so: it runs once per tool
+ * `toJsonSchema` reads a broken schema as well as it can (`null` as `{}`, a
+ * keyword with a wrong value not at all), so one mistake does not cost a tool.
+ * It cannot say so: it runs once per tool
  * and knows no place in the document. This walk does, once per document: it
  * goes through the schemas of the operations, follows their local references,
  * and reads each schema once however many operations share it. The Validator
@@ -26,7 +27,6 @@ import {
 } from 'openapi-spec';
 import {
   DIAGNOSTIC_CODES,
-  MAX_DIAGNOSTICS,
   SCHEMA_LIST_KEYWORDS,
   SCHEMA_MAP_KEYWORDS,
   SCHEMA_SINGLE_KEYWORDS,
@@ -36,6 +36,7 @@ import { readParameterContent, refusesBody, requestBodyMediaType } from './param
 import { readStatusKey, responseMediaType } from './response-builder';
 import { referenceFollower, type ReferenceFollower } from './base-uri';
 import { writtenDocument } from './reference-sites';
+import { readKeywords } from './schema-keywords';
 
 /** A value of the document, linked to the one that holds it, so a pointer is built only for a finding */
 interface Place {
@@ -52,19 +53,40 @@ interface Place {
  */
 const MAX_PLACE_DEPTH = 1_000;
 
+/**
+ * The most findings that are listed. One frequent mistake (`required: true` on
+ * every property) must not fill the list of a generator (`MAX_DIAGNOSTICS`),
+ * which keeps no place for what is found later: that a tool could not be made.
+ */
+const MAX_SCHEMA_FINDINGS = 100;
+
+/** The dialects of JSON Schema in which `items` can be a list: all before 2020-12 */
+const TUPLE_DIALECT = /^https?:\/\/json-schema\.org\/(?:draft-\d\d|draft\/2019-09)\//;
+
 /** Keywords whose value is a map of subschemas, by name */
 const MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', ...SCHEMA_MAP_KEYWORDS]);
 const LIST_KEYWORDS: ReadonlySet<string> = new Set(SCHEMA_LIST_KEYWORDS);
 /** Keywords holding one subschema, where a value that is no schema reads as `{}` */
 const OPEN_KEYWORDS: ReadonlySet<string> = new Set(['items', 'additionalProperties']);
-/** The other keywords holding one subschema: `{}` there would refuse more than nothing at all, so they are left out */
-const OMITTED_KEYWORDS: ReadonlySet<string> = new Set(['not', ...SCHEMA_SINGLE_KEYWORDS]);
+/** The other keywords holding one subschema: they are left out when it is no schema (`readKeywords`) */
+const SINGLE_KEYWORDS: ReadonlySet<string> = new Set(['not', ...SCHEMA_SINGLE_KEYWORDS]);
+/** All that hold schemas */
+const SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
+  ...MAP_KEYWORDS,
+  ...LIST_KEYWORDS,
+  ...OPEN_KEYWORDS,
+  ...SINGLE_KEYWORDS,
+]);
+/** The Schema Object keywords of a Swagger 2.0 parameter that is no body: all others it has are its own (`required`) */
+const SIMPLE_KEYWORDS = [
+  ...['type', 'format', 'items', 'default', 'maximum', 'exclusiveMaximum', 'minimum', 'exclusiveMinimum', 'maxLength'],
+  ...['minLength', 'pattern', 'maxItems', 'minItems', 'uniqueItems', 'enum', 'multipleOf'],
+];
 
 /** The keywords of a `$ref` object that only describe: dereferencing drops them (`wrapReferenceSiblings`) */
 const DESCRIPTIVE_SIBLINGS: ReadonlySet<string> = new Set(['$ref', 'summary', 'description', 'title', '$comment']);
 
 const ANY_VALUE = 'any value is accepted';
-const LEFT_OUT = 'it is left out';
 
 function at(place: Place, key: string | number): Place {
   return { value: ownProperty(place.value, String(key)), within: place, key: String(key), depth: place.depth + 1 };
@@ -76,15 +98,20 @@ function pointerOf(place: Place): string {
   return tokens.reverse().join('');
 }
 
+/** A Swagger 2.0 parameter that is no body, as the schema its keywords make */
+function simpleSchema(parameter: Place): Place {
+  const keywords = SIMPLE_KEYWORDS.map((keyword) => [keyword, ownProperty(parameter.value, keyword)]);
+  return { ...parameter, value: Object.fromEntries(keywords.filter(([, value]) => value !== undefined)) };
+}
+
 /** The keys of a map of the document; none when it is not one */
 function keysOf(place: Place): string[] {
   return isSpecObject(place.value) ? Object.keys(place.value) : [];
 }
 
 /**
- * The findings of `document`, at most one more than `MAX_DIAGNOSTICS` (so a
- * list that keeps that many sees that it is cut), each once, in the order of
- * the operations.
+ * The findings of `document`, each once, in the order of the operations: the
+ * first `MAX_SCHEMA_FINDINGS`, and then one that says how many more there are.
  *
  * A dereferenced document is read as it was written, when that is known
  * (`writtenDocument`): a component used by a hundred operations then has one
@@ -94,6 +121,11 @@ function keysOf(place: Place): string[] {
 export function schemaFindings(document: object): SpecDiagnostic[] {
   const written = writtenDocument(document) ?? { document, follow: referenceFollower() };
   return new SchemaWalk(written.document, written.follow).run();
+}
+
+/** The findings of the `inputs` of an Arazzo document's workflows, which `fromArazzo` converts like a schema of OpenAPI */
+export function workflowInputFindings(document: object): SpecDiagnostic[] {
+  return new SchemaWalk(document, referenceFollower()).runWorkflows();
 }
 
 /** What an object is read as. An object can be read as two of them, when a YAML alias puts it in both places */
@@ -107,12 +139,16 @@ type Role =
  */
 class SchemaWalk {
   private readonly findings: SpecDiagnostic[] = [];
-  /** The findings, as text: a value that is no object, and so cannot be remembered, is still reported once */
-  private readonly reported = new Set<string>();
+  /** How many findings are not listed */
+  private omitted = 0;
+  /** What was found, by the object that holds it: a value that is no object, and so cannot be remembered, is still reported once */
+  private readonly reported = new Map<unknown, Set<string>>();
   private readonly root: Place;
   private readonly swagger: boolean;
   /** Whether the keywords beside a schema's `$ref` apply too (OpenAPI 3.1 and later) */
   private readonly siblings: boolean;
+  /** Whether the document says that its schemas are of a `TUPLE_DIALECT` */
+  private readonly tuples: boolean;
   /** The objects read, by what they were read as */
   private readonly seen = new Map<Role, Set<object>>();
   /** Where each Reference Object leads in the end */
@@ -128,6 +164,8 @@ class SchemaWalk {
     const version = detectSpecVersion(document);
     this.swagger = version.family === '2.0';
     this.siblings = getSpecProfile(version.family)?.schemaReferenceSiblings === true;
+    const dialect = ownProperty(document, 'jsonSchemaDialect');
+    this.tuples = this.siblings && typeof dialect === 'string' && TUPLE_DIALECT.test(dialect);
   }
 
   run(): SpecDiagnostic[] {
@@ -145,6 +183,24 @@ class SchemaWalk {
         this.readResponses(this.child(operation, 'responses'));
       }
       this.readPending();
+    }
+    return this.listed();
+  }
+
+  runWorkflows(): SpecDiagnostic[] {
+    const workflows = this.child(this.root, 'workflows');
+    for (const index of Object.keys(workflows.value as object)) {
+      this.pending.push(at(this.child(workflows, index), 'inputs'));
+      this.readPending();
+    }
+    return this.listed();
+  }
+
+  private listed(): SpecDiagnostic[] {
+    if (this.omitted > 0) {
+      const more = `${this.omitted} more ${this.omitted === 1 ? 'mistake' : 'mistakes'}`;
+      const message = `The schemas hold ${more}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
+      this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
     }
     return this.findings;
   }
@@ -186,12 +242,16 @@ class SchemaWalk {
   }
 
   private report(place: Place, message: string): void {
-    if (this.findings.length > MAX_DIAGNOSTICS) return;
-    const path = pointerOf(place);
-    const text = `${path} ${message}`;
-    if (this.reported.has(text)) return;
-    this.reported.add(text);
-    this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.INVALID_SCHEMA, message, path });
+    const holder = place.within?.value;
+    const reported = this.reported.get(holder) ?? new Set();
+    const text = `${place.key} ${message}`;
+    if (reported.has(text)) return;
+    this.reported.set(holder, reported.add(text));
+    if (this.findings.length >= MAX_SCHEMA_FINDINGS) {
+      this.omitted++;
+      return;
+    }
+    this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.INVALID_SCHEMA, message, path: pointerOf(place) });
   }
 
   private readParameters(owner: Place): void {
@@ -202,7 +262,7 @@ class SchemaWalk {
       if (!this.first(parameter.value, 'parameter')) continue;
       const schema = at(parameter, 'schema');
       if (this.swagger) {
-        if (parameter.value['in'] === 'body') this.pending.push(schema);
+        this.pending.push(parameter.value['in'] === 'body' ? schema : simpleSchema(parameter));
         continue;
       }
       // As `ParameterResolver` reads it: `content` when there is no schema, and always for a querystring
@@ -268,7 +328,6 @@ class SchemaWalk {
   /** Reads the schemas found, and those they hold, level by level: the shortest way to each is its place */
   private readPending(): void {
     for (const place of this.pending) {
-      if (this.findings.length > MAX_DIAGNOSTICS) break;
       const { value } = place;
       if (value === undefined || typeof value === 'boolean') continue;
       if (!isSpecObject(value)) this.reportValue(place, ANY_VALUE);
@@ -290,22 +349,27 @@ class SchemaWalk {
       if (target !== undefined) this.pending.push(target);
       if (!this.siblings || keywords.every((key) => DESCRIPTIVE_SIBLINGS.has(key))) return;
     }
-    for (const keyword of keywords) this.readKeyword(at(place, keyword));
+    for (const { path, message } of readKeywords(schema, this.tuples)?.problems ?? []) {
+      // The Swagger 2.0 conversion leaves a list of `items` out, and says so (`SWAGGER_NOT_CONVERTED`)
+      if (this.swagger && path[0] === 'items') continue;
+      this.report(path.reduce(at, place), message);
+    }
+    for (const keyword of keywords) if (SCHEMA_KEYWORDS.has(keyword)) this.readKeyword(at(place, keyword));
   }
 
   private readKeyword(place: Place): void {
     const { key: keyword, value } = place;
     if (MAP_KEYWORDS.has(keyword)) {
-      for (const name of keysOf(place)) this.pending.push(at(place, name));
+      for (const name of keysOf(place)) {
+        const member = at(place, name);
+        // A list there names properties
+        if (keyword !== 'dependencies' || !Array.isArray(member.value)) this.pending.push(member);
+      }
     } else if (LIST_KEYWORDS.has(keyword) || (keyword === 'items' && Array.isArray(value))) {
-      // The Swagger 2.0 conversion leaves a list of `items` out (`SWAGGER_NOT_CONVERTED`)
       if (!Array.isArray(value) || (this.swagger && keyword === 'items')) return;
       value.forEach((_, index) => this.pending.push(at(place, index)));
-    } else if (OPEN_KEYWORDS.has(keyword)) {
+    } else if (OPEN_KEYWORDS.has(keyword) || isSpecObject(value)) {
       this.pending.push(place);
-    } else if (OMITTED_KEYWORDS.has(keyword)) {
-      if (isSpecObject(value)) this.pending.push(place);
-      else if (value !== undefined && typeof value !== 'boolean') this.reportValue(place, `\`${keyword}\` is left out`);
     }
   }
 }

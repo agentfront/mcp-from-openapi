@@ -655,6 +655,27 @@ describe('fromArazzo components resolution', () => {
     expect(tool.outputSchema).toMatchObject({ properties: { billing: address, shipping: address } });
   });
 
+  it('leaves a wrong keyword of the inputs out, and reports it once where it was written (issue #115)', async () => {
+    const amount = { $ref: '#/components/inputs/amount' };
+    const doc = arazzoWith(
+      [
+        simpleWorkflow({
+          inputs: { type: 'object', properties: { petId: { type: 'string', maxLength: '9' }, a: amount, b: amount } },
+          outputs: { a: '$inputs.a' },
+        }),
+      ],
+      { components: { inputs: { amount: { type: 'float' } } } },
+    );
+    const onDiagnostic = jest.fn();
+    const [tool] = await fromArazzo(doc, { sources: sources(), onDiagnostic });
+    expect(tool.inputSchema).toMatchObject({ properties: { petId: { type: 'string' }, a: {}, b: {} } });
+    expect(JSON.stringify([tool.inputSchema, tool.outputSchema])).not.toMatch(/maxLength|float/);
+    expect(onDiagnostic.mock.calls.map(([{ code, path }]) => [code, path])).toEqual([
+      ['INVALID_SCHEMA', '/workflows/0/inputs/properties/petId/maxLength'],
+      ['INVALID_SCHEMA', '/components/inputs/amount/type'],
+    ]);
+  });
+
   it('rejects unknown, cyclic, wrong-group, and malformed references', async () => {
     const withInputs = (inputs: any, components: any = {}) =>
       arazzoWith([simpleWorkflow({ inputs, outputs: undefined })], { components });

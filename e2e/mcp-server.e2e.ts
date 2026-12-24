@@ -251,6 +251,53 @@ describe('story: one operation does not take the other tools away', () => {
     expect(codes).toEqual(['INVALID_FIELD_TYPE']);
   });
 
+  // A value JSON Schema does not allow is left out, where the client would refuse the whole list over it
+  it.each([
+    { type: 'int' },
+    { type: 'string', required: true },
+    { type: 'string', enum: [] },
+    { type: 'string', pattern: '(' },
+    { type: 'string', minLength: '1' },
+    { type: 'array', uniqueItems: 'yes' },
+    { type: 'object', additionalProperties: 'no' },
+    { allOf: { type: 'string' } },
+    { dependencies: { id: { type: 'int' } } },
+  ])('lists every tool when a schema holds %j (issue #115)', async (wrong) => {
+    const { tools, codes } = await toolsWith({ type: 'object', properties: { id: { type: 'integer' }, wrong } });
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(codes).toEqual(['INVALID_SCHEMA']);
+    expect(accepts(tools[1].outputSchema, { id: 'one' })).toBe(false);
+  });
+
+  // An empty line of YAML again, in place of the value of a keyword and not of a schema (issue #123)
+  it.each(['properties', 'allOf', 'anyOf', 'required', 'enum', 'type', 'patternProperties', '$defs', 'description'])(
+    'lists every tool when `%s:` is left empty (issue #115)',
+    async (keyword) => {
+      const empty = { [keyword]: null };
+      for (const schema of [{ type: 'object', ...empty }, { type: 'object', properties: { name: empty } }]) {
+        const body = { content: { 'application/json': { schema } } };
+        const responses = { '200': { description: 'The pet', ...body } };
+        const { tools, codes } = await toolsWith(schema, { requestBody: { required: true, ...body }, responses });
+
+        expect(await listed(tools)).toEqual(['health', 'getPet']);
+        expect(accepts(tools[1].outputSchema, { name: 'Rex' })).toBe(true);
+        expect(codes.filter((code) => code === 'INVALID_SCHEMA')).toHaveLength(2);
+      }
+    },
+  );
+
+  // The regular expressions of OpenAPI 3.0 take any escape; the client's take none that does nothing
+  it('keeps a pattern with a needless escape (issue #115)', async () => {
+    const pattern = '^\\d{3}\\-\\d{4}$';
+    const { tools, codes } = await toolsWith({ type: 'object', properties: { phone: { type: 'string', pattern } } });
+
+    expect(await listed(tools)).toEqual(['health', 'getPet']);
+    expect(codes).toEqual([]);
+    expect(accepts(tools[1].outputSchema, { phone: '555-1234' })).toBe(true);
+    expect(accepts(tools[1].outputSchema, { phone: '5551234' })).toBe(false);
+  });
+
   // No mistake of the document, where a name is given once: the tool uses the component twice
   it.each([
     { $id: 'https://api.example.com/schemas/address' },

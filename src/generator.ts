@@ -66,7 +66,7 @@ import {
 } from 'openapi-spec';
 import type { ParserOptions } from '@apidevtools/json-schema-ref-parser';
 import type { FileHandle } from 'node:fs/promises';
-import { isNeverSchema, isPresentSchema, isReferenceObject } from './types';
+import { isNeverSchema, isPresentSchema, isReferenceObject, shareReadings, type KeywordReadings } from './types';
 import {
   ParameterResolver,
   analyzeParameters,
@@ -873,8 +873,7 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
   if (properties && typeof properties === 'object') children.push(...Object.values(properties));
   for (const key of ['items', 'additionalProperties', 'contentSchema']) {
     const value = record[key];
-    if (Array.isArray(value)) children.push(...value); // tuple-style items
-    else if (value && typeof value === 'object') children.push(value);
+    if (value && typeof value === 'object') children.push(value);
   }
   for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
     if (Array.isArray(record[key])) children.push(...(record[key] as unknown[]));
@@ -1227,6 +1226,8 @@ export class OpenAPIToolGenerator {
   private validation?: Promise<ValidationResult>;
   /** Whether a schema of the document can bring a name into a tool, once that is known (`holdsSchemaNames`) */
   private schemaNames?: boolean;
+  /** What the keywords of the document's schemas hold, read once for all tools */
+  private readonly keywordReadings: KeywordReadings = new WeakMap();
   /** Whether the findings on the document's schemas are recorded, with `validate: false` (validation finds them itself) */
   private schemasRead = false;
   /** Diagnostics in the order first noticed, keyed by `diagnosticKey`; at most `MAX_DIAGNOSTICS` */
@@ -3049,11 +3050,11 @@ export class OpenAPIToolGenerator {
     // truncation cuts at (so work stays bounded by what the output keeps), and
     // both phases share the node budget
     const { maxDepth: maxSchemaDepth, maxNodes: maxSchemaNodes } = resolveSchemaLimits(options);
-    const schemaConversion = (depth: number) => ({
-      maxDepth: depth,
-      maxNodes: maxSchemaNodes,
-      sharedBudget: { nodes: 0, maxNodes: maxSchemaNodes * SHARED_CONVERSION_BUDGET_FACTOR },
-    });
+    const schemaConversion = (depth: number) => {
+      const sharedBudget = { nodes: 0, maxNodes: maxSchemaNodes * SHARED_CONVERSION_BUDGET_FACTOR };
+      shareReadings(sharedBudget, this.keywordReadings);
+      return { maxDepth: depth, maxNodes: maxSchemaNodes, sharedBudget };
+    };
 
     // Format resolution, then depth truncation (applied last, so the final
     // schemas are bounded). Floor of 1: depth 0 would strip the ROOT

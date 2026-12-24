@@ -31,6 +31,7 @@ import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-typ
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
 import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
+import { rememberLost, withLost } from './schema-keywords';
 
 /**
  * The media type of a `content` map that is read: the preferred one
@@ -1001,38 +1002,39 @@ const isAnnotationKeyword = (keyword: string): boolean => ANNOTATION_KEYWORDS.ha
  * as one schema: each keyword of every definition, an annotation taken from
  * the last that has it. When two set a constraint keyword differently, or
  * several constrain and one holds a `SIBLING_READ_KEYWORDS` keyword, the
- * `allOf` of all of them, which JSON Schema reads as every one applying. The
- * definitions are `toJsonSchema` results, so objects (a boolean one included).
+ * `allOf` of all of them, which JSON Schema reads as every one applying, with
+ * the annotations beside it (a `readOnly` is read there). A keyword left out
+ * over a mistake counts as it was written (`withLost`): `type: String` in one
+ * of them makes no upload of the other. The definitions are `toJsonSchema`
+ * results, so objects (a boolean one included).
  */
 function mergeDefinitions(definitions: unknown[]): unknown {
   if (definitions.length === 1) return definitions[0];
-  const constraining = (definitions as Record<string, unknown>[])
-    .map((definition) => Object.keys(definition).filter((keyword) => !isAnnotationKeyword(keyword)))
-    .filter((keywords) => keywords.length > 0);
-  const readsSiblings = constraining.some((keywords) => keywords.some((keyword) => SIBLING_READ_KEYWORDS.has(keyword)));
-  if (constraining.length > 1 && readsSiblings) return allOfDefinitions(definitions);
-  const merged: Record<string, unknown> = {};
-  for (const definition of definitions as Record<string, unknown>[]) {
-    for (const [keyword, value] of Object.entries(definition)) {
-      if (!isAnnotationKeyword(keyword) && Object.hasOwn(merged, keyword) && merged[keyword] !== value) {
-        return allOfDefinitions(definitions);
-      }
-      setOwnProperty(merged, keyword, value);
-    }
-  }
+  const converted = definitions as Record<string, unknown>[];
+  const written = converted.map(withLost);
+  const joined = isOneSchema(written);
+  const kept = ([keyword]: [string, unknown]): boolean => joined || isAnnotationKeyword(keyword);
+  const merged: Record<string, unknown> = joined ? {} : { allOf: definitions };
+  for (const [keyword, value] of joinKeywords(converted).filter(kept)) setOwnProperty(merged, keyword, value);
+  const lost = joinKeywords(written).filter((entry) => kept(entry) && merged[entry[0]] !== entry[1]);
+  rememberLost(merged, Object.fromEntries(lost));
   return merged;
 }
 
-/** The `allOf` of `definitions`, with the annotations the last to have each sets beside it (a `readOnly` is read there) */
-function allOfDefinitions(definitions: unknown[]): Record<string, unknown> {
-  const schema: Record<string, unknown> = { allOf: definitions };
-  for (const definition of definitions as Record<string, unknown>[]) {
-    for (const [keyword, value] of Object.entries(definition)) {
-      if (isAnnotationKeyword(keyword)) setOwnProperty(schema, keyword, value);
-    }
-  }
-  return schema;
+/** Whether the keywords of all `definitions` in one schema say the same as every one applying */
+function isOneSchema(definitions: Record<string, unknown>[]): boolean {
+  const constraints = definitions
+    .map((definition) => Object.entries(definition).filter(([keyword]) => !isAnnotationKeyword(keyword)))
+    .filter((entries) => entries.length > 0);
+  if (constraints.length > 1 && constraints.flat().some(([keyword]) => SIBLING_READ_KEYWORDS.has(keyword))) return false;
+  const values = new Map(constraints.flat());
+  return constraints.flat().every(([keyword, value]) => values.get(keyword) === value);
 }
+
+/** Each keyword of every one of `definitions`, with the value of the last that has it */
+const joinKeywords = (definitions: Record<string, unknown>[]): [string, unknown][] => [
+  ...new Map(definitions.flatMap((definition) => Object.entries(definition))),
+];
 
 /** Keywords that, unless `false`, let a body (or `allOf` member) hold properties it does not name */
 const OPENING_KEYWORDS = ['additionalProperties', 'unevaluatedProperties'] as const;
@@ -1183,9 +1185,11 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
     if (entered.has(member)) return true;
     entered.add(member);
     const record = member as Record<string, unknown>;
-    if (WHOLE_BODY_KEYWORDS.some((keyword) => record[keyword] !== undefined)) return false;
+    // A keyword left out over a mistake in it still says that the body can hold other properties
+    const written = withLost(member);
+    if (WHOLE_BODY_KEYWORDS.some((keyword) => written[keyword] !== undefined)) return false;
     // Other properties the body accepts could not be sent through a closed input
-    if (OPENING_KEYWORDS.some((keyword) => record[keyword] !== undefined && record[keyword] !== false)) return false;
+    if (OPENING_KEYWORDS.some((keyword) => written[keyword] !== undefined && written[keyword] !== false)) return false;
     frames.push({ schema: record, members: Array.isArray(record['allOf']) ? record['allOf'] : [], next: 0 });
     return true;
   };
@@ -1330,7 +1334,7 @@ function acceptsNoProperty(schema: unknown): boolean {
 
 /** A readOnly property is never sent in a request (OpenAPI Schema Object `readOnly`) */
 function isReadOnly(schema: unknown): boolean {
-  return isSpecObject(schema) && schema['readOnly'] === true;
+  return isSpecObject(schema) && withLost(schema)['readOnly'] === true;
 }
 
 /**
@@ -1342,7 +1346,8 @@ function isReadOnly(schema: unknown): boolean {
 function isBinarySchema(schema: JsonSchema): boolean {
   /* c8 ignore next -- defensive: callers pass toJsonSchema results, which are always objects */
   if (!schema || typeof schema !== 'object') return false;
-  const record = schema as Record<string, unknown>;
+  // `type: Object`, left out over the mistake, is still no missing `type`
+  const record = withLost(schema);
   if (record['format'] === 'binary') return true;
   return (
     typeof record['contentMediaType'] === 'string' &&

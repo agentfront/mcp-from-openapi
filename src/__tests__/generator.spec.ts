@@ -8240,13 +8240,15 @@ describe('OpenAPI 3.2 parameters and responses: review fixes (issue #55)', () =>
       );
       const tools = await generator.generateTools();
       expect(tools).toHaveLength(2);
+      // The empty `type` list accepts any value, as no `type` does
       expect(diagnostics(generator)).toEqual([
+        ['INVALID_SCHEMA', '/paths/~1a/get/parameters/4/content/application~1json/schema/type'],
         ['COOKIE_CONTENT_NOT_SENDABLE', '/paths/~1a/parameters/0'],
         ['COOKIE_CONTENT_NOT_SENDABLE', '/paths/~1a/get/parameters/3'],
         ['COOKIE_CONTENT_NOT_SENDABLE', '/paths/~1a/get/parameters/4'],
         ['COOKIE_CONTENT_NOT_SENDABLE', '/paths/~1a/get/parameters/5'],
       ]);
-      expect(generator.getDiagnostics()[0].message).toBe(
+      expect(generator.getDiagnostics()[1].message).toBe(
         'Parameter "prefs" (in: "cookie") is sent as "application/json", but its schema allows a string, an object ' +
           'or an array, whose JSON text holds characters a cookie value cannot carry (\'"\', \',\'); a call with such a ' +
           'value fails, only a number, boolean or null can be sent',

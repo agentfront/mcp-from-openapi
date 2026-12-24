@@ -63,7 +63,7 @@ interface Holder {
 }
 
 /** Keywords whose value is a map of subschemas */
-const MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', 'dependencies', ...SCHEMA_MAP_KEYWORDS]);
+const MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', ...SCHEMA_MAP_KEYWORDS]);
 /** Keywords whose value is one subschema or a list of them */
 const SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
   ...['items', 'additionalProperties', 'not'],

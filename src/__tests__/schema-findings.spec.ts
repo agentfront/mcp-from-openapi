@@ -1,6 +1,7 @@
+import Ajv2020 from 'ajv/dist/2020';
 import { OpenAPIToolGenerator } from '../generator';
 import { schemaFindings } from '../schema-findings';
-import { MAX_DIAGNOSTICS, type LoadOptions } from '../types';
+import type { LoadOptions } from '../types';
 import { Validator } from '../validator';
 
 const json = (schema: unknown) => ({ 'application/json': { schema } });
@@ -58,9 +59,9 @@ describe('a value that is no schema, where a schema belongs (issue #123)', () =>
     const at = '/paths/~1pets/get/responses/200/content/application~1json/schema';
 
     expect(found(document({ '/pets': { get: answers({ not: null, contains: null, if: 3, then: {} }) } }))).toEqual([
-      `${at}/not: ${notASchema('null', '`not` is left out')}`,
-      `${at}/contains: ${notASchema('null', '`contains` is left out')}`,
-      `${at}/if: ${notASchema('3', '`if` is left out')}`,
+      `${at}/not: \`not\` must be a schema (an object or a boolean), found null; it is left out`,
+      `${at}/contains: \`contains\` must be a schema (an object or a boolean), found null; it is left out`,
+      `${at}/if: \`if\` must be a schema (an object or a boolean), found 3; it is left out, and with it \`then\``,
     ]);
   });
 
@@ -147,6 +148,125 @@ describe('a value that is no schema, where a schema belongs (issue #123)', () =>
     expect(paths(doc)).toEqual([
       '/paths/~1pets/additionalOperations/LINK/responses/200/content/application~1json/schema/items',
     ]);
+  });
+});
+
+describe('a keyword with a value JSON Schema does not allow (issue #115)', () => {
+  const pet = {
+    type: 'object',
+    properties: {
+      age: { type: 'int' },
+      name: { type: 'string', required: true },
+      status: { type: 'string', enum: [] },
+      phone: { type: 'string', pattern: '^\\d{3}\\-\\d{4}$' },
+      code: { type: 'string', pattern: '(' },
+      tags: { type: 'array', items: { type: ['string', null] }, minItems: '1' },
+    },
+    patternProperties: { '[': {} },
+    additionalProperties: false,
+  };
+  const doc = document(
+    {
+      '/pets': {
+        get: { operationId: 'list', ...answers({ type: 'array', items: { $ref: '#/components/schemas/Pet' } }) },
+      },
+      '/pet': {
+        post: {
+          operationId: 'add',
+          parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer', maximum: '10' } }],
+          requestBody: { content: json({ $ref: '#/components/schemas/Pet' }) },
+          ...answers({ $ref: '#/components/schemas/Pet' }),
+        },
+      },
+    },
+    { components: { schemas: { Pet: pet } } },
+  );
+  const wrong = [
+    '/components/schemas/Pet/patternProperties/[',
+    '/components/schemas/Pet/properties/age/type',
+    '/components/schemas/Pet/properties/name/required',
+    '/components/schemas/Pet/properties/status/enum',
+    '/components/schemas/Pet/properties/code/pattern',
+    '/components/schemas/Pet/properties/tags/minItems',
+    '/components/schemas/Pet/properties/tags/items/type/1',
+  ];
+
+  it('is reported once at its place, however many operations use it, but not a pattern that can be kept', () => {
+    expect(paths(doc)).toEqual([...wrong, '/paths/~1pet/post/parameters/0/schema/maximum']);
+    expect(found(doc)[2]).toBe(
+      `${wrong[2]}: \`required\` must be a list of property names, each once, found true; it is left out`,
+    );
+  });
+
+  it.each([true, false])('keeps the document valid and every tool usable, with `validate: %p`', async (validate) => {
+    const generator = await OpenAPIToolGenerator.fromJSON(doc, { validate });
+    const tools = await generator.generateTools();
+    const diagnostics = generator.getDiagnostics();
+    const result = await generator.validate();
+
+    expect(result.valid).toBe(true);
+    expect(result.warnings?.map(({ code, path }) => [code, path])).toEqual(
+      diagnostics.map(({ code, path }) => [code, path]),
+    );
+    expect(diagnostics.map(({ code, path }) => [code, path])).toEqual(
+      paths(doc).map((path) => ['INVALID_SCHEMA', path]),
+    );
+
+    expect(tools.map(({ name }) => name)).toEqual(['add', 'list']);
+    const [add, list] = tools;
+    for (const [schema, value] of [
+      [add.inputSchema, { limit: 3, body: { age: 'three', status: 'lost', tags: [null], other: 1 } }],
+      [add.outputSchema, { age: 'three', status: 'lost', tags: [null], other: 1 }],
+      [list.inputSchema, {}],
+      [list.outputSchema, [{ age: 3 }]],
+    ] as const) {
+      const ajv = new Ajv2020({ strict: false, validateFormats: false });
+      expect(ajv.validateSchema(schema!)).toBe(true);
+      expect(ajv.validate(schema!, value)).toBe(true);
+    }
+    // What the document says correctly still holds
+    expect(new Ajv2020({ strict: false }).validate(add.outputSchema!, { name: 5 })).toBe(false);
+    expect(add.outputSchema).toMatchObject({
+      type: 'object',
+      properties: {
+        age: {},
+        name: { type: 'string' },
+        status: { type: 'string' },
+        phone: { type: 'string', pattern: '^\\d{3}-\\d{4}$' },
+        code: { type: 'string' },
+        tags: { type: 'array', items: {} },
+      },
+    });
+    expect(add.outputSchema).toHaveProperty('patternProperties', {});
+    expect(add.outputSchema).not.toHaveProperty('additionalProperties');
+  });
+
+  it('is found in the schemas of `dependencies`, whose lists hold names', () => {
+    const dependencies = { a: { type: 'int' }, b: ['c'], c: null, d: { items: null } };
+    const at = '/paths/~1a/get/responses/200/content/application~1json/schema/dependencies';
+    expect(paths(document({ '/a': { get: answers({ dependencies }) } }))).toEqual([
+      `${at}/a/type`,
+      `${at}/c`,
+      `${at}/d/items`,
+    ]);
+  });
+
+  it('is not a list of `items` where the document names a dialect that has it', () => {
+    const tuple = { type: 'array', items: [{ type: 'string' }, { type: 'int' }] };
+    const read = (jsonSchemaDialect: unknown, openapi = '3.1.0', schema: object = tuple) =>
+      paths({ ...document({ '/a': { get: answers(schema) } }, { openapi }), jsonSchemaDialect });
+    const at = '/paths/~1a/get/responses/200/content/application~1json/schema/items';
+
+    for (const dialect of ['http://json-schema.org/draft-07/schema#', 'https://json-schema.org/draft/2019-09/schema'])
+      expect(read(dialect)).toEqual([`${at}/1/type`]);
+    expect(read('http://json-schema.org/draft-07/schema#', '3.1.0', { ...tuple, additionalItems: false })).toEqual([
+      at,
+      `${at}/1/type`,
+    ]);
+    // OpenAPI 3.0 has no such field
+    expect(read('http://json-schema.org/draft-07/schema#', '3.0.3')).toEqual([at, `${at}/1/type`]);
+    for (const dialect of ['https://json-schema.org/draft/2020-12/schema', { toString: 1 }, undefined])
+      expect(read(dialect)).toEqual([at, `${at}/1/type`]);
   });
 });
 
@@ -518,6 +638,7 @@ describe('Swagger 2.0', () => {
           parameters: [
             { name: 'pet', in: 'body', schema: { $ref: '#/definitions/Pet' } },
             { name: 'q', in: 'query', type: 'string', schema: null },
+            { name: 'ids', in: 'query', required: true, type: 'array', items: { type: 'int' }, maxItems: '5' },
           ],
           responses: { 200: { description: 'OK', schema: { type: 'array', items: null } } },
         },
@@ -540,20 +661,22 @@ describe('Swagger 2.0', () => {
 
     expect(valid).toBe(true);
     expect(warnings?.map(({ path }) => path)).toEqual([
+      '/paths/~1pets/post/parameters/2/maxItems',
+      '/paths/~1pets/post/parameters/2/items/type',
       '/paths/~1pets/post/responses/200/schema/items',
       '/definitions/Pet/properties/name',
       '/paths/~1any/post/parameters/0/schema',
     ]);
     expect(tools.map((tool) => [tool.name, Object.keys(tool.inputSchema.properties ?? {})])).toEqual([
       ['any', ['body']],
-      ['addPet', ['q', 'id', 'name']],
+      ['addPet', ['q', 'ids', 'id', 'name']],
     ]);
     expect(
       generator
         .getDiagnostics()
         .filter(({ code }) => code === 'INVALID_SCHEMA')
         .map(({ document }) => document),
-    ).toEqual(['source', 'source', 'source']);
+    ).toEqual(['source', 'source', 'source', 'source', 'source']);
   });
 });
 
@@ -581,32 +704,57 @@ describe('a Swagger 2.0 response without a schema of its own', () => {
 describe('limits', () => {
   const many = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`p${index}`, null]));
 
-  it('stops after the first finding a full list has no room for', async () => {
-    const doc = document({
-      '/a': { get: answers({ properties: many(5_000) }) },
-      '/b': { get: answers({ properties: many(5) }) },
-    });
-    expect(schemaFindings(doc)).toHaveLength(MAX_DIAGNOSTICS + 1);
+  it('lists the first hundred findings, and says how many more there are', () => {
+    // Twice the same, as a YAML alias makes it: what is not listed is counted once too
+    const shared = { properties: many(150) };
+    const doc = (count: number) =>
+      document({
+        '/a': { get: answers({ properties: many(count) }) },
+        '/b': { get: answers({ anyOf: [shared, shared] }) },
+      });
 
-    const { warnings } = await new Validator().validate(doc);
-    expect(warnings).toHaveLength(MAX_DIAGNOSTICS + 1);
-    expect(warnings?.at(-1)?.code).toBe('DIAGNOSTICS_TRUNCATED');
-    // The warnings the validator always gave come first
-    expect(warnings?.slice(0, 3).map(({ code }) => code)).toEqual([
-      'NO_OPERATION_ID',
-      'NO_OPERATION_ID',
-      'INVALID_SCHEMA',
-    ]);
+    const findings = schemaFindings(doc(5_000));
+    expect(findings).toHaveLength(101);
+    expect(findings[99].path).toMatch(/\/p99$/);
+    expect(findings[100]).toEqual({
+      severity: 'warning',
+      code: 'DIAGNOSTICS_TRUNCATED',
+      message: 'The schemas hold 5050 more mistakes; only the first 100 are listed',
+    });
+    expect(found(document({ '/a': { get: answers({ properties: many(100) }) } }))).toHaveLength(100);
+    expect(schemaFindings(document({ '/a': { get: answers({ properties: many(101) }) } })).at(-1)?.message).toBe(
+      'The schemas hold 1 more mistake; only the first 100 are listed',
+    );
   });
 
-  it('keeps no more than that of media types without a schema either', () => {
+  it('counts media types without a schema too', () => {
     const responses = Object.fromEntries(
       Array.from({ length: 400 }, (_, index) => [
         100 + index,
         { description: 'R', content: { 'a/a': { schema: null }, 'a/b': { schema: null }, 'a/c': { schema: null } } },
       ]),
     );
-    expect(schemaFindings(document({ '/a': { get: { responses } } }))).toHaveLength(MAX_DIAGNOSTICS + 1);
+    expect(schemaFindings(document({ '/a': { get: { responses } } })).at(-1)?.message).toMatch(/ 1100 more mistakes;/);
+  });
+
+  it('leaves room in the diagnostics for what matters more', async () => {
+    const mistakes = Array.from({ length: 1_100 }, (_, index) => [`p${index}`, { type: 'string', required: true }]);
+    const parameters = [{ name: 'q', in: 'query', required: true, schema: { not: {} } }];
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      document({
+        '/a': { get: answers({ properties: Object.fromEntries(mistakes) }) },
+        '/b': { get: { operationId: 'b', parameters, responses: { 204: { description: 'Done' } } } },
+      }),
+    );
+    await generator.generateTools();
+
+    const codes = generator.getDiagnostics().map(({ code }) => code);
+    expect(codes).toEqual([
+      'NO_OPERATION_ID',
+      ...Array(100).fill('INVALID_SCHEMA'),
+      'DIAGNOSTICS_TRUNCATED',
+      'REQUIRED_INPUT_ACCEPTS_NOTHING',
+    ]);
   });
 
   it('reads a component many operations share once', () => {
