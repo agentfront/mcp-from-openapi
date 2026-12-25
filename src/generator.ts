@@ -2536,19 +2536,20 @@ export class OpenAPIToolGenerator {
           });
         } catch (error: unknown) {
           if (runFailures.has(error as object)) throw error;
+          // It can quote the document: nothing a terminal or a log obeys is printed, and no more than this
           /* c8 ignore next */
-          const errorMessage = error instanceof Error ? error.message : String(error);
+          const reason = messageText(error instanceof Error ? error.message : String(error), DEREFERENCE_ERROR_MAX_LENGTH);
           // One skipped on purpose has its reason in a diagnostic already
           if (!skippedOperations.has(error as object)) {
-            console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, errorMessage);
+            console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, reason);
             this.addDiagnostic({
               severity: 'warning',
               code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
-              message: `${operationLabel(method, pathStr)} makes no tool: ${messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH)}`,
+              message: `${operationLabel(method, pathStr)} makes no tool: ${reason}`,
               path: operationPointer(pathStr, entry),
             });
           }
-          operations.push({ path: pathStr, pathItem, entry, reason: messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH) });
+          operations.push({ path: pathStr, pathItem, entry, reason });
         }
       }
     }

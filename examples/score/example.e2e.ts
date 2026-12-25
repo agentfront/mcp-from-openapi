@@ -53,20 +53,21 @@ describe('example: score', () => {
     try {
       const evil = '\u001b[2J\u009b2J\n::error::pwned\n##[error]pwned##vso[task.complete]';
       const operation = { operationId: evil, summary: evil, parameters: [{ name: evil, in: 'query', schema: {} }], responses: {} };
-      // The library warns of a tool it cannot make
-      const tooLarge = { ...operation, 'x-mcp': { meta: { list: Array(25001).fill(0) } } };
-      const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 }, put: tooLarge } } };
+      // The library warns of a tool it cannot make, and quotes the spec
+      const tooDeep = JSON.parse('['.repeat(1100) + ']'.repeat(1100));
+      const broken = { ...operation, parameters: [{ name: 'q', in: 'query', schema: { type: 'string', [`x-${evil}`]: tooDeep } }] };
+      const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 }, put: broken } } };
       writeFileSync(join(folder, 'openapi.json'), JSON.stringify(spec));
 
       // The error of one it cannot read quotes it
       writeFileSync(join(folder, 'broken.yaml'), `openapi: "3.0.3${evil}`);
 
-      const [scored, broken] = ['openapi.json', 'broken.yaml'].map((file) => run(join(folder, file)));
-      expect([scored.status, broken.status]).toEqual([0, 2]);
+      const [scored, unread] = ['openapi.json', 'broken.yaml'].map((file) => run(join(folder, file)));
+      expect([scored.status, unread.status]).toEqual([0, 2]);
       expect(scored.stdout).toContain('The tools that need it most:');
-      expect(scored.stderr).toMatch(/^Failed to generate tool for PUT /);
-      expect(broken.stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
-      for (const { stdout, stderr } of [scored, broken]) {
+      expect(scored.stderr).toMatch(/^Failed to generate tool for PUT .+: The `x-.+\n$/);
+      expect(unread.stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
+      for (const { stdout, stderr } of [scored, unread]) {
         expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::|##\w*\[/m);
       }
     } finally {
