@@ -62,7 +62,7 @@ interface SpecDiagnostic {
 
 **`lint()`** lints the overlay-patched, dereferenced document for agent-readiness (see [Curation](./curation.md#lint)); validation never gates it. A Swagger 2.0 document is converted first and its OpenAPI 3.0 form is linted, so the findings are those of its tools; loaded with `dereference: false` it throws the `ParseError` of `DEREFERENCE_REQUIRED`.
 
-**`score(options)`** rates how well an agent can use the tools `generateTools(options)` makes, from 0 to 100, with what each issue costs and how to fix it (see [Score](./score.md)). Validation never gates it: an invalid document is scored too, with at most 50, and an operation that makes no tool counts as 0. It records the diagnostics `generateTools(options)` records and throws what `lint()` throws.
+**`score(options)`** rates how well an agent can use the tools `generateTools(options)` makes, from 0 to 100, with what each issue costs and how to fix it (see [Score](./score.md)). Validation never gates it: an invalid document is scored too, with at most 50, and an operation that makes no tool counts as 0. It records the diagnostics `generateTools(options)` records, and throws what `lint()` throws and the `SchemaError` of `maxTotalSchemaNodes`.
 
 **`getDocument()`** returns the generator's own document (not a copy): as loaded after overlays, dereferenced once generation, `lint()` or `validate()` (for a document that references other documents) has run, and, for a Swagger 2.0 document, the OpenAPI 3.0.3 conversion once generation or `lint()` has run. See [The three states of `getDocument()`](./openapi-versions.md#the-three-states-of-getdocument).
 
@@ -376,6 +376,20 @@ interface ScoreReport {
   issues: ScoreIssue[]; // about the whole document
   fixes: ScoreFix[]; // { code, tools, gain, hint }, what to fix first
   tools: ToolScore[]; // one per operation the options select
+}
+
+interface ToolScore {
+  name?: string; // absent when the operation makes no tool
+  title?: string;
+  method?: string; // absent for a path whose $ref was not read
+  path: string;
+  pointer: string; // JSON Pointer of the operation
+  score: number;
+  grade: ScoreGrade;
+  categories: Record<ScoreCategory, number>;
+  tokens: number;
+  outputSchemaTokens: number;
+  issues: ScoreIssue[]; // { code, severity, category, points, message, hint }
 }
 ```
 

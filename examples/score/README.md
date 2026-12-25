@@ -37,6 +37,8 @@ The tools that need it most:
 
 In your own project the script works as it is, with `mcp-from-openapi` installed. It is plain JavaScript, so that Node runs it without a build step.
 
+It sends no request but those that load the spec: the URL you give it, and each other document a `$ref` of the spec points to. For a spec you do not trust, load it with `{ secureDefaults: true }`, which reads no other document.
+
 [example.e2e.ts](./example.e2e.ts) runs it on two of the [vendored real specs](https://github.com/agentfront/mcp-from-openapi/tree/main/e2e/fixtures), as part of `yarn build && yarn test:e2e`.
 
 Related docs: [Score](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/score.md) · [Curation](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/curation.md)

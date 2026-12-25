@@ -182,11 +182,11 @@ interface ParameterSummary {
 /** At most this many names are listed in a message */
 const LISTED_NAMES = 10;
 
-/** `names` for a message, at most `LISTED_NAMES` of them: `a, b, c and 7 more`. Internal. */
-export function listNames(names: string[]): string {
+/** `names` for a message, at most `LISTED_NAMES` of them, each cut to `maxLength`: `a, b, c and 7 more`. Internal. */
+export function listNames(names: string[], maxLength?: number): string {
   const listed = names
     .slice(0, LISTED_NAMES)
-    .map((name) => messageText(name))
+    .map((name) => messageText(name, maxLength))
     .join(', ');
   return names.length > LISTED_NAMES ? `${listed} and ${names.length - LISTED_NAMES} more` : listed;
 }

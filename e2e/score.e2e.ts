@@ -19,7 +19,8 @@ import Ajv2019 from 'ajv/dist/2019';
 import Ajv2020 from 'ajv/dist/2020';
 import * as yaml from 'yaml';
 import { OpenAPIToolGenerator } from '../src';
-import type { GenerateOptions, OverlayDocument, ScoreReport } from '../src';
+import { SCORE_WEIGHTS } from '../src';
+import type { GenerateOptions, LoadOptions, OverlayDocument, ScoreReport } from '../src';
 import { findSchemaProblems } from '../src/schema-problem';
 import { CHECKS } from '../src/score';
 import { fixturePath, loadFixture } from './helpers/fixtures';
@@ -119,6 +120,7 @@ describe('story: score, fix with an overlay, score again', () => {
 interface Change {
   actions?: OverlayDocument['actions'];
   options?: GenerateOptions;
+  load?: LoadOptions;
 }
 
 const GOOD = `
@@ -162,6 +164,7 @@ const set = (target: string, update: unknown) => ({ target, update });
 const drop = (target: string) => ({ target, remove: true });
 const does = (...actions: NonNullable<Change['actions']>): Change => ({ actions });
 const generatesWith = (options: GenerateOptions): Change => ({ options });
+const named = (toolNameGenerator: (path: string, method: string) => string): Change => generatesWith({ namingStrategy: { toolNameGenerator } });
 /** `count` objects inside each other, the innermost with 60 properties */
 const deep = (count: number): object =>
   count === 0
@@ -196,6 +199,10 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
       does(set(POST, { security: [{ key: [] }] }), set('$.components', { securitySchemes: {} })),
       does(set('$.components.securitySchemes', { key: { type: 'http', scheme: 'bearer' } })),
     ],
+    [
+      { ...does(set('$.paths', { '/shops': { $ref: './shops.yaml' } })), load: { secureDefaults: true } },
+      does(drop("$.paths['/shops']"), set('$.paths', { '/shops': { get: { operationId: 'listShops', responses: { '200': answer } } } })),
+    ],
   ],
   'missing-description': [[does(drop(`${POST}.summary`)), does(set(POST, { summary: 'Create an order for a customer.' }))]],
   'vague-description': [
@@ -209,7 +216,12 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
     [does(set('$.paths.*.*', { summary: 'Work with the orders of a customer.' })), does(set(POST, { summary: 'Create an order for a customer.' }))],
   ],
   'missing-operation-id': [[does(drop(`${POST}.operationId`)), does(set(POST, { operationId: 'createOrder' }))]],
-  'duplicate-name': [[does(set(GET, { operationId: 'createOrder' })), does(set(GET, { operationId: 'listOrders' }))]],
+  'duplicate-name': [
+    [does(set(GET, { operationId: 'createOrder' })), does(set(GET, { operationId: 'listOrders' }))],
+    [does(set(GET, { operationId: 'order/new' }), set(POST, { operationId: 'order new' })), does(set(GET, { operationId: 'order/list' }))],
+    [does(set('$.paths.*.*', { 'x-mcp': { name: 'order' } })), does(set(GET, { 'x-mcp': { name: 'orders' } }))],
+    [named(() => 'order'), named((_, method) => `${method}_order`)],
+  ],
   'cut-name': [
     [
       does(set(POST, { operationId: `createOrder${'ForACustomer'.repeat(5)}` })),
@@ -243,6 +255,11 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
       does(set(BODY, { additionalProperties: { type: 'string' } })),
       does(drop(`${POST}.requestBody`)),
     ],
+    [
+      does(drop(`${BODY}.properties`), set(BODY, { additionalProperties: false })),
+      does(set(BODY, { properties: { sku: { type: 'string', description: 'What to order.' } } })),
+      does(drop(`${POST}.requestBody`)),
+    ],
   ],
   'untyped-inputs': [
     [does(drop(`${SKU}.type`)), does(set(SKU, { type: 'string' }))],
@@ -261,6 +278,15 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
     [
       does(drop(SKU), set(BODY, { properties: { sku: { $ref: '#/components/schemas/Sku', description: 'What to order.' } } })),
       does(set('$.components.schemas.Sku', { description: 'What to order.' })),
+    ],
+    [
+      does(drop(SKU), set(BODY, { properties: { sku: { allOf: [{ $ref: '#/components/schemas/Sku' }] } } })),
+      does(set('$.components.schemas.Sku', { description: 'What to order.' })),
+      does(set(SKU, { description: 'What to order.' })),
+    ],
+    [
+      does(drop(`${POST}.requestBody.content['application/json']`), set(`${POST}.requestBody`, { content: { 'image/png': {} } })),
+      does(set(`${POST}.requestBody.content['image/png']`, { schema: { description: 'A photo of what to order.' } })),
     ],
   ],
   'missing-request-example': [
@@ -283,6 +309,7 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
       does(set(`${POST}.responses['201']`, { content: {} })),
       does(drop(`${POST}.responses['201']`), set(`${POST}.responses`, { '204': { description: 'Created' } })),
     ],
+    [does(drop(`${GET}.responses['200'].content`)), does(set(`${GET}.responses['200']`, answer))],
     [generatesWith({ maxSchemaDepth: 1 }), generatesWith({ maxSchemaDepth: 10 })],
   ],
   'missing-error-response': [
@@ -302,16 +329,19 @@ const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[
   ],
   'heavy-output-schema': [
     [does(set('$.components.schemas.Order.properties', { part: deep(3) })), generatesWith({ maxSchemaDepth: 3 }), generatesWith({ maxProperties: 5 })],
+    [does(set('$.components.schemas.Order', { description: 'An order. '.repeat(30000) })), generatesWith({ maxDescriptionLength: 100 })],
   ],
 };
 
+const scoreWith = async (...changes: Change[]): Promise<ScoreReport> => {
+  const actions = changes.flatMap((change) => change.actions ?? []);
+  const overlays = actions.length === 0 ? [] : [{ overlay: '1.0.0', info: { title: 'Changes', version: '1' }, actions }];
+  const load = Object.assign({ overlays }, ...changes.map((change) => change.load)) as LoadOptions;
+  const options = Object.assign({}, ...changes.map((change) => change.options)) as GenerateOptions;
+  return (await OpenAPIToolGenerator.fromYAML(GOOD, load)).score(options);
+};
+
 describe('story: every hint takes its issue away when it is followed to the letter', () => {
-  const scoreWith = async (...changes: Change[]): Promise<ScoreReport> => {
-    const actions = changes.flatMap((change) => change.actions ?? []);
-    const overlays = actions.length === 0 ? [] : [{ overlay: '1.0.0', info: { title: 'Changes', version: '1' }, actions }];
-    const options = Object.assign({}, ...changes.map((change) => change.options)) as GenerateOptions;
-    return (await OpenAPIToolGenerator.fromYAML(GOOD, { overlays })).score(options);
-  };
   const codes = ({ issues, fixes }: ScoreReport) => new Set([...issues, ...fixes].map(({ code }) => code));
 
   it('from a document without an issue', async () => {
@@ -482,10 +512,44 @@ describe.each([
 describe('story: docs/score.md', () => {
   const page = readFileSync(join(__dirname, '..', 'docs', 'score.md'), 'utf8');
 
-  it('lists every check', () => {
-    // `missing-description`, not the categories of the first table
-    const listed = [...page.matchAll(/^\| `([a-z]+-[a-z-]+)` /gm)].map(([, code]) => code);
-    expect(listed.sort()).toEqual(Object.keys(CHECKS).sort());
+  /** The rows of the tables of issues: `| `cut-name` | `info` | 3 | ... |`, not those of the categories */
+  const rows = page.split(/^### /m).flatMap((section) =>
+    [...section.matchAll(/^\| `([a-z]+-[a-z-]+)` +\| `(\w+)` +\| ([^|]+?) +\|/gm)].map(([, code, severity, points]) => ({
+      code: code as keyof typeof CHECKS,
+      severity,
+      points,
+      category: section.slice(0, section.indexOf('\n')).toLowerCase(),
+    })),
+  );
+
+  it('lists every check with its category, its severity and its points', async () => {
+    expect(rows.map(({ code }) => code).sort()).toEqual(Object.keys(CHECKS).sort());
+    for (const { code, severity, points, category } of rows) {
+      const check: { severity: string; category?: string } = CHECKS[code];
+      expect([code, severity, category in SCORE_WEIGHTS ? category : undefined]).toEqual([code, check.severity, check.category]);
+
+      const found = new Set<number>();
+      for (const [spoil] of HINTS[code]) {
+        const report = await scoreWith(spoil);
+        const issues = [...report.issues, ...report.tools.flatMap((tool) => tool.issues)].filter((one) => one.code === code);
+        for (const issue of issues) found.add(points.startsWith('down to') ? report.score : issue.points);
+      }
+      // `20 or 5` lists them all, `up to 15` and `1 to 10` say the most
+      const [most, ...others] = points.match(/\d+/g)!.map(Number).sort((a, b) => b - a);
+      expect([code, Math.max(...found)]).toEqual([code, most]);
+      if (/^\d+( or \d+)?$/.test(points)) expect([code, ...[...found].sort((a, b) => b - a)]).toEqual([code, most, ...others]);
+    }
+  });
+
+  it('gives the points of each category and the scores of each grade', async () => {
+    const weights = [...page.matchAll(/^\| `([a-z]+)` +\| (\d+) +\|/gm)].map(([, category, points]) => [category, Number(points)]);
+    expect(Object.fromEntries(weights)).toEqual(SCORE_WEIGHTS);
+
+    const limits = [...page.matchAll(/([A-D]) from (\d+)/g)].map(([, grade, from]) => [grade, Number(from)] as const);
+    expect(limits).toHaveLength(4);
+    const { tools } = await (await OpenAPIToolGenerator.fromFile(fixturePath('netlify-trimmed-2.0.json'))).score({ maxToolNameLength: 12 });
+    for (const { score, grade } of tools) expect([score, grade]).toEqual([score, limits.find(([, from]) => score >= from)?.[0] ?? 'F']);
+    expect(new Set(tools.map(({ grade }) => grade)).size).toBeGreaterThan(2);
   });
 
   it('shows what its examples give', async () => {
@@ -506,9 +570,13 @@ describe('story: docs/score.md', () => {
 
   it('shows a tool of the petstore as it is', async () => {
     const report = await (await OpenAPIToolGenerator.fromFile(fixturePath('petstore-3.0.yaml'))).score();
-    const pet = report.tools.find(({ name }) => name === 'deletePet')!;
-    expect(pet).toMatchObject({ title: 'Deletes a pet.', pointer: '/paths/~1pet~1{petId}/delete', score: 75, grade: 'C', tokens: 85, outputSchemaTokens: 52 });
-    expect(pet.categories).toEqual({ discovery: 83, inputs: 67, outputs: 60, size: 100 });
-    expect(pet.issues[0]).toMatchObject({ code: 'credential-input', severity: 'warning', category: 'inputs', points: 10 });
+    const [, comment] = /'deletePet'\);\n((?:\/\/.*\n)+)/.exec(page)!;
+    // Without its notes (`<- where to fix it`), and the first issue only, as `...` stands for the others
+    const shown = comment.replace(/^\/\/ +\.\.\.$|^\/\/|\s*<-.*$/gm, '');
+    const { issues, ...tool } = new Function(`return (${shown})`)() as Record<string, unknown> & { issues: object[] };
+
+    const { issues: found, ...pet } = report.tools.find(({ name }) => name === 'deletePet')!;
+    expect(tool).toEqual(pet);
+    expect(issues).toEqual([found[0]]);
   });
 });

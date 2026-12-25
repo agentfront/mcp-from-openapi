@@ -1035,6 +1035,11 @@ function matchesAnyGlob(path: string, globs: string[]): boolean {
   return globs.some((glob) => matchesGlob(normalizeEscapes(glob), canonicalPath));
 }
 
+/** Whether the path globs of the options select a path */
+function matchesPathFilters(path: string, { includePaths, excludePaths }: GenerateOptions): boolean {
+  return (!includePaths || matchesAnyGlob(path, includePaths)) && !(excludePaths && matchesAnyGlob(path, excludePaths));
+}
+
 /**
  * Trim leading/trailing underscores without regex — `/_+$/`-style trailing
  * repetition is polynomial on adversarial inputs (CodeQL js/polynomial-redos),
@@ -2276,12 +2281,14 @@ export class OpenAPIToolGenerator {
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
       if (isReferenceObject(pathItem)) {
+        const message = `Path ${describeValue(pathStr)} is a reference that was not resolved; its operations make no tools`;
         this.addDiagnostic({
           severity: 'warning',
           code: DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
-          message: `Path ${describeValue(pathStr)} is a reference that was not resolved; its operations make no tools`,
+          message,
           path: jsonPointer('paths', pathStr),
         });
+        if (matchesPathFilters(pathStr, options)) operations.push({ path: pathStr, reason: message });
         continue;
       }
 
@@ -3305,11 +3312,7 @@ export class OpenAPIToolGenerator {
       return false;
     }
 
-    // Path glob filters
-    if (options.includePaths && !matchesAnyGlob(path, options.includePaths)) {
-      return false;
-    }
-    if (options.excludePaths && matchesAnyGlob(path, options.excludePaths)) {
+    if (!matchesPathFilters(path, options)) {
       return false;
     }
 

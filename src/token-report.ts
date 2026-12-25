@@ -48,27 +48,32 @@ export interface AnalyzeToolSetOptions {
   perToolWarning?: number;
 }
 
-/** `ceil(chars / 4)` of a value as JSON, the estimate behind every token count here. Internal. */
-export function estimateJsonTokens(value: unknown): number {
-  return Math.ceil(jsonLength(value) / 4);
-}
-
-/** The length of a value as JSON; added up by its parts when one long text used many times makes it too long a string */
-function jsonLength(value: unknown): number {
-  try {
-    return JSON.stringify(value).length;
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+/**
+ * `ceil(chars / 4)` of a value as JSON, without what escapes add: under 1%
+ * for all tools of a real API. It asks a text for its length and does not read
+ * it: one endless text of a document can be in every property of every tool,
+ * and takes minutes to read. For a tree of any depth. Internal.
+ */
+export function estimateJsonTokens(root: unknown): number {
+  let length = 0;
+  const pending: unknown[] = [root];
+  while (pending.length > 0) {
+    const value = pending.pop();
     if (typeof value === 'string') {
-      const middle = Math.ceil(value.length / 2);
-      return jsonLength(value.slice(0, middle)) + jsonLength(value.slice(middle)) - 2; // Without the quotes between them
+      length += value.length + 2;
+    } else if (typeof value !== 'object' || value === null) {
+      length += String(value).length;
+    } else {
+      // `[1,2]` and `{"a":1}`: one character to open, and one after each part
+      const parts = Object.entries(value).filter(([, part]) => part !== undefined);
+      length += Math.max(2, parts.length + 1);
+      for (const [key, part] of parts) {
+        if (!Array.isArray(value)) length += key.length + 3;
+        pending.push(part);
+      }
     }
-    // `[1,2]` and `{"a":1}`: one character to open, and one after each part
-    if (Array.isArray(value)) return value.reduce<number>((sum, part) => sum + jsonLength(part ?? null) + 1, 1);
-    return Object.entries(value as object)
-      .filter(([, part]) => part !== undefined)
-      .reduce((sum, [key, part]) => sum + jsonLength(key) + jsonLength(part) + 2, 1);
   }
+  return Math.ceil(length / 4);
 }
 
 /**
@@ -89,7 +94,13 @@ export function estimateToolTokens(tool: McpOpenAPITool): number {
     inputSchema: tool.inputSchema,
     ...(tool.outputSchema !== undefined && { outputSchema: tool.outputSchema }),
   };
-  return estimateJsonTokens(advertised);
+  try {
+    return Math.ceil(JSON.stringify(advertised).length / 4);
+  } catch (error) {
+    // Longer than a string can be: one long text that many properties share
+    if (error instanceof RangeError) return estimateJsonTokens(advertised);
+    throw error;
+  }
 }
 
 /**

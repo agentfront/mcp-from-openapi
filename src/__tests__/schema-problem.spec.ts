@@ -3,7 +3,7 @@
  * compile. `e2e/score.e2e.ts` compares it with Ajv, keyword by keyword.
  */
 
-import { findSchemaProblems } from '../schema-problem';
+import { findSchemaProblems, patternCheck } from '../schema-problem';
 
 describe('findSchemaProblems', () => {
   it('finds nothing in a valid schema', () => {
@@ -162,6 +162,7 @@ describe('findSchemaProblems', () => {
     const problem = `/$schema is "${old}", not JSON Schema 2020-12, 2019-09, draft-07 or draft-06`;
     expect(findSchemaProblems({ $schema: old, properties: { a: { $schema: old } } })).toEqual([problem]);
     expect(findSchemaProblems({ $schema: 5 })).toHaveLength(1);
+    expect(findSchemaProblems({ $schema: 'see https://json-schema.org/draft-07/schema' })).toHaveLength(1);
     for (const dialect of ['draft-07', 'draft/2020-12']) {
       expect(findSchemaProblems({ $schema: `https://json-schema.org/${dialect}/schema` })).toEqual([]);
     }
@@ -187,11 +188,52 @@ describe('findSchemaProblems', () => {
     });
   });
 
+  it('takes a pattern, a name and a reference of more than 1,000 characters for right, unread', () => {
+    const long = (text: string, length: number) => text.padEnd(length, 'x');
+    const size = { $anchor: 'size' };
+    const schemas = (length: number) => [
+      { pattern: long('(', length) },
+      { patternProperties: { [long('(', length)]: {} } },
+      { $id: long('#', length) },
+      { $anchor: long('1', length) },
+      { $ref: long('#/properties/', length) },
+      { allOf: [{ $anchor: long('a', length) }, { $anchor: long('a', length) }] },
+      { $ref: long('https://shop.example/', length) },
+      // The URI an anchor is relative to counts too
+      { $id: long('https://shop.example/', length - 10), allOf: [{ $anchor: 'colour-of-it' }, { $anchor: 'colour-of-it' }] },
+      { $id: long('https://shop.example/', length - 10), not: { $ref: '#colour-of-it' } },
+    ];
+    expect(schemas(900).map((schema) => findSchemaProblems(schema).length)).toEqual(Array(9).fill(1));
+    expect(schemas(1001).map((schema) => findSchemaProblems(schema).length)).toEqual(Array(9).fill(0));
+
+    // Relative names add up. What is in a schema with a name too long to read is in no other one
+    const nested = { $id: long('a', 600) + '/', not: { $id: long('b', 600) + '/', items: size, contains: { $ref: '#size' } } };
+    expect(findSchemaProblems({ properties: { a: nested, b: { ...nested, $id: 'c/' }, c: size } })).toEqual([]);
+    expect(findSchemaProblems({ properties: { a: nested, b: { ...nested, $id: long('d', 600) + '/' } } })).toEqual([]);
+    expect(findSchemaProblems({ not: { $id: long('b', 600) + '/', items: { $ref: long('c', 600) } } })).toEqual([]);
+  });
+
+  it('compiles each pattern once, and at most 100,000 characters of them', () => {
+    const compile = jest.spyOn(globalThis, 'RegExp');
+    try {
+      const isPattern = patternCheck();
+      const broken = (i: number) => ({ pattern: `(${i}`.padEnd(1000, 'x') });
+      expect(findSchemaProblems({ allOf: [broken(1), broken(1), broken(2)] }, isPattern)).toHaveLength(3);
+      expect(findSchemaProblems(broken(1), isPattern)).toHaveLength(1);
+      expect(compile).toHaveBeenCalledTimes(2);
+
+      const problems = Array.from({ length: 200 }, (_, i) => findSchemaProblems(broken(i), isPattern).length);
+      expect(problems.reduce((sum, count) => sum + count)).toBe(100);
+      expect(compile).toHaveBeenCalledTimes(100);
+    } finally {
+      compile.mockRestore();
+    }
+  });
+
   it('stops at the limit', () => {
     const properties = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`p${i}`, { type: 'int' }]));
     expect(findSchemaProblems({ properties })).toHaveLength(10);
-    expect(findSchemaProblems({ properties }, 3)).toHaveLength(3);
-    expect(findSchemaProblems({ allOf: [1, 2, 3, 4, 5] }, 3)).toHaveLength(3);
-    expect(findSchemaProblems({ allOf: [1, { $ref: 'a' }, { $ref: 'b' }, { $ref: 'c' }] }, 3)).toHaveLength(3);
+    expect(findSchemaProblems({ allOf: Array(30).fill(1) })).toHaveLength(10);
+    expect(findSchemaProblems({ allOf: [1, ...Array(30).fill({ $ref: 'a' })] })).toHaveLength(10);
   });
 });

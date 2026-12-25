@@ -29,7 +29,7 @@ It runs wherever the library does, in Node, a browser or a worker, and calls no 
 | `outputs`   | 25     | Can it understand the answer? Schemas for the success and for the errors, lists with a limit    |
 | `size`      | 15     | Can it afford the tool? The tokens it takes in every conversation                              |
 
-A tool starts with 100 points and each issue takes some from its category, which never goes below zero. The score of the document is the mean of its tools. An operation that makes no tool counts as 0.
+A tool starts with 100 points and each issue takes some from its category, which never goes below zero. The score of the document is the mean of its tools. An operation that makes no tool counts as 0, and so does a path whose `$ref` was not read, as one operation: nothing says which ones it has.
 
 Grades: A from 90, B from 80, C from 70, D from 60, F below.
 
@@ -77,12 +77,12 @@ const pet = report.tools.find((tool) => tool.name === 'deletePet');
 // }
 ```
 
-- `issues` holds what concerns the whole document, `tools[].issues` what concerns one tool, most points first.
-- `fixes` holds each kind of issue once, with the number of `tools` that have it and what the score of the document would `gain` if none had it. The errors that limit the score to 50 come first. Their gain is what lifting the limit gives; with both of them, both have to be fixed before the score rises. The gain of `no-tool` is the most there is to gain: what else the operation lacks shows once it makes a tool.
-- An operation that makes no tool has no `name`, and the reason is the message of its `no-tool` issue.
-- `message`, `hint`, `name` and `pointer` are safe to print: text of the document in them is cut and escaped. `title` and `path` are as the document has them.
+- `issues` holds what concerns the whole document, `tools[].issues` what concerns one tool, most points first. The `severity` of an issue is `error` when it can keep an agent from a tool, else `warning`, or `info` for what matters least.
+- `fixes` holds each kind of issue that costs points once, with the number of `tools` that have it and what the score of the document would `gain` if none had it. The errors that limit the score to 50 come first. Their gain is what lifting the limit gives; with both of them, both have to be fixed before the score rises. The gain of `no-tool` is the most there is to gain: what else the operation lacks shows once it makes a tool.
+- An operation that makes no tool has no `name`, and the reason is the message of its `no-tool` issue. A path whose `$ref` was not read has no `method` either, and is there whichever tags, methods or ids the options select.
+- `message`, `hint`, `name` and `pointer` are safe to print to a terminal: text of the document in them is cut, and its control characters are escaped. `title` and `path` are as the document has them.
 - `rubricVersion` is the version of the rules (`SCORE_RUBRIC_VERSION`). Compare scores only between reports with the same one.
-- Tokens are estimates, characters divided by 4. `tokens` leaves out what a model does not read, so it is lower than the total of [`analyzeToolSet`](./curation.md#token-budgets), which counts titles, annotations and output schemas too.
+- Tokens are estimates, characters divided by 4 without the escapes JSON adds. `tokens` leaves out what a model does not read, so it is lower than the total of [`analyzeToolSet`](./curation.md#token-budgets), which counts titles, annotations and output schemas too.
 
 ## Fix, Then Score Again
 
@@ -126,66 +126,75 @@ after.score; // 85
 
 ### Discovery
 
-| Code                   | Points | When                                                                                  |
-| ---------------------- | ------ | ------------------------------------------------------------------------------------- |
-| `missing-description`  | 20     | The operation has no summary and no description                                       |
-| `missing-operation-id` | 10     | It has no `operationId`, so the tool is named after its method and path               |
-| `unsafe-get`           | 10     | The tool says it is read-only, as its method is GET, HEAD or QUERY, but its description starts with what it changes: "Cancel an order". A client can then run it without asking |
-| `duplicate-name`       | 8      | Another tool took the name (a repeated `operationId`), so this one ends in a hash      |
-| `vague-description`    | 5      | The description of the tool has fewer than 20 characters                              |
-| `shared-description`   | 5      | Another tool has the same description                                                 |
-| `cut-name`             | 3      | The `operationId` is too long for a name, which is cut and ends in a hash             |
+| Code                   | Severity  | Points | When |
+| ---------------------- | --------- | ------ | ---- |
+| `missing-description`  | `warning` | 20     | The operation has no summary and no description |
+| `missing-operation-id` | `warning` | 10     | It has no `operationId`, so the tool is named after its method and path |
+| `unsafe-get`           | `warning` | 10     | The tool says it is read-only, as its method is GET, HEAD, OPTIONS, TRACE or QUERY, but its description starts with what it changes: "Cancel an order". A client can then run it without asking |
+| `duplicate-name`       | `warning` | 8      | Another tool took the name (a repeated `operationId`, for one), so this one ends in a hash |
+| `vague-description`    | `info`    | 5      | The description of the tool has fewer than 20 characters |
+| `shared-description`   | `info`    | 5      | Another tool has the same description |
+| `cut-name`             | `info`    | 3      | The `operationId` is too long for a name, which is cut and ends in a hash |
 
 A name, a description or a `readOnlyHint` set by an [`x-mcp` extension](./annotations.md) counts as the operation's own, and names from a `toolNameGenerator` are not judged by the `operationId`.
 
 ### Inputs
 
-| Code                      | Points   | When                                                                                    |
-| ------------------------- | -------- | --------------------------------------------------------------------------------------- |
-| `invalid-input-schema`    | 30       | The input schema is not valid JSON Schema 2020-12, holds a `$ref` to something outside it, or lacks an input because of `dereference: false` |
-| `untyped-body`            | 20 or 5  | The body names no field (`{ type: object }`). 5 when it takes only `{}`, or when it is optional on GET, HEAD, DELETE, OPTIONS or TRACE |
-| `untyped-inputs`          | up to 15 | An input does not say what it takes. By share: 5 for one input of three                  |
-| `undescribed-inputs`      | up to 12 | An input has no description, or one that only repeats its name. By share                |
-| `credential-input`        | 10       | The agent has to fill in an API key or a token, as a parameter instead of a security scheme |
-| `missing-request-example` | 3        | The body has nested objects and the tool shows no example of it                         |
+| Code                      | Severity  | Points   | When |
+| ------------------------- | --------- | -------- | ---- |
+| `invalid-input-schema`    | `error`   | 30       | The input schema is not valid JSON Schema 2020-12, holds a `$ref` to something outside it, or lacks an input because of `dereference: false` |
+| `untyped-body`            | `warning` | 20 or 5  | The body names no field (`{ type: object }`). 5 when its schema has `additionalProperties: false` and so takes only `{}`, or when it is optional on GET, HEAD, DELETE, OPTIONS or TRACE |
+| `untyped-inputs`          | `warning` | up to 15 | An input does not say what it takes. By share: 5 for one input of three |
+| `undescribed-inputs`      | `info`    | up to 12 | An input has no description, or one that only repeats its name. By share |
+| `credential-input`        | `warning` | 10       | The agent has to fill in an API key or a token, as a parameter instead of a security scheme |
+| `missing-request-example` | `info`    | 3        | The body has nested objects and the tool shows no example of it |
 
-An input is a parameter, or a property of the body: its first level, not what is nested below. It **does not say what it takes** when it has no type, is an object without properties, or is a list without `items`. A map whose `additionalProperties` have a type does, as does an `enum` or a `pattern` without a type.
+An input is a parameter, or a property of the body: its first level, not what is nested below. It **does not say what it takes** when it has no type, is an object without properties, or is a list without `items`. A map whose `additionalProperties` have a type does, as does an `enum` or a `pattern` without a type. A body that is a file or a text needs no type, as its media type says what it is (`application/octet-stream`, `text/plain`).
 
-**Credentials** are recognised by name (`api_key`, `X-API-Key`, `access_token`, `Authorization`) in a query, a header or a cookie. A parameter named `token` or `key` in the query counts only when its description says that it is one. What a security scheme covers is no input at all, unless you ask for it with `includeSecurityInInput`, and is never judged.
+Its **description** can also be the one of a component it refers to, or of a part of its `allOf`, `anyOf` or `oneOf`.
+
+**Credentials** are recognised by name (`api_key`, `X-API-Key`, `access_token`) in a query, a header or a cookie. A query parameter named `token`, `key`, `app_key` or `application_key` counts only when its description says that it is one. What a security scheme covers is no input at all, unless you ask for it with `includeSecurityInInput`, and is never judged.
 
 ### Outputs
 
-| Code                       | Points  | When                                                                                   |
-| -------------------------- | ------- | -------------------------------------------------------------------------------------- |
-| `invalid-output-schema`    | 25      | The output schema is not valid JSON Schema (2020-12, or the older dialect its `$schema` names), holds a `$ref` to something outside it, or has a `$schema` the official SDK refuses, such as draft-04 |
-| `missing-success-response` | 15      | No 2xx, 3xx or `default` response                                                      |
-| `missing-response-schema`  | 12 or 5 | No success response says what it returns. 12 for GET and QUERY, where the answer is all the call is for |
-| `missing-error-response`   | 10      | No 4xx, 5xx or `default` response                                                      |
-| `missing-error-schema`     | 5       | No error response says what it returns                                                 |
-| `unpaginated-list`         | 5       | A GET or QUERY returns a list without a limit                                          |
+| Code                       | Severity  | Points  | When |
+| -------------------------- | --------- | ------- | ---- |
+| `invalid-output-schema`    | `error`   | 25      | The output schema is not valid JSON Schema (2020-12, or the older dialect its `$schema` names), holds a `$ref` to something outside it, or has a `$schema` that version 2 of the official SDK refuses, such as draft-04 |
+| `missing-success-response` | `warning` | 15      | No 2xx, 3xx or `default` response. A 304 alone is none, as it is no answer of its own |
+| `missing-response-schema`  | `warning` | 12 or 5 | No success response says what it returns. 12 for GET and QUERY, where the answer is all the call is for |
+| `missing-error-response`   | `warning` | 10      | No 4xx, 5xx or `default` response |
+| `missing-error-schema`     | `info`    | 5       | No error response says what it returns |
+| `unpaginated-list`         | `warning` | 5       | A GET or QUERY returns a list without a limit |
 
-A response **says what it returns** with a schema that names properties or a type, the `itemSchema` of a stream, or a media type that needs no schema (`image/png`). One that returns nothing says so with 204, 205, a redirect or an empty `content: {}`. HEAD never needs a schema. In Swagger 2.0 a response without a `schema` returns nothing by definition, which is accepted for anything but a GET.
+A response **says what it returns** with a schema that names properties or a type, the `itemSchema` of a stream, or a media type that needs no schema (`image/png`). A success that returns nothing says so with 204, 205, a redirect or an empty `content: {}`, an error with `content: {}`. HEAD never needs a schema. In Swagger 2.0 a response without a `schema` returns nothing by definition, which is accepted for the success of anything but a GET.
 
-**A list without a limit** is an array, or an object whose one list of objects is what the call is for (`{ data: [...], next: ... }`), without `maxItems`. It has a limit when an input pages through it (`limit`, `page[size]`, `pageToken`, `cursor`, `offset`, ...), sets a period (`from` and `to`), or names the things to return (a required `ids`). An object with an `id` is one thing, and so is what a path returns that ends in a parameter (`/orders/{id}`).
+**A list without a limit** is an array, or an object whose one list of objects is what the call is for (`{ data: [...], next: ... }`), without `maxItems`. It has a limit when an input pages through it (`limit`, `page[size]`, `pageToken`, `cursor`, `offset`, ...), when two set a period (`from` and `to`, `created_after` and `created_before`), or when one names the things to return (a required `ids`). An object with an `id` is one thing, and so is what a path returns that ends in a parameter (`/orders/{id}`).
 
 ### Size
 
-| Code                  | Points  | When                                                                                         |
-| --------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `heavy-tool`          | 1 to 10 | The name, description and input schema take over 1,000 tokens: 4 points at 2,000, 7 at 4,000, 10 from about 6,500 |
-| `heavy-output-schema` | 1 to 5  | The output schema takes over 10,000 tokens: 2 points at 20,000, 4 at 40,000                   |
+| Code                  | Severity  | Points  | When |
+| --------------------- | --------- | ------- | ---- |
+| `heavy-tool`          | `warning` | 1 to 10 | The name, description and input schema take over 1,000 tokens: 4 points at 2,000, 7 at 4,000, 10 from about 6,500 |
+| `heavy-output-schema` | `warning` | 1 to 5  | The output schema takes over 10,000 tokens: 2 points at 20,000, 4 at 40,000 |
 
 ### An Operation Without a Tool, and the Whole Document
 
-| Code                   | Points     | When                                                                            |
-| ---------------------- | ---------- | ------------------------------------------------------------------------------- |
-| `no-tool`              | 100        | The operation makes no tool; the message says why                               |
-| `invalid-document`     | down to 50 | Validation finds an error                                                       |
-| `invalid-tool-schemas` | down to 50 | A tool has an `invalid-input-schema` or `invalid-output-schema`                 |
-| `no-operations`        | 100        | The document has no operation, or the options select none                       |
-| `large-tool-set`       | 0          | More than 40 tools or 10,000 tokens                                             |
+| Code                   | Severity  | Points     | When |
+| ---------------------- | --------- | ---------- | ---- |
+| `no-tool`              | `error`   | 100        | The operation makes no tool, or the `$ref` of a path was not read; the message says why |
+| `invalid-document`     | `error`   | down to 50 | Validation finds an error |
+| `invalid-tool-schemas` | `error`   | down to 50 | A tool has an `invalid-input-schema` or `invalid-output-schema` |
+| `no-operations`        | `error`   | 100        | The document has no operation, or the options select none |
+| `large-tool-set`       | `warning` | 0          | More than 40 tools or 10,000 tokens |
 
-A parameter can be declared on the path instead of the operation. The message then says so, as `pointer` names the operation.
+A parameter can be declared on the path instead of the operation, which is what `pointer` names. A message that lists inputs then says so: `id (declared on the path)`. The message of an `invalid-input-schema` names the place in the schema of the tool.
+
+### What Is Not Read
+
+`score()` stays close to the time `generateTools()` takes, also for a document made to be slow. So a few things are taken for right, unread, and cost nothing:
+
+- a `pattern`, `$ref`, `$id` or `$anchor` of more than 1,000 characters, and patterns past 100,000 characters together;
+- the responses, once the document has gone past 1,000 of their media types and parts of schemas for each operation, plus 1,000,000. The largest real APIs we know reach 2% of that.
 
 ## `score()`, `lint()` or `validate()`?
 
