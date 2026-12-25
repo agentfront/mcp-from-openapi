@@ -1813,12 +1813,17 @@ export interface GenerateOptions {
   includeOperations?: string[];
 
   /**
-   * Exclude these operation IDs
+   * Exclude these operation IDs. One that is a number or a boolean in the
+   * document (`operationId: 007`) is matched by its text or its value.
    */
   excludeOperations?: string[];
 
   /**
-   * Custom filter function
+   * Custom filter function. `operationId`, `summary`, `description`,
+   * `parameters`, `tags` and each response have their declared type or are
+   * absent (`parameters` and `tags` also `null`); an `operationId` that is a
+   * number or a boolean arrives as its text. Every other field arrives as
+   * the document has it: `deprecated: "false"` is text.
    */
   filterFn?: (operation: OperationWithContext) => boolean;
 
@@ -2322,7 +2327,12 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * `generator.lint()` throw. Never a `getDiagnostics()` entry.
    */
   DEREFERENCE_REQUIRED: 'DEREFERENCE_REQUIRED',
-  /** A Security Requirement is not an object; it is dropped. */
+  /**
+   * A Security Requirement is not an object; it is dropped. Or it names a
+   * scheme the document defines, and its scopes (`{ read: true }`) or the
+   * `scheme` of that `http` scheme (`['basic']`) cannot be read: the operation
+   * makes no tool, whatever other requirements it has.
+   */
   INVALID_SECURITY_REQUIREMENT: 'INVALID_SECURITY_REQUIREMENT',
   /**
    * A parameter's `name` cannot be a name: absent, `null`, `''`, an object or
@@ -2332,8 +2342,11 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   INVALID_PARAMETER_NAME: 'INVALID_PARAMETER_NAME',
   /**
-   * An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool
-   * is made as if it were absent. A validator warning too; for every other field the code is a validation error only.
+   * A field has another type than the specification gives it, such as an `operationId`, `summary` or `description`
+   * that is not text (`2024` or an empty line in YAML): generation makes the tool as if it were absent, or with what
+   * can be read of it (`tags`, scopes), and makes none for `parameters` that are not a list, unless they hold nothing
+   * (`null`, `0`, `false`, `''` and `{}` are read as absent). A validator warning too for `summary` and `description`;
+   * for the other fields `validate()` checks, the code is an error there.
    */
   INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
   /**

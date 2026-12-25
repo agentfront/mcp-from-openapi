@@ -8,6 +8,7 @@ import {
   type ParameterSlot,
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
+import { operationTextDiagnostics } from './operation-fields';
 import { schemaFindings } from './schema-findings';
 import {
   LATEST_SPEC_FAMILY,
@@ -331,26 +332,6 @@ export function parameterContentDiagnostics(parameter: unknown, pointer: string)
     );
   }
   return found;
-}
-
-/**
- * The `INVALID_FIELD_TYPE` warnings for an operation's `summary` and
- * `description` that are not text: `summary: 2024` is a number in YAML, an
- * empty `summary:` is `null`. Warnings, unlike the other fields of a wrong
- * type, because the tool needs neither, so the document still loads.
- * `pointer` locates the operation. Shared with the generator.
- */
-export function operationTextDiagnostics(operation: unknown, pointer: string): SpecDiagnostic[] {
-  return (['summary', 'description'] as const).flatMap((field) => {
-    const value = ownProperty(operation, field);
-    if (value === undefined || typeof value === 'string') return [];
-    return {
-      severity: 'warning' as const,
-      code: DIAGNOSTIC_CODES.INVALID_FIELD_TYPE,
-      message: `${field} must be a string, found ${describeValue(value)}; it is read as absent`,
-      path: appendPointer(pointer, field),
-    };
-  });
 }
 
 /**
