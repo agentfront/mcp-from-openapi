@@ -17,7 +17,7 @@ if (source === undefined || !/^(100|\d{1,2})$/.test(minimum)) {
   process.exit(2);
 }
 
-const load = /^https?:\/\//.test(source) ? 'fromURL' : 'fromFile';
+const load = /^https?:\/\//i.test(source) ? 'fromURL' : 'fromFile';
 const report = await OpenAPIToolGenerator[load](source)
   // Pass the options you generate with: they change the tools, and so the score
   .then((generator) => generator.score())

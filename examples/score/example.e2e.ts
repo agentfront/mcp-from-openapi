@@ -35,7 +35,9 @@ describe('example: score', () => {
   });
 
   it('loads a URL with the checks of fromURL', () => {
-    expect(run('http://127.0.0.1/openapi.json').stderr).toContain('Host "127.0.0.1" maps to a blocked internal address');
+    for (const url of ['http://127.0.0.1/openapi.json', 'HTTP://127.0.0.1/openapi.json']) {
+      expect(run(url).stderr).toContain('Host "127.0.0.1" maps to a blocked internal address');
+    }
   });
 
   it('says how it is used when the spec is missing or the minimum is no score', () => {
