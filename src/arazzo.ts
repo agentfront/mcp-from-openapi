@@ -40,8 +40,9 @@ import {
   wireMethod,
   type SpecDiagnostic,
 } from 'openapi-spec';
-import { fragmentPointerTokens } from './base-uri';
+import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens, referenceFollower } from './base-uri';
 import { assertBoundedExpansion } from './json-copy';
+import { operationOrigins, valueComparer } from './operation-origins';
 import { parseYamlText } from './yaml-document';
 import type {
   GenerateOptions,
@@ -527,12 +528,20 @@ function resolveInputRefs(
 // Sources & operation resolution
 // ---------------------------------------------------------------------------
 
+interface OperationHit {
+  source: string;
+  path: string;
+  method: HTTPMethod;
+}
+
 interface SourceContext {
   generators: Map<string, OpenAPIToolGenerator>;
   /** The sources given as raw documents, whose generators `fromArazzo` created */
   created: Set<string>;
   /** operationId → every (source, path, method) that declares it. */
-  operationIndex: Map<string, Array<{ source: string; path: string; method: HTTPMethod }>>;
+  operationIndex: Map<string, OperationHit[]>;
+  /** The paths whose path item is a reference that was not resolved, with the reason when it is known */
+  unresolvedPaths: Array<{ source: string; path: string; reason: string | undefined }>;
   sourceTypes: Map<string, 'openapi' | 'arazzo'>;
 }
 
@@ -546,18 +555,18 @@ function operationLayout(document: object) {
 }
 
 /** Whether `value` is a `$ref` object (a string `$ref`, as dereferencing reads it). */
-function isReference(value: unknown): boolean {
+function isReference(value: unknown): value is { $ref: string } {
   return typeof ownProperty(value, '$ref') === 'string';
 }
 
 /**
  * The document `generator` generates from, which is where a step finds its
- * operation. A path item or an operation that is a `$ref` to another document
- * (a multi-file description) holds its operations in that document, so until
- * the generator dereferences them they are not in `getDocument()`. The
- * generator does that on first use; this is where it is needed first, so
- * `validate()` does it now: for a document that references other documents it
- * dereferences once (the result is kept for generation) and, unlike
+ * operation. A path item or an operation that is a `$ref`, to a component,
+ * to another path or to another document (a multi-file description), has its
+ * operations there, so until the generator dereferences them they are not in
+ * `getDocument()`. The generator does that on first use; this is where it is
+ * needed first, so it happens now, once (the result is kept for generation).
+ * `validate()` goes first: it reads the other documents and, unlike
  * generation, reports a reference that cannot be read as a result instead of
  * throwing, so the failure is the real one rather than an operation missing
  * from an index that never saw it. A document with no such reference is
@@ -570,11 +579,14 @@ async function documentToIndex(
 ): Promise<OpenAPIDocument> {
   const document = generator.getDocument();
   const layout = operationLayout(document);
-  const holdsReference = Object.values(document.paths ?? {}).some(
-    (pathItem) =>
-      isReference(pathItem) ||
-      listOperations(pathItem, { layout }).operations.some(({ operation }) => isReference(operation)),
-  );
+  const holdsReference =
+    isReference(document.paths) ||
+    Object.values(document.paths ?? {}).some(
+      (pathItem) =>
+        isReference(pathItem) ||
+        (layout.additionalOperations && isReference(ownProperty(pathItem, 'additionalOperations'))) ||
+        listOperations(pathItem, { layout }).operations.some(({ operation }) => isReference(operation)),
+    );
   if (!holdsReference) return document;
 
   const unreadable = (await generator.validate()).errors?.find(
@@ -588,7 +600,30 @@ async function documentToIndex(
       { source: name, ...(unreadable.path !== undefined && { sourcePath: unreadable.path }) },
     );
   }
+  // `validate()` drops the copy it made when every reference stays in the document
+  await generator['dereferenceOnce']();
   return generator.getDocument();
+}
+
+/**
+ * What the references in the `paths` of a source say, read from the document
+ * as loaded: once `generator` has dereferenced, `getDocument()` has none.
+ */
+function writtenPaths(generator: OpenAPIToolGenerator) {
+  const root = generator['document'];
+  /** What `value` names when it is a reference, or why it names nothing */
+  const read = (value: unknown) => (isReference(value) ? generator['localReference'](value) : { value });
+  const container = read(root.paths);
+  const paths = 'value' in container ? container.value : undefined;
+  return {
+    /** The operation of another path that the one at `keys` in the path item of a path repeats */
+    originOf: operationOrigins(root, paths, referenceFollower(generator['documentBase'], true)),
+    /** Why the path item of a path is a reference that leads to none, when this document tells */
+    problemOf(pathStr: string): string | undefined {
+      const target = read(ownProperty(paths, pathStr));
+      return 'problem' in target && target !== OTHER_DOCUMENT_REFERENCE ? target.problem : undefined;
+    },
+  };
 }
 
 async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): Promise<SourceContext> {
@@ -623,20 +658,52 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
   }
 
   const operationIndex: SourceContext['operationIndex'] = new Map();
+  const unresolvedPaths: SourceContext['unresolvedPaths'] = [];
   for (const [name, generator] of generators) {
     const document = await documentToIndex(doc, name, generator);
     const layout = operationLayout(document);
+    const { originOf, problemOf } = writtenPaths(generator);
+    const isSame = valueComparer();
     for (const [pathStr, pathItem] of Object.entries(document.paths ?? {})) {
-      for (const { method, operation } of listOperations(pathItem, { layout }).operations) {
-        const operationId = (operation as Record<string, unknown>)['operationId'];
+      const { operations } = listOperations(pathItem, { layout });
+      const problem = problemOf(pathStr);
+      if (isReference(pathItem) || (problem !== undefined && operations.length === 0)) {
+        const reason = problem ?? (generator['options'].dereference ? undefined : 'dereference is false');
+        unresolvedPaths.push({ source: name, path: pathStr, reason });
+      }
+      for (const { method, operation, source } of operations) {
+        const operationId = ownProperty(operation, 'operationId');
         if (typeof operationId !== 'string') continue;
+        // An operationId names the operation of the path that has it, not of one that repeats it through a reference.
+        // Compared as they are now: the owner of a generator can change the document it returns
+        const origin = originOf(pathStr, source === 'fixed' ? [method] : ['additionalOperations', method]);
+        if (origin !== undefined) {
+          const repeated = getOperation(ownProperty(document.paths, origin.path), origin.method, { layout })?.operation;
+          if (isSame(repeated, operation)) continue;
+        }
         const hits = operationIndex.get(operationId) ?? [];
         hits.push({ source: name, path: pathStr, method });
         operationIndex.set(operationId, hits);
       }
     }
   }
-  return { generators, created, operationIndex, sourceTypes };
+  return { generators, created, operationIndex, unresolvedPaths, sourceTypes };
+}
+
+/**
+ * What a message about an operation that was not found adds when a path item
+ * it could be in is a reference that was not resolved (`of` narrows them to
+ * a source, or to one path of it): the first of them, and how many more.
+ */
+function unresolvedPathNote(ctx: SourceContext, of: { source?: string; path?: string } = {}): string {
+  const found = ctx.unresolvedPaths.filter(
+    ({ source, path }) => (of.source ?? source) === source && (of.path ?? path) === path,
+  );
+  if (found.length === 0) return '';
+  const [{ source, path, reason }] = found;
+  const more = found.length === 1 ? '' : ` (and ${found.length - 1} more)`;
+  const why = reason === undefined ? '' : `: ${reason}`;
+  return `; path ${describeValue(path)} of source "${source}" is a reference that was not resolved${more}${why}`;
 }
 
 function requireGenerator(ctx: SourceContext, source: string, path: string): OpenAPIToolGenerator {
@@ -653,7 +720,7 @@ function requireGenerator(ctx: SourceContext, source: string, path: string): Ope
 }
 
 /** Parse `{$sourceDescriptions.<name>.url}#<json-pointer>` into (source, path, method). */
-function parseOperationPath(value: string, path: string): { source: string; path: string; method: HTTPMethod } {
+function parseOperationPath(value: string, path: string): OperationHit {
   if (!value.startsWith('{')) {
     err(`operationPath "${value}" must start with a "{$sourceDescriptions...}" expression`, path);
   }
@@ -704,11 +771,23 @@ function parseOperationPath(value: string, path: string): { source: string; path
   return { source, path: segments[1], method };
 }
 
+/** Refuses an operationId that names several operations of one source, which only an operationPath tells apart */
+function duplicated(operationId: string, hits: OperationHit[], path: string): never {
+  const places = hits.slice(0, 3).map((hit) => describeValue(`${wireMethod(hit.method)} ${hit.path}`));
+  const more = hits.length > places.length ? `, and ${hits.length - places.length} more` : '';
+  err(
+    `operationId "${operationId}" is duplicated inside source "${hits[0].source}" (${places.join(', ')}${more}); ` +
+      'name the operation with an operationPath',
+    path,
+    { hits },
+  );
+}
+
 function resolveOperationRef(
   step: ArazzoStep,
   ctx: SourceContext,
   path: string,
-): { source: string; path: string; method: HTTPMethod; operationId?: string } {
+): OperationHit & { operationId?: string } {
   if (step.operationPath !== undefined) {
     return parseOperationPath(step.operationPath, path);
   }
@@ -725,18 +804,18 @@ function resolveOperationRef(
     const hits = (ctx.operationIndex.get(operationId) ?? []).filter((h) => h.source === source);
     if (hits.length === 0) {
       requireGenerator(ctx, source, path); // surface missing-source/arazzo-type errors first
-      err(`operationId "${operationId}" not found in source "${source}"`, path);
+      err(`operationId "${operationId}" not found in source "${source}"${unresolvedPathNote(ctx, { source })}`, path);
     }
-    if (hits.length > 1) {
-      err(`operationId "${operationId}" is duplicated inside source "${source}"`, path, { hits });
-    }
+    if (hits.length > 1) duplicated(operationId, hits, path);
     return { ...hits[0], operationId };
   }
   const hits = ctx.operationIndex.get(ref) ?? [];
   if (hits.length === 0) {
-    err(`operationId "${ref}" not found in any supplied source (${[...ctx.generators.keys()].join(', ') || 'none'})`, path);
+    const supplied = [...ctx.generators.keys()].join(', ') || 'none';
+    err(`operationId "${ref}" not found in any supplied source (${supplied})${unresolvedPathNote(ctx)}`, path);
   }
   if (hits.length > 1) {
+    if (hits.every(({ source }) => source === hits[0].source)) duplicated(ref, hits, path);
     err(
       `operationId "${ref}" is ambiguous across sources (${hits.map((h) => h.source).join(', ')}) — pin it with $sourceDescriptions.<name>.${ref}`,
       path,
@@ -898,7 +977,8 @@ async function resolveStepOperation(
     const document = generator.getDocument();
     const entry = getOperation(ownProperty(document.paths, ref.path), ref.method, { layout: operationLayout(document) });
     if (entry === undefined) {
-      throw failure(`Operation not found: ${wireMethod(ref.method)} ${ref.path}`);
+      const note = unresolvedPathNote(ctx.sources, { source: ref.source, path: ref.path });
+      throw failure(`Operation not found: ${wireMethod(ref.method)} ${ref.path}${note}`);
     }
     cached = generator.generateTool(ref.path, ref.method, ctx.generateOptions as GenerateOptions).catch((error: unknown) => {
       /* c8 ignore next -- the generator only throws Error instances */
