@@ -113,6 +113,7 @@ export type {
   ToolAnnotations,
   ToolIcon,
   ParameterMapper,
+  ReservedCredentialName,
   ToolMetadata,
   ResponseHints,
   ResponseStatusRange,

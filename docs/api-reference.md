@@ -119,7 +119,7 @@ resolve(
   securityRequirements?: SecurityRequirement[],
   includeSecurityInInput?: boolean | string[],
   securityAlternatives?: SecurityRequirement[][], // the requirement objects; more than one is a choice
-  unreadableRequirements?: SecurityRequirement[] // not offered; a parameter at the place of one is left out
+  unreadableRequirements?: SecurityRequirement[] // not offered; no parameter and no object input takes the place of one
 ): { inputSchema: JsonSchema; mapper: ParameterMapper[]; ignored: IgnoredParameter[] }
 ```
 
@@ -128,7 +128,7 @@ resolve(
 - An OpenAPI 3.2 `in: querystring` parameter becomes a `type: 'query'` mapper entry with `wholeQuery: true`.
 - An `in: path` parameter is always required, whatever its `required` says. A field of another type than the specification gives it is read as absent: `required` counts only when `true`, a `description` only when a string, a `schema` only when an object or a boolean (else `{ type: 'string' }`). A `request body` whose `content` holds no media type is no body.
 - Every input key is unique: a conflict rename never takes a key another input uses, and a security input whose scheme name is taken gets a number (`api_key2`). A scheme named in several requirements is one entry.
-- `ignored` lists the parameters left out (`{ name, in, reason }`): a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type`, `Authorization`, `Host`, `Content-Length`, `Cookie`, `X-Forwarded-*`, ...), and a parameter in the same location and with the same name as a credential of `securityRequirements` or `unreadableRequirements`. The generator reports each as `PARAMETER_IGNORED`.
+- `ignored` lists the parameters left out (`{ name, in, reason }`): a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type`, `Authorization`, `Host`, `Content-Length`, `Cookie`, `X-Forwarded-*`, ...), and a parameter in the same location and with the same name as a credential of `securityRequirements` or `unreadableRequirements` (the other `query` and `cookie` entries name the latter in [`reservedNames`](#parametermapper)). The generator reports each as `PARAMETER_IGNORED`.
 - It throws a `GenerationError` (context `code`) when the parameters break a querystring rule: more than one `in: querystring`, one next to `in: query` parameters, or one without `content` holding a media type. `OpenAPIToolGenerator` checks the rules first and skips the operation with a diagnostic.
 
 #### Input schema annotations
@@ -654,13 +654,21 @@ interface ParameterMapper {
   serialization?: SerializationInfo; // Media type, encoding rules, binary marker
   wholeBody?: boolean; // Input value IS the entire request body
   wholeQuery?: true; // Input value IS the entire query string (OpenAPI 3.2 `in: querystring`)
+  reservedNames?: ReservedCredentialName[]; // Names of API keys the tool does not offer: no input may take one
   security?: SecurityParameterInfo; // Auth parameter metadata
+}
+
+interface ReservedCredentialName {
+  name: string; // As it is sent, such as 'api_key'
+  scheme: string; // The security scheme whose credential is sent under it
 }
 ```
 
 `wholeBody` is set for a body that cannot be flattened into named properties (a non-object body, a union, a constraint properties cannot say, an open object: see [Whole-body parameters](./parameter-conflicts.md#whole-body-parameters)): send `input[inputKey]` directly as the request body instead of wrapping it in `{ [key]: value }`. See [SerializationInfo](#serializationinfo) for the content-type, encoding, and binary markers.
 
 `wholeQuery` is set only on a `type: 'query'` entry, for an OpenAPI 3.2 parameter `in: querystring`: the input value is the entire query string, serialized in `serialization.contentType`, and `key` (the parameter's name) is never sent. An operation has at most one such entry and no other non-security `query` entry. See [Request Builder](./request-builder.md#whole-query-parameters).
+
+`reservedNames` is set on the `query` and `cookie` entries of a tool that does not offer an API key in that place, because its Security Requirement [cannot be read](./security.md#requirements-that-name-an-undefined-scheme). An object input chooses the names it is sent under: `buildHttpRequest` refuses one of these ([Names the input chooses](./request-builder.md#names-the-input-chooses)), and so should a request builder of your own.
 
 A parameter defined with `content` has `serialization.contentType` (and `encoding`) and no `style`, `explode` or `allowReserved`. Only a `path`, `query`, `header` or `cookie` entry that is defined with `content`, or is a whole-query entry, carries `serialization`; one defined with `schema` does not.
 

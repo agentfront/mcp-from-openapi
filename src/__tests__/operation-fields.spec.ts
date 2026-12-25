@@ -1,6 +1,7 @@
 import { OpenAPIToolGenerator } from '../generator';
 import { dottedNaming } from '../naming-presets';
 import { operationTextDiagnostics, readOperationFields } from '../operation-fields';
+import { buildHttpRequest } from '../request-builder';
 import type { GenerateOptions, LoadOptions, McpOpenAPITool } from '../types';
 
 const PET = '/paths/~1pets~1{id}/get';
@@ -409,6 +410,85 @@ describe('a security field of another type than the specification gives it', () 
     it('is an input when the requirement names a scheme the document does not define', async () => {
       expect((await inputs([{ key: [], missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
       expect((await inputs([{ key: { read: true }, missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
+    });
+  });
+
+  // An object is sent under the names of its properties, which no parameter declares
+  describe('an object input that names a credential the tool does not offer', () => {
+    const object = { type: 'object', additionalProperties: true };
+    const securitySchemes = {
+      key: { type: 'apiKey', in: 'query', name: 'api_key' },
+      bracket: { type: 'apiKey', in: 'query', name: 'filter[token]' },
+      sid: { type: 'apiKey', in: 'cookie', name: 'sid' },
+      head: { type: 'apiKey', in: 'header', name: 'api_key' },
+      other: { type: 'http', scheme: 'basic' },
+      broken: { type: 'http', scheme: ['basic'] },
+    };
+    const toolWith = async (security: unknown[], parameter: object, load: LoadOptions = {}, options: GenerateOptions = {}) => {
+      const fields = { security, parameters: [parameter] };
+      const document = documentWith(fields, { openapi: '3.2.0', root: { components: { securitySchemes } } });
+      return (await generate(document, options, load)).tool;
+    };
+    const filter = { name: 'filter', in: 'query', schema: object };
+    const wholeQuery = {
+      name: 'filter',
+      in: 'querystring',
+      content: { 'application/x-www-form-urlencoded': { schema: object } },
+    };
+    const ways: Array<[string, object, string, string, Record<string, unknown>]> = [
+      ['an exploded query object', filter, 'key', "query parameter 'api_key'", { api_key: 'x' }],
+      ['a deepObject', { ...filter, style: 'deepObject' }, 'bracket', "query parameter 'filter[token]'", { token: 'x' }],
+      ['a whole query', wholeQuery, 'key', "query parameter 'api_key'", { api_key: 'x' }],
+      ['a cookie object', { ...filter, in: 'cookie', style: 'cookie' }, 'sid', "cookie 'sid'", { sid: 'x' }],
+    ];
+
+    it.each(ways)('is refused for %s', async (_label, parameter, scheme, name, value) => {
+      for (const security of [
+        [{ [scheme]: { read: true } }, {}],
+        [{ [scheme]: 5 }, { other: [] }],
+        [{ [scheme]: { read: true }, other: [] }, {}],
+      ]) {
+        for (const load of [{}, { validate: false, dereference: false }]) {
+          for (const includeSecurityInInput of [false, true, [scheme]]) {
+            const tool = await toolWith(security, parameter, load, { includeSecurityInInput });
+            expect(tool.mapper.some((entry) => entry.security?.scheme === scheme)).toBe(false);
+            // Also after the tool was stored
+            for (const stored of [tool, JSON.parse(JSON.stringify(tool))]) {
+              expect(() => buildHttpRequest(stored, { id: '1', filter: value })).toThrow(
+                `names the ${name}, which this tool reserves for the credential of security scheme '${scheme}'`,
+              );
+              expect(() => buildHttpRequest(stored, { id: '1', filter: { colour: 'red' } })).not.toThrow();
+            }
+          }
+        }
+      }
+    });
+
+    it('is refused when an http scheme that cannot be read is what drops the requirement', async () => {
+      const tool = await toolWith([{ key: [], broken: [] }, {}], filter);
+      expect(() => buildHttpRequest(tool, { id: '1', filter: { api_key: 'x' } })).toThrow(
+        "reserves for the credential of security scheme 'key'",
+      );
+    });
+
+    it('is found by the names in the mapper, for each entry in the place of the credential', async () => {
+      const names = async (security: unknown[], parameter: object = filter) =>
+        (await toolWith(security, parameter)).mapper.map(({ key, reservedNames }) => [key, reservedNames]);
+
+      expect(await names([{ key: 5, sid: [], head: [] }, {}])).toEqual([
+        ['id', undefined],
+        ['filter', [{ name: 'api_key', scheme: 'key' }]],
+      ]);
+      expect(await names([{ key: [] }, { key: 5 }])).toEqual([
+        ['id', undefined],
+        ['filter', undefined],
+        ['api_key', undefined],
+      ]);
+      expect(await names([{ key: 5, missing: [] }, {}])).toEqual([
+        ['id', undefined],
+        ['filter', undefined],
+      ]);
+      expect('reservedNames' in (await toolWith([{ key: [] }], filter)).mapper[1]).toBe(false);
     });
   });
 });

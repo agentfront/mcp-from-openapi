@@ -584,10 +584,11 @@ export type OperationLayoutShape = [
  */
 export type MapperShape = [
   Expect<Equal<RequiredKeys<ParameterMapper>, 'inputKey' | 'type' | 'key'>>,
-  Expect<Extends<'wholeQuery' | 'wholeBody' | 'serialization', OptionalKeys<ParameterMapper>>>,
+  Expect<Extends<'wholeQuery' | 'wholeBody' | 'serialization' | 'reservedNames', OptionalKeys<ParameterMapper>>>,
   Expect<Equal<ParameterMapper['wholeQuery'], true | undefined>>,
   Expect<Equal<ParameterMapper['wholeBody'], boolean | undefined>>,
   Expect<Equal<ParameterMapper['serialization'], SerializationInfo | undefined>>,
+  Expect<Equal<ParameterMapper['reservedNames'], Array<{ name: string; scheme: string }> | undefined>>,
   // `querystring` is an OpenAPI location, not a mapper one: the whole query string is a `query` entry
   Expect<Equal<ParameterMapper['type'], ParameterLocation>>,
   Expect<Equal<ParameterLocation, 'path' | 'query' | 'header' | 'cookie' | 'body'>>,

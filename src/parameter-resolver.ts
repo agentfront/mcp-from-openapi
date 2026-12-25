@@ -351,7 +351,8 @@ export class ParameterResolver {
    *   is empty) and is not required, nor is its input.
    * - `unreadableRequirements`, when given, are schemes the tool does not
    *   offer because their requirement cannot be read. A parameter at the
-   *   place of such a credential is left out, like one at an offered one's.
+   *   place of such a credential is left out, like one at an offered one's,
+   *   and the other `query` and `cookie` entries name it in `reservedNames`.
    * - A number or boolean parameter `name` is read as its text.
    *
    * @throws GenerationError when the parameters break a querystring rule:
@@ -393,10 +394,11 @@ export class ParameterResolver {
       includeSecurityInInput ?? false,
       securityAlternatives ?? [],
     );
-    const reserved = this.securityEntries(unreadableRequirements ?? [], false, []);
-    const credentialWireNames = new Set(
-      [...credentials, ...reserved].map(({ entry }) => wireName(entry.type, entry.key)),
+    const credentialWireNames = new Set(credentials.map(({ entry }) => wireName(entry.type, entry.key)));
+    const notOffered = this.securityEntries(unreadableRequirements ?? [], false, []).filter(
+      ({ entry }) => !credentialWireNames.has(wireName(entry.type, entry.key)),
     );
+    for (const { entry } of notOffered) credentialWireNames.add(wireName(entry.type, entry.key));
     const ignored: IgnoredParameter[] = [];
 
     // Collect all parameter names and detect conflicts
@@ -481,6 +483,15 @@ export class ParameterResolver {
 
         mapper.push(mapperEntry(inputKey, originalName, param));
       });
+    }
+
+    // An object brings names of its own, which only the request builder sees. In each entry, as a caller may pass some
+    for (const entry of mapper) {
+      if (entry.type !== 'query' && entry.type !== 'cookie') continue;
+      const names = notOffered.flatMap(({ entry: { type, key: name, inputKey: scheme } }) =>
+        type === entry.type ? [{ name, scheme }] : [],
+      );
+      if (names.length > 0) entry.reservedNames = names;
     }
 
     for (const { entry, schema } of credentials) {
