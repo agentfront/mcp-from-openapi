@@ -2,7 +2,7 @@ import { isSpecObject, jsonPointer, ownProperty, wireMethod, type OperationEntry
 import type { GenerateOptions, McpOpenAPITool, ParameterMapper, ValidationErrorDetail } from './types';
 import { isReferenceObject, MAX_DIAGNOSTICS } from './types';
 import { extractExtensionSettings } from './annotations';
-import { listNames, paginationParameters, returnsList, schemaHasExample, UNLIMITED, type LintSeverity, type Reads } from './lint';
+import { hasExample, listNames, paginationParameters, returnsList, UNLIMITED, type LintSeverity, type Reads } from './lint';
 import { classifyBodyMediaType } from './media-type';
 import { once } from './once';
 import { outsideReferences, referenceTexts, type ReferenceTexts } from './outside-references';
@@ -891,7 +891,7 @@ function inputIssues({ tool, entry }: ToolOperation, { inputs, credentials, empt
   const isNested = body.some((schema) =>
     [schema, ownProperty(schema, 'items'), ownProperty(schema, 'additionalProperties')].some((part) => isDetailed(part)),
   );
-  if (isNested && !tool.mapper.some((mapping) => mapping.type === 'body' && schemaHasExample(schemaOf(mapping)))) {
+  if (isNested && !tool.mapper.some((mapping) => mapping.type === 'body' && hasExample(schemaOf(mapping)))) {
     issues.push(issue('missing-request-example', 3, 'The body has nested objects, and the agent sees no example of it.'));
   }
   return issues;

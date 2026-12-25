@@ -793,6 +793,12 @@ describe('lintDocument on malformed input', () => {
     expect(lintDocument(doc).findings.map((f) => f.message)).toEqual(['Parameter(s) without description: a, b.']);
   });
 
+  it.each([[undefined], [null], [5], [{}]])('still reports an undescribed parameter whose location is %j', (location) => {
+    const doc = docWith({ '/x': { get: { ...clean(), parameters: [{ name: 'a', in: location }] } } });
+
+    expect(lintDocument(doc).findings.map((f) => f.message)).toEqual(['Parameter(s) without description: a.']);
+  });
+
   it.each([[5], [{ length: 100 }], [['x'.repeat(70)]], [true]])(
     'treats the operationId %j, which is not a string, as missing',
     (operationId) => {
@@ -1113,9 +1119,430 @@ describe('returnsList within a limit, as the score reads all responses of a docu
     expect(read(100)).toEqual({ isList: true, count: 3 + 2 + 2 + 3 });
   });
 
-  it('reads no schema past the limit', () => {
+  it('reads nothing past the limit', () => {
     expect(read(9).isList).toBe(true);
-    // The first of the three schemas uses up the limit of 0. The two properties are counted, and their schemas not read
-    expect(read(0)).toEqual({ isList: false, count: 1 + 2 });
+    // The page itself uses up the limit of 0: neither its parts nor its properties are listed
+    expect(read(0)).toEqual({ isList: false, count: 1 });
+  });
+
+  it('lists what several parts share no more once the limit is reached', () => {
+    let listed = 0;
+    const properties = { ...page.properties, get id() { listed++; return {}; } };
+    const parts = { allOf: Array.from({ length: 10 }, () => ({ properties })) };
+
+    returnsList(parts, { left: 100 });
+    expect(listed).toBe(10);
+    listed = 0;
+    // The parts take 11 reads, and their properties 3 each time
+    returnsList(parts, { left: 11 + 3 });
+    expect(listed).toBe(2);
+  });
+});
+
+describe('lintDocument reads what operations share once', () => {
+  const string = { type: 'string' };
+  const object = (properties: object) => ({ type: 'object', properties });
+  const json = (schema: unknown) => ({ description: 'JSON', content: { 'application/json': { schema } } });
+  const chain = (levels: number): object => (levels > 1 ? object({ next: chain(levels - 1) }) : string);
+  const nested = (levels: number, wrap: (next: object) => object): object =>
+    levels > 0 ? wrap(nested(levels - 1, wrap)) : string;
+
+  /** Lints a POST for each path. */
+  const lint = (operations: Record<string, object>) =>
+    lintDocument({
+      openapi: '3.1.0',
+      info: { title: 'T', version: '1' },
+      paths: Object.fromEntries(Object.entries(operations).map(([path, operation]) => [path, { post: operation }])),
+    }).findings;
+  const about = (findings: ReturnType<typeof lint>, path: string) =>
+    findings.filter((finding) => finding.path === path).map(({ code }) => code);
+
+  type Count = <T>(value: T) => T;
+  const counted = (count: Count) => ({
+    get properties() {
+      return count({ name: string });
+    },
+  });
+  const countedMedia = (count: Count) => ({
+    content: {
+      'application/json': {
+        get schema() {
+          return count(string);
+        },
+        get example() {
+          return count(undefined);
+        },
+      },
+    },
+  });
+  const holdsItself = (count: Count) => {
+    const schema = {
+      get properties() {
+        return count({ again: schema as object });
+      },
+    };
+    return schema;
+  };
+
+  it.each<[string, (count: Count) => object, (shared: object) => object]>([
+    ['a schema that each wraps in its own', counted, (shared) => ({ requestBody: json({ allOf: [shared] }) })],
+    ['a schema that holds itself', holdsItself, (shared) => ({ requestBody: json(shared) })],
+    ['one that each wraps in its own', holdsItself, (shared) => ({ requestBody: json({ allOf: [shared] }) })],
+    ['the schema of a response', counted, (shared) => ({ responses: { 200: json(shared) } })],
+    ['the media types of a body', countedMedia, (shared) => ({ requestBody: shared })],
+    ['the media types of a response', countedMedia, (shared) => ({ responses: { 200: shared } })],
+    ['all responses', (count) => ({ get 200() { return count(json(string)); } }), (shared) => ({ responses: shared })],
+  ])('%s', (_label, make, use) => {
+    const timesRead = (operations: number): number => {
+      let times = 0;
+      const shared = make((value) => {
+        times++;
+        return value;
+      });
+      lint(Object.fromEntries(Array.from({ length: operations }, (_, index) => [`/${index}`, use(shared)])));
+      return times;
+    };
+
+    expect(timesRead(1)).toBeGreaterThan(0);
+    expect(timesRead(50)).toBe(timesRead(1));
+  });
+
+  it('says of a cycle what it says when only one operation enters it', () => {
+    // Each holds the other, which is a level further down with all it holds
+    const wide = Object.fromEntries(Array.from({ length: 31 }, (_, index) => [`p${index}`, string]));
+    const parent: any = object({ ...wide, deep: chain(8) });
+    const child = object({ parent, name: string });
+    parent.properties = { child, ...parent.properties };
+    parent.example = {};
+    // The parent is read first: in it, the child ends where the cycle does
+    const operations = {
+      '/1': { requestBody: json(parent) },
+      '/2': { requestBody: json(child) },
+      '/3': { requestBody: json(parent) },
+    };
+
+    const together = lint(operations);
+
+    const depth = (path: string) => together.find((f) => f.path === path && f.code === 'deep-schema')?.message;
+    expect(depth('POST /1')).toContain('reaches depth 9 ');
+    expect(depth('POST /2')).toContain('reaches depth 10 ');
+    expect(depth('POST /3')).toContain('reaches depth 9 ');
+    for (const [path, operation] of Object.entries(operations)) {
+      expect(together.filter((finding) => finding.path === `POST ${path}`)).toEqual(lint({ [path]: operation }));
+      expect(about(together, `POST ${path}`)).toContain('wide-schema');
+      expect(about(together, `POST ${path}`)).not.toContain('missing-request-example');
+    }
+  });
+
+  it('says of each schema in a cycle what it says of it alone, whatever the walks before it found', () => {
+    const lengths = [1, 8, 9];
+    const rings = lengths.flatMap((a) => lengths.flatMap((b) => lengths.map((c) => [a, b, c])));
+    for (const isDeepFirst of [true, false]) {
+      for (const ring of rings) {
+        // Each leads to the next one, and to a chain of its own length
+        const schemas: any[] = ring.map(() => ({ type: 'object' }));
+        schemas.forEach((schema, index) => {
+          const [deep, next] = [chain(ring[index]), schemas[(index + 1) % ring.length]];
+          schema.properties = isDeepFirst ? { deep, next } : { next, deep };
+        });
+        const paths = ['/0', '/1', '/2', '/3', '/4'];
+        const operations = Object.fromEntries(paths.map((path, index) => [path, { requestBody: json(schemas[index % 3]) }]));
+
+        const together = lint(operations);
+
+        for (const path of paths) {
+          expect(together.filter((finding) => finding.path === `POST ${path}`)).toEqual(lint({ [path]: operations[path] }));
+        }
+      }
+    }
+  });
+
+  it('measures more schemas than a map can hold', () => {
+    const cyclic: any = object({ deep: chain(9) });
+    cyclic.properties.again = cyclic;
+    const operations = { '/a': { requestBody: json(chain(20)) }, '/b': { requestBody: json(cyclic) } };
+    const expected = lint(operations);
+    const size = Object.getOwnPropertyDescriptor(Map.prototype, 'size')!.get!;
+    const { set } = Map.prototype;
+    // Twelve entries stand for the 2 ** 24 a map can hold
+    const isFull = (map: Map<unknown, unknown>) => size.call(map) === 12;
+    const spies = [
+      jest.spyOn(Map.prototype, 'size', 'get').mockImplementation(function (this: Map<unknown, unknown>) {
+        return isFull(this) ? 2 ** 24 : size.call(this);
+      }),
+      jest.spyOn(Map.prototype, 'set').mockImplementation(function (this: Map<unknown, unknown>, key, value) {
+        if (isFull(this) && !this.has(key)) throw new RangeError('Map maximum size exceeded');
+        return set.call(this, key, value);
+      }),
+    ];
+    try {
+      expect(lint(operations)).toEqual(expected);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+    expect(about(expected, 'POST /b')).toContain('deep-schema');
+  });
+
+  describe('up to a limit, where that is not possible', () => {
+    /** A response that takes all but about `left` of the twenty million reads a document has, and needs no time */
+    const huge = (left = 500) => ({ responses: { 200: json({ type: Array(20_000_100 - left) }) } });
+    const deep = {
+      parameters: [{ name: 'q', in: 'query' }],
+      requestBody: json(chain(9)),
+      responses: { 200: json(string) },
+    };
+    const everything = [
+      'deep-schema',
+      'missing-description',
+      'missing-operation-id',
+      'missing-parameter-description',
+      'missing-request-example',
+    ];
+    const withoutSchemas = ['missing-description', 'missing-operation-id'];
+    const unread = (count: number, operations: number, first: string) => ({
+      severity: 'warning',
+      code: 'unread-schemas',
+      message:
+        `The parameters and schemas of ${count} of ${operations} operations were not checked, ` +
+        `as reading them all could take minutes. The first is ${first} (paths are read in alphabetical order).`,
+      path: '',
+      hint: 'Make large schemas and parameter lists smaller, above all those many operations use, or lint the document in parts.',
+    });
+    const unreadIn = (findings: ReturnType<typeof lint>) => findings.filter(({ code }) => code === 'unread-schemas');
+
+    it('reports the operations before it in full, and names the first one it could not read', () => {
+      const findings = lint({ '/a': deep, '/b': huge(), '/c': deep, '/d': huge(), '/e': deep, '/f': {} });
+
+      expect(unreadIn(findings)).toEqual([unread(3, 6, 'POST /d')]);
+      expect(about(findings, 'POST /a').sort()).toEqual(everything);
+      expect(about(findings, 'POST /c').sort()).toEqual(everything);
+      expect(about(findings, 'POST /e').sort()).toEqual(withoutSchemas);
+      // What needs no schema is still reported
+      expect(about(findings, 'POST /f').sort()).toEqual([...withoutSchemas, 'missing-success-response']);
+    });
+
+    it.each<[string, object]>([
+      ['parameters', { parameters: Array.from({ length: 200 }, (_, index) => ({ name: `p${index}`, in: 'query' })) }],
+      ['the entries of a list of parameters that are none', { parameters: Array(200).fill({}) }],
+      ['the letters of a parameter name', { parameters: [{ name: 'n'.repeat(5000), in: 'query' }] }],
+      ['the letters of a parameter location', { parameters: [{ name: 'n', in: 'q'.repeat(5000) }] }],
+      ['the schema of a start_at', { parameters: [{ name: 'start_at', in: 'query', schema: { anyOf: Array(1000).fill(string) } }] }],
+      ['a schema too large to finish', { requestBody: json({ not: { anyOf: Array(1000).fill(string) } }) }],
+      ['a schema too deep to finish', { requestBody: json(chain(1000)) }],
+      // Measuring it takes 401 reads of the 600 that are left, and looking for a list as many again
+      ['a response that can be a list', { responses: { 200: json({ allOf: Array(400).fill(string) }) } }],
+    ])('counts %s', (_label, operation) => {
+      expect(unreadIn(lint({ '/a': operation }))).toEqual([]);
+
+      const findings = lint({ '/a': huge(), '/b': operation, '/c': deep });
+
+      expect(unreadIn(findings)).toEqual([unread(2, 3, 'POST /b')]);
+      expect(about(findings, 'POST /b')).not.toContain('missing-parameter-description');
+      // The next operation has reads of its own, but the message says that no more is read
+      expect(about(findings, 'POST /c').sort()).toEqual(withoutSchemas);
+    });
+
+    it('reads nothing more past it', () => {
+      const timesRead = (before: Record<string, object>): number => {
+        let count = 0;
+        const read = <T>(value: T): T => {
+          count++;
+          return value;
+        };
+        const parameter = { in: 'query', get name() { return read('q'); } };
+        // Its children, not only what they hold, as there can be thousands of them
+        const schema = { get properties() { return read({}); } };
+        const operation = { parameters: [parameter], requestBody: json(schema), responses: { 200: json({ allOf: [schema] }) } };
+        lint({ ...before, '/z': operation });
+        return count;
+      };
+
+      expect(timesRead({ '/a': huge() })).toBeGreaterThan(2);
+      expect(timesRead({ '/a': huge(), '/b': huge() })).toBe(0);
+    });
+
+    it.each<[string, (list: unknown[]) => object]>([
+      ['a schema', (list) => ({ requestBody: json(nested(20, (next) => ({ properties: { next }, allOf: list }))) })],
+      ['a schema without properties', (list) => ({ requestBody: json(nested(20, (next) => ({ items: next, prefixItems: list }))) })],
+      [
+        'the schema of a start_at',
+        (list) => ({ parameters: [{ name: 'start_at', in: 'query', schema: nested(20, (next) => ({ allOf: list, oneOf: [next] })) }] }),
+      ],
+    ])('counts the lists in %s before it keeps them, as many schemas can hold the same one', (_label, make) => {
+      let kept = 0;
+      const list = Array.from({ length: 400 }, () => string);
+      Object.defineProperty(list, 0, { get: () => (kept++, string) });
+
+      const findings = lint({ '/a': huge(), '/b': make(list) });
+
+      expect(unreadIn(findings)).toEqual([unread(1, 2, 'POST /b')]);
+      expect(kept).toBe(1);
+    });
+
+    it('counts the parameters of a path for each of its operations', () => {
+      const parameters = Array.from({ length: 15 }, (_, index) => ({ name: `p${index}`, in: 'query' }));
+      const path = { parameters, get: {}, put: {}, post: {} };
+
+      // Each takes about the hundred reads it adds, so what is left after the huge one stays
+      const enough = { openapi: '3.1.0', paths: { '/a': { post: huge() }, '/b': path } };
+      expect(unreadIn(lintDocument(enough).findings)).toEqual([]);
+      const tooMany = { ...path, parameters: Array.from({ length: 100 }, (_, index) => ({ name: `p${index}`, in: 'query' })) };
+      const { findings } = lintDocument({ ...enough, paths: { ...enough.paths, '/b': tooMany } });
+      expect(unreadIn(findings)).toEqual([unread(3, 4, 'GET /b')]);
+    });
+
+    it('does not say that a list has no paging when it could not read the parameters', () => {
+      const list = { responses: { 200: json({ type: 'array', items: string }) } };
+      const paths = (before: object) => ({ openapi: '3.1.0', paths: { ...before, '/z': { get: list } } });
+      const codes = (before: object) => lintDocument(paths(before)).findings.map(({ code }) => code);
+
+      expect(codes({ '/a': { post: huge() } })).toContain('unpaginated-list');
+      expect(codes({ '/a': { post: huge() }, '/b': { post: huge() } })).not.toContain('unpaginated-list');
+    });
+
+    it('gives each operation reads of its own', () => {
+      // About ninety schemas each: together more than the document has left, and each less than it adds
+      const operation = () => ({ requestBody: json({ anyOf: Array(90).fill(string) }) });
+      const operations = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`/b${index}`, operation()]));
+
+      expect(unreadIn(lint({ '/a': huge(), ...operations }))).toEqual([]);
+    });
+
+    it('counts a schema that leads to a cycle for each operation that wraps it in its own', () => {
+      const unreadOf = (schemaOf: () => object) => {
+        const operations = Array.from({ length: 10 }, (_, index) => [`/b${index}`, { requestBody: json(schemaOf()) }]);
+        return unreadIn(lint({ '/a': huge(), ...Object.fromEntries(operations) }));
+      };
+      const parts = { anyOf: Array(300).fill(string) };
+      const cyclic = { ...parts, not: {} };
+      cyclic.not = cyclic;
+
+      expect(unreadOf(() => ({ allOf: [parts] }))).toEqual([]);
+      expect(unreadOf(() => cyclic)).toEqual([]);
+      // Each takes two hundred reads more than it adds
+      expect(unreadOf(() => ({ allOf: [cyclic] }))).toEqual([unread(8, 11, 'POST /b2')]);
+    });
+
+    describe('for operations that several paths share', () => {
+      const lintPaths = (before: Record<string, object>, pathItem: () => object) =>
+        lintDocument({
+          openapi: '3.2.0',
+          paths: {
+            ...Object.fromEntries(Object.entries(before).map(([path, operation]) => [path, { post: operation }])),
+            ...Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`/z${String(index).padStart(2, '0')}`, pathItem()])),
+          },
+        }).findings;
+      const parameters = Array.from({ length: 10 }, (_, index) => ({ name: `p${index}`, in: 'query' }));
+
+      it.each<[string, (operation: object) => object, string]>([
+        ['each path that has one', (get) => ({ get }), 'GET /z11'],
+        ['the letters of its method', (link) => ({ additionalOperations: { ['M'.repeat(2500)]: link } }), `${'M'.repeat(64)}... /z03`],
+        // Read again for each path, to merge them with those of the path
+        ['its parameters', (get) => ({ parameters: [], get: Object.assign(get, { parameters }) }), 'GET /z08'],
+      ])('counts %s', (_label, pathItem, first) => {
+        // Each operation adds reads, so one of its own for each path is no matter
+        expect(unreadIn(lintPaths({ '/a': huge(2000) }, () => pathItem({})))).toEqual([]);
+
+        const shared = {};
+        const [finding] = unreadIn(lintPaths({ '/a': huge(2000) }, () => pathItem(shared)));
+        expect(finding.message).toContain(`The first is ${first} (`);
+      });
+
+      it('lists a map of additional operations once, and past the limit lints it at the first path only', () => {
+        let listed = 0;
+        let linted = 0;
+        const link = { get summary() { linted++; return undefined; } };
+        const additionalOperations = { get LINK() { listed++; return link; } };
+
+        lintPaths({}, () => ({ additionalOperations }));
+        expect([listed, linted]).toEqual([1, 50]);
+
+        [listed, linted] = [0, 0];
+        const findings = lintPaths({ '/a': huge(), '/b': huge() }, () => ({ additionalOperations, get: {} }));
+        expect([listed, linted]).toEqual([1, 1]);
+        expect(about(findings, 'LINK /z00').sort()).toEqual([...withoutSchemas, 'missing-success-response']);
+        expect(about(findings, 'LINK /z01')).toEqual([]);
+        expect(about(findings, 'GET /z49').sort()).toEqual([...withoutSchemas, 'missing-success-response']);
+        // All are counted
+        expect(unreadIn(findings)).toEqual([unread(101, 102, 'POST /b')]);
+      });
+    });
+  });
+
+  describe('and long texts to a certain point', () => {
+    const long = 'x'.repeat(20_000);
+
+    it('escapes a path or a name once for all operations that have it', () => {
+      const unsafe = '\u202e'.repeat(20);
+      const operation = { parameters: [{ name: unsafe, in: 'query' }] };
+      const timesEscaped = (operations: number): number => {
+        const additionalOperations = Object.fromEntries(Array.from({ length: operations }, (_, index) => [`M${index}`, operation]));
+        const replace = jest.spyOn(String.prototype, 'replace');
+        try {
+          lintDocument({ openapi: '3.2.0', paths: { [`/${unsafe}`]: { additionalOperations } } });
+          return replace.mock.contexts.filter((text) => String(text).includes(unsafe)).length;
+        } finally {
+          replace.mockRestore();
+        }
+      };
+
+      expect(timesEscaped(1)).toBeGreaterThan(1);
+      expect(timesEscaped(50)).toBe(timesEscaped(1));
+    });
+
+    it('cuts a path again once it is escaped', () => {
+      const [{ path }] = lint({ [`/${'\u202e'.repeat(1024)}`]: {} });
+
+      expect(path.startsWith('POST /\\u202e\\u202e')).toBe(true);
+      expect(path.length).toBe('POST '.length + 1024 + '...'.length);
+    });
+
+    it('reads the start of a description', () => {
+      const trim = jest.spyOn(String.prototype, 'trim');
+      try {
+        const findings = lint({ '/a': { summary: long, description: long, operationId: 'a', responses: { 204: {} } } });
+        expect(findings).toEqual([]);
+        expect(Math.max(...trim.mock.contexts.map((text) => String(text).length))).toBeLessThan(3000);
+      } finally {
+        trim.mockRestore();
+      }
+    });
+
+    it('compares no names of parameters past the limit', () => {
+      const lowerCased = (parameters: object[]): string[] => {
+        const toLowerCase = jest.spyOn(String.prototype, 'toLowerCase');
+        try {
+          lint({ '/a': { parameters } });
+          return toLowerCase.mock.contexts.map(String);
+        } finally {
+          toLowerCase.mockRestore();
+        }
+      };
+      const parameter = { name: long, in: 'query' };
+
+      expect(lowerCased([parameter])).toContain(long);
+      // Together their names take more than all reads
+      expect(lowerCased(Array(5500).fill(parameter))).not.toContain(long);
+    });
+
+    it('compares operationIds of up to 10,000 characters', () => {
+      const codes = (operationId: string) => lint({ '/a': { operationId }, '/b': { operationId } }).map(({ code }) => code);
+
+      expect(codes(long.slice(0, 10_000))).toContain('duplicate-operation-id');
+      expect(codes(long)).not.toContain('duplicate-operation-id');
+      expect(codes(long)).toContain('long-operation-id');
+    });
+
+    it('takes a text where a map belongs for an empty one', () => {
+      const values = jest.spyOn(Object, 'values');
+      try {
+        // Its letters 200 to 299 are no responses
+        expect(about(lint({ '/a': { responses: long } }), 'POST /a')).toContain('missing-success-response');
+        lint({ '/a': { requestBody: { content: long }, responses: { 200: { content: long } } } });
+        expect(values.mock.calls.filter(([value]) => typeof value === 'string')).toEqual([]);
+      } finally {
+        values.mockRestore();
+      }
+    });
   });
 });
