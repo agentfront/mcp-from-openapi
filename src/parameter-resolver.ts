@@ -349,6 +349,9 @@ export class ParameterResolver {
    *   one, they are a choice: each credential entry names the alternatives
    *   that need it (`security.alternatives`, `security.optional` when one
    *   is empty) and is not required, nor is its input.
+   * - `unreadableRequirements`, when given, are schemes the tool does not
+   *   offer because their requirement cannot be read. A parameter at the
+   *   place of such a credential is left out, like one at an offered one's.
    * - A number or boolean parameter `name` is read as its text.
    *
    * @throws GenerationError when the parameters break a querystring rule:
@@ -363,6 +366,7 @@ export class ParameterResolver {
     securityRequirements?: SecurityRequirement[],
     includeSecurityInInput?: boolean | string[],
     securityAlternatives?: SecurityRequirement[][],
+    unreadableRequirements?: SecurityRequirement[],
   ): {
     inputSchema: JsonSchema;
     mapper: ParameterMapper[];
@@ -389,7 +393,10 @@ export class ParameterResolver {
       includeSecurityInInput ?? false,
       securityAlternatives ?? [],
     );
-    const credentialWireNames = new Set(credentials.map(({ entry }) => wireName(entry.type, entry.key)));
+    const reserved = this.securityEntries(unreadableRequirements ?? [], false, []);
+    const credentialWireNames = new Set(
+      [...credentials, ...reserved].map(({ entry }) => wireName(entry.type, entry.key)),
+    );
     const ignored: IgnoredParameter[] = [];
 
     // Collect all parameter names and detect conflicts

@@ -188,14 +188,25 @@ type ToolSchemaName = 'input schema' | 'output schema' | 'stream item schema';
 /** A Security Scheme Object a requirement names, or why it names none (`code`: `UNRESOLVED_SECURITY_SCHEME` if absent) */
 type FoundSecurityScheme =
   | { name: string; scheme: Record<string, unknown> }
-  | { problem: string; code?: typeof DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  | {
+      problem: string;
+      code?:
+        | typeof DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME
+        | typeof DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT;
+    };
 
 /** `scheme` as found, or why it cannot be sent: generation sends every version's scheme types. */
 function sendableScheme(name: string, scheme: Record<string, unknown>): FoundSecurityScheme {
   const found = securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
-  return found === undefined
-    ? { name, scheme }
-    : { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  if (found !== undefined) return { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  // A falsy `scheme` is read as absent, which is `bearer`. Any other value would only be a guess at how to sign in
+  const httpScheme = ownProperty(scheme, 'scheme');
+  if (scheme['type'] !== 'http' || !httpScheme || typeof httpScheme === 'string') return { name, scheme };
+  const pointer = jsonPointer('components', 'securitySchemes', name, 'scheme');
+  return {
+    problem: `is of the type http, but its scheme (${pointer}) must be a string, found ${describeValue(httpScheme)}`,
+    code: DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT,
+  };
 }
 
 /**
@@ -1415,11 +1426,12 @@ export class OpenAPIToolGenerator {
    *      `itemSchema` (a streamed upload); the tool takes no body input;
    *    - `INVALID_FIELD_TYPE`: a field has another type than the
    *      specification gives it. The tool is made without it (an operation's
-   *      `operationId`, `summary`, `description` or a response, the `scheme`
-   *      of an `http` security scheme) or with what can be read of it (the
-   *      operation's `tags`, the scopes of a Security Requirement); for the
-   *      `parameters` of an operation or a path item it makes no tool, and
-   *      for `paths` there are none.
+   *      `operationId`, `summary`, `description` or a response, a `scheme`
+   *      of an `http` security scheme that is `0` or `false`) or with what
+   *      can be read of it (the operation's `tags`, the scopes of a Security
+   *      Requirement); for the `parameters` of an operation or a path item
+   *      it makes no tool, unless they hold nothing (`null`, `0`, `false`,
+   *      `''`, `{}`: read as absent), and for `paths` there are none.
    *
    * At most `MAX_DIAGNOSTICS` entries are kept, warnings in preference to
    * infos: once the list is full, a new warning takes the place of the most
@@ -3046,6 +3058,7 @@ export class OpenAPIToolGenerator {
     // read them (an operation's own `security` list replaces the document's)
     let securityRequirements: SecurityRequirement[] | undefined = undefined;
     let securityAlternatives: SecurityRequirement[][] | undefined = undefined;
+    let unreadableRequirements: SecurityRequirement[] = [];
     const ownSecurity: unknown = operation.security;
     if (ownSecurity !== undefined && ownSecurity !== null && !Array.isArray(ownSecurity)) {
       this.addDiagnostic({
@@ -3077,6 +3090,7 @@ export class OpenAPIToolGenerator {
         );
       }
       securityRequirements = extracted.requirements;
+      unreadableRequirements = extracted.unreadable;
       // Kept only for a choice: one requirement object is what `security` already says
       if (extracted.alternatives.length > 1) securityAlternatives = extracted.alternatives;
     }
@@ -3184,6 +3198,7 @@ export class OpenAPIToolGenerator {
           securityRequirements,
           options.includeSecurityInInput,
           securityAlternatives,
+          unreadableRequirements,
         ),
       (resolved) => resolved.inputSchema,
       (resolved, schema) => withoutBodyExamples(resolved.inputSchema, schema),
@@ -3716,10 +3731,15 @@ export class OpenAPIToolGenerator {
    * naming a scheme that is not found (a typo, another document's scheme)
    * cannot be satisfied, so the whole object is dropped, with one
    * `UNRESOLVED_SECURITY_SCHEME` per missing scheme; one that is not an
-   * object, or whose scopes cannot be read (`readScopes`), is dropped with
+   * object, whose scopes cannot be read (`readScopes`), or that names an
+   * `http` scheme whose `scheme` is not text, is dropped with
    * `INVALID_SECURITY_REQUIREMENT`. An empty object
    * (`{}`, no authentication) is kept. The kept objects' schemes are
    * returned, flattened as before.
+   *
+   * `unreadable` lists the schemes of the objects dropped although the
+   * document defines every scheme they name: the tool does not offer these
+   * credentials, but no parameter takes their place in the request either.
    *
    * `unsatisfiable` is true when `security` is not empty and every object was
    * dropped, and the document defines security schemes: earlier releases
@@ -3731,13 +3751,18 @@ export class OpenAPIToolGenerator {
     security: unknown,
     document: OpenAPIDocument,
     pointer: string,
-  ): { requirements: SecurityRequirement[]; alternatives: SecurityRequirement[][]; unsatisfiable: boolean } {
+  ): {
+    requirements: SecurityRequirement[];
+    alternatives: SecurityRequirement[][];
+    unreadable: SecurityRequirement[];
+    unsatisfiable: boolean;
+  } {
     // Present but not a map (null, an array): defines no scheme, so every requirement naming one is unsatisfiable
     const schemes: unknown = document.components?.securitySchemes;
     if (!Array.isArray(security)) {
       // Not a list: without schemes there was never anything to read; with
       // them the tool fails, as it always has (now with a typed error)
-      if (schemes === undefined) return { requirements: [], alternatives: [], unsatisfiable: false };
+      if (schemes === undefined) return { requirements: [], alternatives: [], unreadable: [], unsatisfiable: false };
       throw new GenerationError(
         `${pointer} must be an array of Security Requirement Objects, found ${describeValue(security)}`,
         { pointer },
@@ -3745,6 +3770,7 @@ export class OpenAPIToolGenerator {
     }
 
     const alternatives: SecurityRequirement[][] = [];
+    const unreadable: SecurityRequirement[] = [];
     security.forEach((requirement: unknown, index: number) => {
       if (!isSpecObject(requirement)) {
         this.addDiagnostic({
@@ -3759,12 +3785,15 @@ export class OpenAPIToolGenerator {
       // The component each scheme resolved to: a URI and a name can both name one
       const byComponent = new Map<string, SecurityRequirement>();
       let satisfiable = true;
+      // Whether the document defines every scheme the object names, also one whose fields cannot be read
+      let defined = true;
       for (const [scheme, value] of Object.entries(requirement)) {
         const found = this.findSecurityScheme(scheme, schemes);
         if ('scheme' in found) {
-          const scopes = readScopes(value);
+          const readable = readScopes(value);
+          const scopes = readable ?? [];
           const rule = `The scopes of security scheme ${describeValue(scheme)} must be an array`;
-          if (scopes === undefined) {
+          if (readable === undefined) {
             satisfiable = false;
             this.addDiagnostic({
               severity: 'warning',
@@ -3772,10 +3801,8 @@ export class OpenAPIToolGenerator {
               message: `${rule}, found ${describeValue(value)}; the requirement is dropped with every scheme it combines`,
               path: appendPointer(pointer, index, scheme),
             });
-            continue;
-          }
-          // `null` is the empty list of `- key:` in YAML
-          if ((value ?? scopes) !== scopes) {
+          } else if ((value ?? scopes) !== scopes) {
+            // `null` is the empty list of `- key:` in YAML
             const reading = scopes.length > 0 ? 'it is read as one scope' : 'it is read as none';
             this.addDiagnostic(fieldTypeDiagnostic(rule, value, appendPointer(pointer, index, scheme), reading));
           }
@@ -3801,6 +3828,7 @@ export class OpenAPIToolGenerator {
           continue;
         }
         satisfiable = false;
+        if (found.code !== DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT) defined = false;
         this.addDiagnostic({
           severity: 'warning',
           code: found.code ?? DIAGNOSTIC_CODES.UNRESOLVED_SECURITY_SCHEME,
@@ -3811,10 +3839,12 @@ export class OpenAPIToolGenerator {
         });
       }
       if (satisfiable) alternatives.push(resolved);
+      else if (defined) unreadable.push(...resolved);
     });
     return {
       requirements: alternatives.flat(),
       alternatives,
+      unreadable,
       unsatisfiable: schemes !== undefined && security.length > 0 && alternatives.length === 0,
     };
   }
@@ -3900,12 +3930,13 @@ export class OpenAPIToolGenerator {
 
     // Add HTTP-specific metadata
     if (securityScheme.type === 'http') {
-      const httpScheme: unknown = ownProperty(found, 'scheme');
+      // Of the values that are not text, `sendableScheme` lets only falsy ones through
+      const httpScheme: unknown = ownProperty(found, 'scheme') ?? undefined;
       result.httpScheme = textOf(httpScheme);
       if (httpScheme !== undefined && result.httpScheme === undefined) {
         const rule = `The scheme of security scheme ${describeValue(scheme)} must be a string`;
         const path = jsonPointer('components', 'securitySchemes', scheme, 'scheme');
-        this.addDiagnostic(fieldTypeDiagnostic(rule, httpScheme, path, 'it is read as bearer'));
+        this.addDiagnostic(fieldTypeDiagnostic(rule, httpScheme, path, 'it is read as absent, which is bearer'));
       }
       result.bearerFormat = 'bearerFormat' in securityScheme ? securityScheme.bearerFormat : undefined;
     }

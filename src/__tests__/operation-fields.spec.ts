@@ -328,24 +328,88 @@ describe('a security field of another type than the specification gives it', () 
     expect(findings).toEqual([]);
   });
 
-  it.each([{ validate: true }, { validate: false }])('reads an http scheme that is no text as bearer (%j)', async (load) => {
-    for (const scheme of [2024, null, ['basic'], {}]) {
-      const { tool, findings } = await generate(secured([], scheme), {}, load);
-      expect(tool.metadata.security?.[1]).toEqual(expect.objectContaining({ scheme: 'token', httpScheme: undefined }));
-      expect(tool.mapper.find(({ security }) => security?.scheme === 'token')?.security?.httpScheme).toBe('bearer');
-      expect(findings).toEqual([
-        wrongType(
-          '/components/securitySchemes/token/scheme',
-          expect.stringMatching(/^The scheme of security scheme "token" must be a string, found .*; it is read as bearer$/),
-        ),
+  // Any scheme it is read as would be a guess at how to sign in
+  it.each([2024, true, ['basic'], {}, { name: 'basic' }])('drops a requirement whose http scheme is %j', async (scheme) => {
+    const dropped = {
+      code: 'INVALID_SECURITY_REQUIREMENT',
+      path: `${PET}/security/1/token`,
+      message: expect.stringMatching(
+        /^Security Requirement names scheme "token", which is of the type http, but its scheme \(\/components\/securitySchemes\/token\/scheme\) must be a string, found .*; the requirement cannot be satisfied and is dropped with every scheme it combines$/,
+      ),
+    };
+    for (const validate of [true, false]) {
+      const { tool, findings } = await generate(secured([], scheme), {}, { validate });
+      expect(tool.metadata.security?.map((requirement) => requirement.scheme)).toEqual(['login']);
+      expect(findings).toEqual([dropped]);
+
+      const document = secured([], scheme);
+      document.paths['/pets/{id}'].get.security = [{ token: [] }] as never;
+      const only = await generate(document, {}, { validate });
+      expect(only.tools.map(({ name }) => name)).toEqual(['listPets']);
+      expect(only.findings).toEqual([
+        { ...dropped, path: `${PET}/security/0/token` },
+        expect.objectContaining({ code: 'UNSATISFIABLE_SECURITY', path: PET }),
       ]);
     }
   });
 
-  it('reads an http scheme that is absent as bearer, without a finding', async () => {
-    const { tool, findings } = await generate(secured([], undefined));
+  it.each([undefined, null, '', 0, false])('reads an http scheme of %j as absent, which is bearer', async (scheme) => {
+    const document = secured([]) as any;
+    document.components.securitySchemes.token = { type: 'http', ...(scheme !== undefined && { scheme }) };
+    const { tool, findings } = await generate(document);
     expect(tool.mapper.find(({ security }) => security?.scheme === 'token')?.security?.httpScheme).toBe('bearer');
-    expect(findings).toEqual([]);
+    const rule = 'The scheme of security scheme "token" must be a string, found';
+    expect(findings).toEqual(
+      scheme === 0 || scheme === false
+        ? [wrongType('/components/securitySchemes/token/scheme', `${rule} ${scheme}; it is read as absent, which is bearer`)]
+        : [],
+    );
+  });
+
+  describe('a parameter at the place of a credential the tool does not offer', () => {
+    const inputs = async (security: unknown[], load: LoadOptions = { validate: false }) => {
+      const { tool, findings } = await generate(
+        documentWith(
+          {
+            security,
+            parameters: [
+              { name: 'api_key', in: 'query', schema: { type: 'string' } },
+              { name: 'q', in: 'query', schema: { type: 'string' } },
+            ],
+          },
+          {
+            root: {
+              components: {
+                securitySchemes: {
+                  key: { type: 'apiKey', in: 'query', name: 'api_key' },
+                  basic: { type: 'http', scheme: ['basic'] },
+                },
+              },
+            },
+          },
+        ),
+        { includeSecurityInInput: true },
+        load,
+      );
+      return { keys: tool.mapper.map(({ key }) => key), ignored: findings.filter(({ message }) => message.includes('"api_key"')) };
+    };
+
+    it.each([
+      ['scopes that cannot be read', [{ key: { read: true } }, {}]],
+      ['a scheme that cannot be read beside it', [{ key: [], basic: [] }, {}]],
+    ])('is left out for %s', async (_label, security) => {
+      for (const validate of [true, false]) {
+        const { keys, ignored } = await inputs(security, { validate });
+        expect(keys).toEqual(['id', 'q']);
+        expect(ignored).toEqual((await inputs([{ key: [] }, {}], { validate })).ignored);
+        expect(ignored).toHaveLength(1);
+      }
+    });
+
+    it('is an input when the requirement names a scheme the document does not define', async () => {
+      expect((await inputs([{ key: [], missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
+      expect((await inputs([{ key: { read: true }, missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
+    });
   });
 });
 

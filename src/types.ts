@@ -1819,9 +1819,11 @@ export interface GenerateOptions {
   excludeOperations?: string[];
 
   /**
-   * Custom filter function. It receives the operation as generation reads it,
-   * so a field has its declared type; an `operationId` that is a number or a
-   * boolean in the document arrives as its text.
+   * Custom filter function. `operationId`, `summary`, `description`,
+   * `parameters`, `tags` and each response have their declared type or are
+   * absent (`parameters` and `tags` also `null`); an `operationId` that is a
+   * number or a boolean arrives as its text. Every other field arrives as
+   * the document has it: `deprecated: "false"` is text.
    */
   filterFn?: (operation: OperationWithContext) => boolean;
 
@@ -2326,8 +2328,9 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   DEREFERENCE_REQUIRED: 'DEREFERENCE_REQUIRED',
   /**
-   * A Security Requirement is not an object, or gives a scheme scopes that
-   * cannot be read (`{ read: true }`); it is dropped.
+   * A Security Requirement is not an object, or names a scheme the document
+   * defines but cannot be read: its scopes (`{ read: true }`), or the `scheme`
+   * of an `http` security scheme that is not text. It is dropped.
    */
   INVALID_SECURITY_REQUIREMENT: 'INVALID_SECURITY_REQUIREMENT',
   /**
@@ -2340,8 +2343,9 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   /**
    * A field has another type than the specification gives it, such as an `operationId`, `summary` or `description`
    * that is not text (`2024` or an empty line in YAML): generation makes the tool as if it were absent, or with what
-   * can be read of it (`tags`, scopes), and makes none for `parameters` that are not a list. A validator warning too
-   * for `summary` and `description`; for the other fields `validate()` checks, the code is an error there.
+   * can be read of it (`tags`, scopes), and makes none for `parameters` that are not a list, unless they hold nothing
+   * (`null`, `0`, `false`, `''` and `{}` are read as absent). A validator warning too for `summary` and `description`;
+   * for the other fields `validate()` checks, the code is an error there.
    */
   INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
   /**

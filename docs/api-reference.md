@@ -118,7 +118,8 @@ resolve(
   pathParameters?: ParameterObject[],
   securityRequirements?: SecurityRequirement[],
   includeSecurityInInput?: boolean | string[],
-  securityAlternatives?: SecurityRequirement[][] // the requirement objects; more than one is a choice
+  securityAlternatives?: SecurityRequirement[][], // the requirement objects; more than one is a choice
+  unreadableRequirements?: SecurityRequirement[] // not offered; a parameter at the place of one is left out
 ): { inputSchema: JsonSchema; mapper: ParameterMapper[]; ignored: IgnoredParameter[] }
 ```
 
@@ -127,7 +128,7 @@ resolve(
 - An OpenAPI 3.2 `in: querystring` parameter becomes a `type: 'query'` mapper entry with `wholeQuery: true`.
 - An `in: path` parameter is always required, whatever its `required` says. A field of another type than the specification gives it is read as absent: `required` counts only when `true`, a `description` only when a string, a `schema` only when an object or a boolean (else `{ type: 'string' }`). A `request body` whose `content` holds no media type is no body.
 - Every input key is unique: a conflict rename never takes a key another input uses, and a security input whose scheme name is taken gets a number (`api_key2`). A scheme named in several requirements is one entry.
-- `ignored` lists the parameters left out (`{ name, in, reason }`): a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type`, `Authorization`, `Host`, `Content-Length`, `Cookie`, `X-Forwarded-*`, ...), and a parameter in the same location and with the same name as a credential of `securityRequirements`. The generator reports each as `PARAMETER_IGNORED`.
+- `ignored` lists the parameters left out (`{ name, in, reason }`): a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type`, `Authorization`, `Host`, `Content-Length`, `Cookie`, `X-Forwarded-*`, ...), and a parameter in the same location and with the same name as a credential of `securityRequirements` or `unreadableRequirements`. The generator reports each as `PARAMETER_IGNORED`.
 - It throws a `GenerationError` (context `code`) when the parameters break a querystring rule: more than one `in: querystring`, one next to `in: query` parameters, or one without `content` holding a media type. `OpenAPIToolGenerator` checks the rules first and skips the operation with a diagnostic.
 
 #### Input schema annotations
@@ -237,7 +238,7 @@ Errors (`valid: false`):
 | `INVALID_METHOD_TOKEN` | An `additionalOperations` key is not an HTTP method token (RFC 9110) |
 | `DUPLICATE_FIXED_METHOD` | An `additionalOperations` key is the upper-case name of a method that has its own field (`GET`, `QUERY`) |
 | `INVALID_SECURITY_SCHEME` | The scheme map (`components.securitySchemes`, Swagger 2.0: `securityDefinitions`) is present but not a map, or a security scheme (Swagger 2.0: definition) has a `type` the declared version does not define, or an `apiKey` scheme has an `in` it does not define or no `name`; values compare exactly (Swagger 2.0: `basic`, `apiKey`, `oauth2`, in `header`/`query`; 3.0: `apiKey`, `http`, `oauth2`, `openIdConnect`, in `header`/`query`/`cookie`; 3.1 and 3.2 add `mutualTLS`) |
-| `INVALID_FIELD_TYPE` | A field generation reads has another type than the official schema gives it: `parameters`, `servers` and `security` must be arrays, `responses` an object, `operationId`, `info.title`, `info.version`, a server `url` and a parameter `description` strings, `deprecated` and a parameter `required` booleans, a parameter `schema` a Schema Object or a boolean; each server, Security Requirement and response must be an object (a response map's `x-` extensions hold any value). A falsy value reads as absent, as generation reads it. An operation's `summary` and `description` are only a warning (see below). With `validate: false`, generation makes the tool without the field, or no tool for `parameters`, and says so ([the list](./openapi-versions.md#fields-of-another-type-than-the-specification-gives-them)) |
+| `INVALID_FIELD_TYPE` | A field generation reads has another type than the official schema gives it: `parameters`, `servers` and `security` must be arrays, `responses` an object, `operationId`, `info.title`, `info.version`, a server `url` and a parameter `description` strings, `deprecated` and a parameter `required` booleans, a parameter `schema` a Schema Object or a boolean; each server, Security Requirement and response must be an object (a response map's `x-` extensions hold any value). A falsy value reads as absent, as generation reads it. An operation's `summary` and `description` are only a warning (see below). With `validate: false`, generation makes the tool without the field and says so; for `parameters` it makes no tool, unless they are `null`, `0`, `false`, `''` or `{}`, which are read as absent ([the list](./openapi-versions.md#fields-of-another-type-than-the-specification-gives-them)) |
 
 Warnings:
 
