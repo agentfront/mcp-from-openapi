@@ -339,6 +339,19 @@ describe('generator.score()', () => {
       for (const method of ['put', 'patch']) expect(await lost(good({ requestBody: content }), { method })).toEqual({ 'untyped-body': 20 });
     });
 
+    it('is not misled by definitions nothing uses', async () => {
+      const at = (keywords: object) => {
+        const schema = { type: 'object', ...keywords };
+        const filter = { name: 'filter', in: 'query', description: 'Which orders.', schema };
+        return lost(good({ parameters: [filter], requestBody: undefined, responses: { '200': json(schema), '400': ERROR } }));
+      };
+      const unused = { state: { type: 'string' } };
+      for (const keywords of [{ $defs: unused }, { definitions: unused }]) {
+        expect(await at(keywords)).toEqual({ 'untyped-inputs': 15, 'missing-response-schema': 5 });
+        expect(await at({ ...keywords, patternProperties: { '^x': { type: 'string' } } })).toEqual({});
+      }
+    });
+
     it('is not misled by a client target that closes every object', async () => {
       const open = { name: 'filter', in: 'query', description: 'Which orders.', schema: { type: 'object' } };
       for (const target of [undefined, 'claude', 'openai', 'gemini', 'strict'] as const) {
@@ -930,6 +943,11 @@ describe('generator.score()', () => {
         stream.paths['/orders'].post.responses['200'] = { description: 'x', content };
         expect((await scoreOf(stream)).tools[0].issues).toEqual([]);
       }
+      // A boolean is a schema, `null` is none
+      for (const [itemSchema, codes] of [[true, []], [false, []], [null, ['missing-response-schema']]] as const) {
+        stream.paths['/orders'].post.responses['200'] = { description: 'x', content: { 'application/json': { itemSchema } } };
+        expect((await scoreOf(stream, {}, { validate: false })).tools[0].issues.map(({ code }) => code)).toEqual(codes);
+      }
 
       const unread = { $ref: './ok.yaml' };
       for (const response of [unread, { description: 'x', content: { 'application/json': unread } }]) {
@@ -998,14 +1016,16 @@ describe('generator.score()', () => {
         scoreOf(documentOf({ '/orders': { post: good({ responses: { '200': response, '400': response } }) } }, { openapi })).then(({ tools }) => tools[0].issues.map(({ code }) => code));
       const missing = ['missing-response-schema', 'missing-error-schema'];
       const [any, order] = ['Any JSON value: what was stored.', 'What was stored.'];
-      for (const schema of [{}, true, { type: 'object' }, { type: 'array', description: '' }]) {
+      for (const schema of [{}, true, { type: 'object' }, { type: 'array', description: '' }, { type: 'object', description: 5 }]) {
         expect(await at({ ...json(schema), description: any })).toEqual([]);
         expect(await at({ ...json(schema), description: order })).toEqual(missing);
       }
       expect(await at({ content: json({}).content, summary: any }, '3.2.0')).toEqual([]);
       expect(await at({ ...json({ description: order }), description: any })).toEqual(missing);
       // Without a schema the tool shows nothing of the response
-      expect(await at({ description: any, content: { 'application/json': {} } })).toEqual(missing);
+      for (const media of [{}, { schema: null }]) {
+        expect(await at({ description: any, content: { 'application/json': media } })).toEqual(missing);
+      }
     });
 
     describe('of a document that takes long to read', () => {

@@ -399,7 +399,9 @@ const growing = (most: number, tokens: number, free: number): number =>
 /** Keywords that do not say which values a schema takes, or only how many */
 const SILENT_KEYWORDS = new Set([
   '$comment',
+  '$defs',
   'default',
+  'definitions',
   'deprecated',
   'description',
   'example',
@@ -959,6 +961,9 @@ interface Answer {
   schema?: unknown;
 }
 
+/** Whether a value can be a schema: another one, as `null`, is read as none */
+const isSchema = (value: unknown): boolean => typeof value === 'boolean' || isSpecObject(value);
+
 /** A reference that was not read says nothing about the answer, so it gets the benefit of the doubt */
 const UNREAD_ANSWER: Answer = { isEmpty: false, isDescribed: true };
 
@@ -973,10 +978,11 @@ function readAnswer(response: unknown, run: Pick<Run, 'match' | 'reads'>): Answe
   if (isReferenceObject(content[mediaType])) return UNREAD_ANSWER;
   const schema = ownProperty(content[mediaType], 'schema');
   const needsSchema = isJsonMediaType(mediaType) || ANY_OR_XML.test(mediaType);
-  const isStream = Object.values(content).some((media) => ownProperty(media, 'itemSchema') !== undefined);
+  const isStream = Object.values(content).some((media) => isSchema(ownProperty(media, 'itemSchema')));
   // The tool shows the description of the response where its schema has none
-  const description = ownProperty(schema, 'description') || responseDescription(response);
-  const isAnything = schema !== undefined && takesAnything({ description }, run.match);
+  const own = ownProperty(schema, 'description');
+  const description = typeof own === 'string' && own ? own : responseDescription(response);
+  const isAnything = isSchema(schema) && takesAnything({ description }, run.match);
   return { isEmpty: false, isDescribed: !needsSchema || isStream || isAnything || !isOpen(schema, false, run), schema };
 }
 

@@ -1821,7 +1821,7 @@ export class OpenAPIToolGenerator {
     const validation = this.options.validate
       ? await this.validateOnce()
       : await new Validator().validate(this.declaredDocument());
-    return scoreOperations(this.generateOperations(options), validation.errors ?? [], options, this.swagger);
+    return scoreOperations([...this.generateOperations(options)], validation.errors ?? [], options, this.swagger);
   }
 
   // NOTE: internal/private-address blocking + IPv4-mapped-IPv6 decoding now live
@@ -2439,13 +2439,15 @@ export class OpenAPIToolGenerator {
    */
   async generateTools(options: GenerateOptions = {}): Promise<McpOpenAPITool[]> {
     await this.initialize();
-    return this.generateOperations(options).flatMap(({ tool }) => tool ?? []);
+    const tools: McpOpenAPITool[] = [];
+    // One at a time: with `dereference: false` an operation holds copies that only `score()` reads
+    for (const { tool } of this.generateOperations(options)) if (tool !== undefined) tools.push(tool);
+    return tools;
   }
 
   /** Every operation the options select, in order, with the tool it makes or the reason it makes none */
-  private generateOperations(options: GenerateOptions): GeneratedOperation[] {
+  private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
     const document = this.getDocument();
-    const operations: GeneratedOperation[] = [];
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
@@ -2454,7 +2456,7 @@ export class OpenAPIToolGenerator {
     const paths: unknown = document.paths;
     if (!isSpecObject(paths)) {
       if (paths !== undefined) this.addDiagnostic(fieldTypeDiagnostic('paths must be an object', paths, '/paths'));
-      return operations;
+      return;
     }
 
     // Deterministic ordering (MCP 2026-07-28 SHOULD): paths sorted by code
@@ -2475,7 +2477,7 @@ export class OpenAPIToolGenerator {
           message,
           path: jsonPointer('paths', pathStr),
         });
-        if (matchesPathFilters(pathStr, options)) operations.push({ path: pathStr, reason: message });
+        if (matchesPathFilters(pathStr, options)) yield { path: pathStr, reason: message };
         continue;
       }
 
@@ -2492,6 +2494,7 @@ export class OpenAPIToolGenerator {
           continue;
         }
 
+        let generated: GeneratedOperation;
         try {
           // The entry found by the walk is built directly: looking it up again
           // per operation would make a large path item quadratic
@@ -2528,12 +2531,12 @@ export class OpenAPIToolGenerator {
           schemaNodes.charge(tool);
           usedNames.add(tool.name);
           const declared = responses ? { ...entry, operation: { ...entry.operation, responses } } : entry;
-          operations.push({
+          generated = {
             path: pathStr,
             ...this.withReferencesRead(item, declared),
             tool,
             ...(tool.name !== name && { takenName: name }),
-          });
+          };
         } catch (error: unknown) {
           if (runFailures.has(error as object)) throw error;
           // It can quote the document: nothing a terminal or a log obeys is printed, and no more than this
@@ -2549,12 +2552,11 @@ export class OpenAPIToolGenerator {
               path: operationPointer(pathStr, entry),
             });
           }
-          operations.push({ path: pathStr, pathItem, entry, reason });
+          generated = { path: pathStr, pathItem, entry, reason };
         }
+        yield generated;
       }
     }
-
-    return operations;
   }
 
   /**
