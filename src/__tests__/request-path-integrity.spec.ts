@@ -60,18 +60,19 @@ describe('a path value cannot change which resource a request names', () => {
     expect(buildHttpRequest(tool, { name: ';v=1' }).url).toBe('https://api.example.com/v1/files/;name=%3Bv%3D1');
   });
 
-  it.each<[path: string, sent: string]>([
-    ['/files/;v={id}', '/files/;v=..'],
-    ['/files/%3Bv={id}', '/files/%3Bv=..'],
-    ['/files/%3b{id}/notes', '/files/%3b../notes'],
-    ['/files/.;v={id}', '/files/.;v=..'],
-    ['/files/.%3Bv={id}', '/files/.%3Bv=..'],
-    ['/files/%2e;v={id}', '/files/%2e;v=..'],
-    ['/files/%2E%3b{id}?raw=1', '/files/%2E%3b..?raw=1'],
-  ])('fills %s as it is written: the `;` is of the document, not of a value', (path, sent) => {
+  it.each([
+    '/files/;v={id}',
+    '/files/%3Bv={id}',
+    '/files/%3b{id}/notes',
+    '/files/.;v={id}',
+    '/files/.%3Bv={id}',
+    '/files/%2e;v={id}',
+    '/files/%2E%3b{id}?raw=1',
+  ])('fills %s as it is written: the `;` is of the document, not of a value', (path) => {
     const tool = toolFor(path, [pathParameter('id')]);
-    expect(buildHttpRequest(tool, { id: '..' }).url).toBe(`https://api.example.com${sent}`);
-    expect(buildHttpRequest(tool, { id: '7' }).url).toBe(`https://api.example.com${sent.replace('..', '7')}`);
+    for (const id of ['..', '7']) {
+      expect(buildHttpRequest(tool, { id }).url).toBe(`https://api.example.com${path.replaceAll('{id}', id)}`);
+    }
   });
 
   it.each(['/files/%3B', '/files/;/notes', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
