@@ -605,6 +605,9 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   // fail the load. Recorded when the generator is created, from `fromURL` (a long final URL) or `fromFile`; a
   // document the story parses from text has no retrieval URI to be too long
   'BASE_URI_TOO_LONG',
+  // an overlay action whose target matched nothing. Recorded when the generator is created with `overlays`, which the
+  // story never passes
+  'OVERLAY_TARGET_UNMATCHED',
   // a validation error, never a `getDiagnostics()` entry: `validate()` returns it, instead of throwing, for a
   // reference that cannot be read. Listed so that one that ever appears there is reported, not unclassified;
   // the story below pins that it is returned and not recorded
@@ -624,10 +627,16 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   // off, since the official schemas say `string`), anything else cannot be sent and the operation makes no tool
   'PARAMETER_NAME_NOT_STRING',
   'INVALID_PARAMETER_NAME',
+  // an operation's `summary` or `description` that is not text: the tool is made without it
+  'INVALID_FIELD_TYPE',
+  // something else where a schema belongs (`null`): read as `{}`. Seen with `validate: false` too
+  'INVALID_SCHEMA',
   // the tool is made, but no call of it can succeed: a required input whose schema is `false` or `{ not: {} }`
   'REQUIRED_INPUT_ACCEPTS_NOTHING',
   // the tool is made, with a schema cut shallower than maxSchemaDepth: at that depth it exceeds maxSchemaNodes
   'SCHEMA_DEPTH_REDUCED',
+  // the tool is made, without examples that take too long to clean of readOnly or writeOnly values
+  'EXAMPLES_OMITTED',
   // the tool is made, but a call with some values cannot be built: a JSON cookie value that holds `"` or `,`, an API key
   // in the query string next to a whole query string that is not form-encoded
   'COOKIE_CONTENT_NOT_SENDABLE',

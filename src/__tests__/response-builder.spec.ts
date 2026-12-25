@@ -2,6 +2,7 @@
  * Tests for ResponseBuilder class
  */
 
+import { hasLostExamples } from '../marked-values';
 import { ResponseBuilder } from '../response-builder';
 
 describe('ResponseBuilder', () => {
@@ -111,20 +112,13 @@ describe('ResponseBuilder', () => {
   });
 
   describe('extractResponseSchemas()', () => {
-    it('should skip reference objects', () => {
-      const builder = new ResponseBuilder();
-      const result = builder.build({
-        '200': { $ref: '#/components/responses/Success' },
-        '201': {
-          description: 'Created',
-          content: {
-            'application/json': { schema: { type: 'string' } },
-          },
-        },
-      } as any);
-
-      expect(result).toBeDefined();
-      expect(result?.type).toBe('string');
+    it('should skip an error or default response that is a reference', () => {
+      const created = { description: 'Created', content: { 'application/json': { schema: { type: 'string' } } } };
+      const reference = { $ref: '#/components/responses/Problem' };
+      for (const status of ['404', '5XX', 'default']) {
+        expect(new ResponseBuilder().build({ 201: created, [status]: reference } as any)?.type).toBe('string');
+        expect(new ResponseBuilder().build({ [status]: reference } as any)).toBeUndefined();
+      }
     });
 
     it('should skip default status code initially', () => {
@@ -792,7 +786,7 @@ describe('ResponseBuilder: boolean response schemas', () => {
 // "Content transferred in binary (octet-stream) MAY omit `schema`", "Arbitrary JSON without constraints ...:
 // application/json: {}"; "These examples apply to either input payloads of file uploads or response payloads"
 // (OpenAPI 3.1.1 4.8.14.3, 3.2.0 4.14.7). In 3.0.4 `schema` is not required (4.7.14.1).
-describe('ResponseBuilder: a success response without a schema accepts any value', () => {
+describe('ResponseBuilder: a success or redirect the document does not describe accepts any value', () => {
   const problem = { type: 'object', required: ['title'], properties: { title: { type: 'string' } } };
   const error = { description: 'Error', content: { 'application/json': { schema: problem } } };
   const open = (content: unknown = { 'application/json': {} }) => ({ description: 'OK', content });
@@ -824,11 +818,13 @@ describe('ResponseBuilder: a success response without a schema accepts any value
     ['299', 299],
     ['2XX', '2XX'],
     ['2xx', '2XX'],
-  ])('holds for the success key %s', (key, status) => {
+    ['302', 302],
+    ['3XX', '3XX'],
+  ])('holds for the key %s', (key, status) => {
     expect(build({ [key]: open(), 500: error }).anyOf.map((variant: any) => variant['x-status-code']).sort()).toEqual([status, 500].sort());
   });
 
-  it.each([['100'], ['302'], ['404'], ['4XX'], ['5XX'], ['default']])('does not hold for %s, whose variant would accept every success', (key) => {
+  it.each([['100'], ['404'], ['4XX'], ['5XX'], ['default']])('does not hold for %s, whose variant would accept every success', (key) => {
     const responses = { 201: { description: 'Created', content: { 'application/json': { schema: { type: 'string' } } } }, [key]: open() };
 
     expect(build(responses)).toMatchObject({ type: 'string', 'x-status-code': 201 });
@@ -880,15 +876,41 @@ describe('ResponseBuilder: a success response without a schema accepts any value
   it.each([
     ['only itemSchema: a stream', { 'text/event-stream': { itemSchema: { type: 'string' } } }],
     ['only itemSchema, read as JSON', { 'application/json': { itemSchema: { type: 'string' } } }],
-    ['an unresolved reference', { 'application/json': { $ref: '#/components/mediaTypes/Pet' } }],
-    ['no media type', {}],
-    ['no map of media types', 'text/plain'],
   ])('leaves out a success response with %s, as before', (_label, content) => {
     const responses = { 200: open(content), 404: error };
 
     expect(build(responses)).toMatchObject({ ...problem, 'x-status-code': 404 });
     expect(statuses(responses)).toEqual([404]);
     expect(build({ 200: open(content) })).toBeUndefined();
+  });
+
+  // What such a response answers is not known, and an output schema without it would refuse the answer
+  it.each([200, 302])('is what a %i is whose description was not read', (status) => {
+    const reference = { $ref: 'https://api.example.com/responses.json#/Pet' };
+    const unread: Array<[unknown, object]> = [
+      [{ ...reference, description: 'A pet' }, { description: 'A pet', 'x-status-code': status }],
+      [reference, { 'x-status-code': status }],
+      [open({ 'application/json': reference }), { ...OPEN_200, 'x-status-code': status }],
+      [open('text/plain'), { description: 'OK', 'x-status-code': status }],
+      [open({ 'application/json': { itemSchema: 'text' } }), { ...OPEN_200, 'x-status-code': status }],
+    ];
+    for (const [response, variant] of unread) {
+      const responses = { [status]: response, 404: error };
+      expect(build(responses).anyOf).toEqual([variant, expect.objectContaining({ 'x-status-code': 404 })]);
+      expect(statuses(responses)).toEqual([status, 404]);
+      expect(build({ [status]: response })).toBeUndefined();
+      expect(build(responses, { includeAllResponses: false })).toBeUndefined();
+    }
+  });
+
+  it('is not what a response with an empty content is: that one has no body, as without content', () => {
+    for (const status of [200, 204, 302, 404]) {
+      const empty = { [status]: open({}), 400: error };
+      expect(build(empty)).toEqual(build({ [status]: { description: 'OK' }, 400: error }));
+      expect(build(empty).anyOf).toContainEqual({ type: 'null', description: 'OK', 'x-status-code': status });
+      expect(statuses(empty)).toEqual([status, 400].sort());
+    }
+    expect(build({ default: open({}) })).toEqual({ type: 'null', description: 'OK', 'x-status-code': 0 });
   });
 
   it('reads the media type it always read: the preferred one, without a schema too', () => {
@@ -986,5 +1008,72 @@ describe('ResponseBuilder: response status ranges', () => {
       itemSchema: { type: 'string' },
     });
     expect(new ResponseBuilder().buildStream({ '2XX': sse('number'), 200: sse('string') } as any)?.statusCode).toBe(200);
+  });
+});
+
+// OpenAPI: a writeOnly property "MAY be sent as part of a request but SHOULD NOT be sent as part of the response"
+describe('ResponseBuilder: an example shows no writeOnly value', () => {
+  /** A schema that contains itself: the converted one ends at the second `manager` */
+  const user: any = { type: 'object', properties: { name: {}, password: { type: 'string', writeOnly: true } } };
+  user.properties.manager = user;
+  const full = {
+    name: 'a',
+    password: '1',
+    manager: { name: 'b', password: '2', manager: { name: 'c', password: '3' } },
+  };
+  const readable = { name: 'a', manager: { name: 'b', manager: { name: 'c' } } };
+  const json = (media: object) => ({ description: 'x', content: { 'application/json': media } });
+  const build = (responses: object, options = {}, limits = {}) =>
+    new ResponseBuilder(options, limits).build(responses as any) as any;
+
+  it('at any depth, also below the end of the converted schema', () => {
+    const schema = { ...user, example: full };
+    expect(build({ 200: json({ schema }) }).examples).toEqual([readable]);
+    expect(build({ 200: json({ schema }) }, {}, { maxDepth: 1 }).examples).toEqual([readable]);
+    const list = { type: 'array', items: user };
+    expect(build({ 200: json({ schema: list, example: [full] }) }, { includeExamples: true }).examples).toEqual([
+      [readable],
+    ]);
+    const { anyOf } = build({ 200: json({ schema }), 404: json({ schema: { ...list, example: [full] } }) });
+    expect(anyOf.map((variant: any) => variant.examples)).toEqual([[readable], [[readable]]]);
+    // The document keeps its example, and a request may show one
+    expect(full.manager.password).toBe('2');
+  });
+
+  it('of the items of a stream', () => {
+    const responses = {
+      200: { description: 'x', content: { 'text/event-stream': { itemSchema: { ...user, example: full } } } },
+    };
+    expect(new ResponseBuilder().buildStream(responses as any)?.itemSchema.examples).toEqual([readable]);
+  });
+
+  it('and where none is marked, or nothing says what it is, it stays as it is', () => {
+    const schema = { type: 'object', properties: { name: {} }, example: full };
+    expect(build({ 200: json({ schema }) }).examples).toEqual([full]);
+    expect(build({ 200: json({ example: full }), 404: json({ schema }) }, { includeExamples: true }).anyOf[0]).toEqual({
+      description: 'x',
+      examples: [full],
+      'x-content-type': 'application/json',
+      'x-status-code': 200,
+    });
+    // `examples` that is no list is a mistake in the schema, which is left out
+    expect(build({ 200: json({ schema: { type: 'object', examples: 'no list' } }) })).not.toHaveProperty('examples');
+  });
+
+  it('and is left out when it takes too long to read, which the result says', () => {
+    const list = { type: 'array', items: user, example: Array.from({ length: 200 }, () => full) };
+    const limits = { maxNodes: 40 };
+    const one = build({ 200: json({ schema: list }) }, {}, limits);
+    expect(one).not.toHaveProperty('examples');
+    expect(hasLostExamples(one)).toBe(true);
+    // All responses of an operation together
+    const all = build({ 200: json({ schema: { ...user, example: full } }), 404: json({ schema: list }) }, {}, limits);
+    expect(all.anyOf.map((variant: any) => variant.examples)).toEqual([[readable], undefined]);
+    expect(hasLostExamples(all)).toBe(true);
+    const stream = { 200: { description: 'x', content: { 'text/event-stream': { itemSchema: list } } } };
+    const items = new ResponseBuilder({}, limits).buildStream(stream as any)!.itemSchema;
+    expect(items).not.toHaveProperty('examples');
+    expect(hasLostExamples(items)).toBe(true);
+    expect(hasLostExamples(build({ 200: json({ schema: list }) }))).toBe(false);
   });
 });

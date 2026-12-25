@@ -3,6 +3,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { GenerationError, LoadError, ParseError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
+import { buildHttpRequest } from '../request-builder';
+import type { LoadOptions } from '../types';
 
 const ok = { 200: { description: 'ok' } };
 
@@ -254,5 +256,294 @@ describe('an unreadable reference is located whatever the document declares', ()
     );
     const result = await generator.validate();
     expect(result.errors?.map((error) => [error.code, error.path])).toEqual([['UNREADABLE_REFERENCE', path]]);
+  });
+});
+
+describe('with dereference: false, a reference that is no schema is read inside the document', () => {
+  const unread = 'it names another document, and with dereference: false none is read';
+  const item = { type: 'object', properties: { sku: { type: 'string' } } };
+  const components = {
+    parameters: {
+      Limit: { name: 'limit', in: 'query', required: true, schema: { type: 'integer' } },
+      Again: { $ref: '#/components/parameters/Limit' },
+      'by/region': { name: 'region', in: 'header', schema: { type: 'string' } },
+      Id: { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+      Sort: { name: 'sort', in: 'query', schema: { $ref: '#/components/schemas/Sort' } },
+      Key: { name: 'X-Key', in: 'header', schema: { type: 'string' } },
+      A: { $ref: '#/components/parameters/B' },
+      B: { $ref: '#/components/parameters/A' },
+      Text: 'limit',
+    },
+    requestBodies: {
+      Order: { required: true, description: 'The order', content: { 'application/json': { schema: item } } },
+      Shared: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } } },
+    },
+    responses: {
+      Order: { description: 'The order', content: { 'application/json': { schema: item } } },
+      Problem: { $ref: '#/components/responses/Error' },
+      Error: {
+        description: 'Failed',
+        content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+      },
+    },
+    schemas: { Order: item, Error: { type: 'object' }, Sort: { type: 'string', enum: ['asc', 'desc'] } },
+    securitySchemes: {
+      key: { $ref: '#/components/securitySchemes/realKey' },
+      realKey: { type: 'apiKey', in: 'header', name: 'X-Key' },
+    },
+  };
+  const load = (pathItem: object, options: LoadOptions = {}, extra: object = {}) =>
+    OpenAPIToolGenerator.fromJSON(
+      {
+        openapi: '3.0.3',
+        info: { title: 't', version: '1' },
+        servers: [{ url: 'https://api.example.test' }],
+        paths: { '/orders/{id}': pathItem },
+        components,
+        ...extra,
+      },
+      { dereference: false, ...options },
+    );
+  const found = (generator: OpenAPIToolGenerator) =>
+    generator.getDiagnostics().map(({ code, path: at, message }) => [code, at, message]);
+  const parameter = (name: string) => ({ $ref: `#/components/parameters/${name}` });
+  const id = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+
+  // Nothing of this may read another document
+  let fetched: jest.SpyInstance;
+  beforeEach(() => {
+    fetched = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+  });
+  afterEach(() => {
+    expect(fetched).not.toHaveBeenCalled();
+    fetched.mockRestore();
+  });
+
+  it('makes the tools dereferencing makes, for generateTools and generateTool', async () => {
+    const pathItem = {
+      parameters: [parameter('Id'), parameter('Limit')],
+      get: {
+        operationId: 'getOrder',
+        parameters: [parameter('by~1region')],
+        responses: { 200: { $ref: '#/components/responses/Order' } },
+      },
+      put: {
+        operationId: 'putOrder',
+        security: [{ key: [] }],
+        requestBody: { $ref: '#/components/requestBodies/Order' },
+        responses: { 204: { description: 'Stored' }, 404: { description: 'None' } },
+      },
+    };
+    const generator = await load(pathItem);
+    const tools = await generator.generateTools();
+    const dereferenced = await load(pathItem, { dereference: true });
+
+    expect(tools).toEqual(await dereferenced.generateTools());
+    expect(tools).toEqual([
+      await generator.generateTool('/orders/{id}', 'get'),
+      await generator.generateTool('/orders/{id}', 'put'),
+    ]);
+    expect(generator.getDiagnostics()).toEqual([]);
+
+    const [get, put] = tools;
+    expect(get.outputSchema).toMatchObject({
+      type: 'object',
+      properties: { sku: { type: 'string' } },
+      'x-status-code': 200,
+    });
+    expect(buildHttpRequest(get, { id: 'a', limit: 5, region: 'eu' })).toMatchObject({
+      url: 'https://api.example.test/orders/a?limit=5',
+      headers: { region: 'eu' },
+    });
+    const request = buildHttpRequest(put, { id: 'a', limit: 5, sku: 'x' }, { headers: { 'X-Key': 'secret' } });
+    expect(request).toMatchObject({ url: 'https://api.example.test/orders/a?limit=5', body: '{"sku":"x"}' });
+    expect(put.metadata.security).toMatchObject([{ scheme: 'key', type: 'apiKey', in: 'header', name: 'X-Key' }]);
+  });
+
+  it('leaves the references of schemas and the loaded document as they are', async () => {
+    const pathItem = {
+      post: {
+        operationId: 'addOrder',
+        parameters: [id, parameter('Sort')],
+        requestBody: { $ref: '#/components/requestBodies/Shared' },
+        responses: { 200: { description: 'OK' }, 500: { $ref: '#/components/responses/Problem' } },
+      },
+    };
+    const generator = await load(pathItem);
+    const before = structuredClone(generator.getDocument());
+    const [tool] = await generator.generateTools();
+
+    expect(tool.inputSchema.properties).toMatchObject({
+      sort: { $ref: '#/components/schemas/Sort', 'x-parameter-location': 'query' },
+      body: { $ref: '#/components/schemas/Order', 'x-parameter-location': 'body' },
+    });
+    expect(JSON.stringify(tool.outputSchema)).toContain('"$ref":"#/components/schemas/Error"');
+    expect(tool.metadata.responseStatusCodes).toEqual([200, 500]);
+    expect(buildHttpRequest(tool, { id: 'a', sort: 'asc', body: { sku: 'x' } })).toMatchObject({
+      url: 'https://api.example.test/orders/a?sort=asc',
+      body: '{"sku":"x"}',
+    });
+    expect(generator.getDocument()).toEqual(before);
+    expect(generator.getDocument().paths!['/orders/{id}']).toEqual(pathItem);
+  });
+
+  it('follows a reference to a reference, and one by the URI of the document', async () => {
+    const documentUri = 'https://specs.example.test/shop/openapi.json';
+    const uri = `${documentUri}#/components/parameters/by~1region`;
+    const parameters = [id, parameter('Again'), { $ref: uri }, { $ref: 'openapi.json#/components/parameters/Sort' }];
+    const generator = await load({ get: { operationId: 'a', parameters, responses: ok } }, { documentUri });
+    const [tool] = await generator.generateTools();
+
+    expect(tool.mapper.map(({ type, key }) => [type, key])).toEqual([
+      ['path', 'id'],
+      ['query', 'limit'],
+      ['header', 'region'],
+      ['query', 'sort'],
+    ]);
+    expect(generator.getDiagnostics()).toEqual([]);
+  });
+
+  it.each([
+    [
+      '#/components/parameters/None',
+      'it names this document, but "#/components/parameters/None" points to nothing in it',
+    ],
+    [
+      '#/components/parameters/toString',
+      'it names this document, but "#/components/parameters/toString" points to nothing in it',
+    ],
+    ['#/components/parameters/A', 'the references lead round in a circle'],
+    ['#/components/parameters/Text', 'it points to "limit", not to an object'],
+    ['https://elsewhere.example.test/c.yaml#/P', unread],
+    ['./c.yaml#/P', unread],
+  ])('makes no tool of an operation whose parameter or body is %s, and says why', async ($ref, reason) => {
+    const generator = await load(
+      {
+        parameters: [id],
+        get: { parameters: [{ $ref }], responses: ok },
+        post: { requestBody: { $ref }, responses: ok },
+        delete: { responses: ok },
+      },
+      { validate: false },
+    );
+    const tools = await generator.generateTools();
+
+    expect(tools.map((tool) => tool.metadata.method)).toEqual(['delete']);
+    const at = '/paths/~1orders~1{id}';
+    expect(found(generator)).toEqual([
+      [
+        'UNRESOLVED_REFERENCE',
+        `${at}/get/parameters/0`,
+        `GET /orders/{id}: a reference at "${at}/get/parameters/0" was not resolved (${reason}); the operation makes no tool`,
+      ],
+      [
+        'UNRESOLVED_REFERENCE',
+        `${at}/post/requestBody`,
+        `POST /orders/{id}: a reference at "${at}/post/requestBody" was not resolved (${reason}); the operation makes no tool`,
+      ],
+    ]);
+    await expect(generator.generateTool('/orders/{id}', 'get')).rejects.toThrow(GenerationError);
+  });
+
+  it('makes no tool of any operation of a path item whose parameter cannot be read', async () => {
+    const pathItem = { parameters: [id, parameter('None')], get: { responses: ok }, post: { responses: ok } };
+    const generator = await load(pathItem, { validate: false });
+
+    await expect(generator.generateTools()).resolves.toEqual([]);
+    expect(found(generator).map(([code, at]) => [code, at])).toEqual([
+      ['UNRESOLVED_REFERENCE', '/paths/~1orders~1{id}/parameters/1'],
+      ['UNRESOLVED_REFERENCE', '/paths/~1orders~1{id}/parameters/1'],
+    ]);
+  });
+
+  it('keeps the tool when a response cannot be read, and says that it is ignored', async () => {
+    const responses = { 200: { $ref: '#/components/responses/Order' }, 500: { $ref: '#/components/responses/None' } };
+    const generator = await load({ get: { operationId: 'a', parameters: [id], responses } });
+    const [tool] = await generator.generateTools();
+
+    expect(tool.metadata.responseStatusCodes).toEqual([200]);
+    expect(found(generator)).toEqual([
+      [
+        'UNRESOLVED_REFERENCE',
+        '/paths/~1orders~1{id}/get/responses/500',
+        'GET /orders/{id}: a reference at "/paths/~1orders~1{id}/get/responses/500" was not resolved (it names this ' +
+          'document, but "#/components/responses/None" points to nothing in it); the response is ignored',
+      ],
+    ]);
+  });
+
+  it('reads the other fields as they are when they are no list or map', async () => {
+    const generator = await load(
+      { get: { parameters: 'junk', responses: 'junk' }, post: { responses: null } },
+      { validate: false },
+    );
+    const dereferenced = await load(
+      { get: { parameters: 'junk', responses: 'junk' }, post: { responses: null } },
+      { validate: false, dereference: true },
+    );
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    expect(await generator.generateTools()).toEqual(await dereferenced.generateTools());
+    expect(generator.getDiagnostics()).toEqual(dereferenced.getDiagnostics());
+    jest.mocked(console.warn).mockRestore();
+  });
+
+  it('drops a requirement whose scheme cannot be read, as dereferencing does', async () => {
+    const securitySchemes = { ...components.securitySchemes, lost: { $ref: '#/components/securitySchemes/none' } };
+    const generator = await load(
+      {
+        get: { operationId: 'only', parameters: [id], security: [{ lost: [] }], responses: ok },
+        post: { operationId: 'other', parameters: [id], security: [{ lost: [] }, { key: [] }], responses: ok },
+      },
+      {},
+      { components: { ...components, securitySchemes } },
+    );
+    const tools = await generator.generateTools();
+
+    expect(tools.map((tool) => [tool.name, tool.metadata.security?.map(({ scheme }) => scheme)])).toEqual([
+      ['other', ['key']],
+    ]);
+    expect(found(generator).map(([code, at]) => [code, at])).toEqual([
+      ['UNRESOLVED_SECURITY_SCHEME', '/paths/~1orders~1{id}/get/security/0/lost'],
+      ['UNSATISFIABLE_SECURITY', '/paths/~1orders~1{id}/get'],
+      ['UNRESOLVED_SECURITY_SCHEME', '/paths/~1orders~1{id}/post/security/0/lost'],
+    ]);
+    expect(found(generator)[0][2]).toContain('points to nothing in it');
+  });
+
+  it('knows the header of a scheme that is a reference as one for a credential', async () => {
+    const securitySchemes = { key: { $ref: '#/x-schemes/key' } };
+    const generator = await load(
+      { get: { operationId: 'a', parameters: [id, parameter('Key'), parameter('by~1region')], responses: ok } },
+      {},
+      {
+        components: { ...components, securitySchemes },
+        'x-schemes': { key: { type: 'apiKey', in: 'header', name: 'x-key' } },
+      },
+    );
+    const [tool] = await generator.generateTools();
+
+    expect(tool.inputSchema.properties).toMatchObject({ region: { 'x-mcp-header': 'region' } });
+    expect(tool.inputSchema.properties!['X-Key']).not.toHaveProperty('x-mcp-header');
+  });
+
+  it('reads the references of a path item once for all its operations', async () => {
+    const count = 2000;
+    const parameters = Array.from({ length: 200 }, () => parameter('Again'));
+    const notes = Object.fromEntries(Array.from({ length: count }, (_, index) => [`x-${index}`, index]));
+    const additionalOperations = Object.fromEntries(
+      Array.from({ length: 200 }, (_, index) => [`M${index}`, { operationId: `m${index}`, responses: ok }]),
+    );
+    const generator = await load(
+      { parameters: [id, ...parameters], ...notes, additionalOperations },
+      { validate: false },
+      { openapi: '3.2.0' },
+    );
+    const started = performance.now();
+    const tools = await generator.generateTools();
+
+    expect(tools).toHaveLength(200);
+    expect(tools[0].mapper.map(({ key }) => key)).toEqual(['id', 'limit']);
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 });

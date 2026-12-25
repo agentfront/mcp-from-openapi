@@ -1,6 +1,7 @@
 import type { JSONSchema } from 'zod/v4/core';
 import { SchemaError } from './errors';
 import { chargeBudget, copyJsonValue, mapSlots, type CopyBudget } from './json-copy';
+import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
 import { DEFINITION_KEYWORDS, keepAccepting } from './types';
@@ -112,6 +113,24 @@ export function fitSchemaDepth<T>(
       }
     }
     return fitted ?? exhausted(error);
+  }
+}
+
+/**
+ * `step(schema)`; when that exceeds the node budget, `step` of the schema
+ * `lighter` gives in its place. Without one, the error is thrown.
+ */
+export function stepWithinBudget<T>(
+  schema: JsonSchema,
+  step: (schema: JsonSchema) => T,
+  lighter: () => JsonSchema | undefined,
+): T {
+  try {
+    return step(schema);
+  } catch (error: unknown) {
+    const instead = isNodeBudgetError(error) ? lighter() : undefined;
+    if (instead === undefined) throw error;
+    return step(instead);
   }
 }
 
@@ -513,6 +532,7 @@ export class SchemaBuilder {
     '$defs',
     'definitions',
     'dependentSchemas',
+    'dependencies',
   ] as const;
 
   /** Keys whose value is a single schema (or, for `items`, a tuple array) */
@@ -577,7 +597,9 @@ export class SchemaBuilder {
       let stripped = false;
       for (const key of Object.keys(copyRecord)) {
         const value = copyRecord[key];
-        if (!kinds.has(key) || !isObject(value)) continue;
+        // `dependencies` holds schemas, lists of property names, or both: only schemas are cut
+        const namesOnly = key === 'dependencies' && isObject(value) && Object.values(value).every(Array.isArray);
+        if (!kinds.has(key) || !isObject(value) || namesOnly) continue;
         delete copyRecord[key];
         stripped = true;
         opened ||= !DEFINITION_KEYWORDS.has(key) && (kinds.get(key) === 'schema' || Object.keys(value).length > 0);
@@ -727,18 +749,28 @@ export class SchemaBuilder {
 
   /**
    * `schema` without the properties whose own schema says `keyword: true`, at
-   * every depth, and without their `required` entries: `readOnly` ones in a
-   * request, `writeOnly` ones in a response (OpenAPI Schema Object). Comes
-   * back unchanged, not copied, when no property is marked. A `not` or `if`
-   * subschema is left as it is: leaving a property out of it would change
-   * which values the schema accepts the other way.
+   * every depth, and without their `required` entries and their values in
+   * `examples`: `readOnly` ones in a request, `writeOnly` ones in a response
+   * (OpenAPI Schema Object). Comes back unchanged, not copied, when no
+   * property is marked. A `not` or `if` subschema is left as it is: leaving a
+   * property out of it would change which values the schema accepts the other
+   * way. `examples` that take too long to read (`MarkedValues`) are left out,
+   * which `hasLostExamples` says of the result.
    */
   static omitMarkedProperties(schema: JsonSchema, keyword: 'readOnly' | 'writeOnly'): JsonSchema {
     const isMarked = (property: unknown): boolean => isObject(property) && (property as Record<string, unknown>)[keyword] === true;
     if (!holdsNode(schema, (node) => isObject(node['properties']) && Object.values(node['properties']).some(isMarked))) {
       return schema;
     }
-    const omitMarked = (node: JsonSchema): JsonSchema => {
+    const marks = new MarkedValues(keyword);
+    const omitMarked = (described: JsonSchema): JsonSchema => {
+      const node = { ...described };
+      if (Array.isArray(node.examples)) {
+        // Before the properties below it lose their marks
+        const examples = marks.omit(node.examples, described);
+        if (examples) node.examples = examples as JsonSchema['examples'];
+        else delete node.examples;
+      }
       const properties = node.properties;
       if (!isObject(properties) || !Object.values(properties).some(isMarked)) return node;
       const omitted = new Set(Object.keys(properties).filter((name) => isMarked((properties as Record<string, unknown>)[name])));
@@ -751,7 +783,9 @@ export class SchemaBuilder {
       else delete next.required;
       return next;
     };
-    return this.walkCopy(schema, omitMarked, NEGATED_OR_CONDITIONAL_KEYWORDS);
+    const result = this.walkCopy(schema, omitMarked, NEGATED_OR_CONDITIONAL_KEYWORDS);
+    if (marks.lost) recordLostExamples(result);
+    return result;
   }
 
   /**

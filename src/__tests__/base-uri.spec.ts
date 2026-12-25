@@ -11,6 +11,8 @@ import {
   findSelfReferences,
   fragmentPointerTokens,
   isSameDocument,
+  localReferenceReader,
+  referenceFollower,
   parseDocumentUri,
   pointerTargetProblem,
   readSelfField,
@@ -772,5 +774,148 @@ describe('resolveSecuritySchemeUri', () => {
     expect(resolveSecuritySchemeUri('#/components/securitySchemes/%E0%A4%A', base)).toEqual({
       problem: 'has a fragment that is not valid percent-encoding',
     });
+  });
+});
+
+describe('localReferenceReader', () => {
+  const limit = { name: 'limit' };
+  const root = {
+    list: [limit, { $ref: '#/list/0' }],
+    text: 'a',
+    nothing: null,
+    params: JSON.parse('{"__proto__":{"name":"proto"}}'),
+    names: {
+      'a/b': { name: 'slash' },
+      'a~b': { name: 'tilde' },
+      'a b': { name: 'space' },
+      'é%': { name: 'other' },
+      '': { name: 'empty' },
+    },
+    chain: { a: { $ref: '#/chain/b' }, b: { $ref: '#/chain/c' }, c: { $ref: '#/list/0' } },
+    circle: {
+      in: { $ref: '#/circle/a' },
+      a: { $ref: '#/circle/b' },
+      b: { $ref: '#/circle/a' },
+      self: { $ref: '#/circle/self' },
+    },
+    broken: { $ref: '#/list/9' },
+  };
+  const read = ($ref: string, base?: DocumentBase) => localReferenceReader(root, base)({ $ref });
+
+  it.each([
+    ['#/list/0', 'limit'],
+    ['#/list/1', 'limit'],
+    ['#/names/a~1b', 'slash'],
+    ['#/names/a~0b', 'tilde'],
+    ['#/names/a%20b', 'space'],
+    ['#/names/%C3%A9%25', 'other'],
+    ['#/names/a%7E1b', 'slash'],
+    ['#%2Fnames%2Fa~1b', 'slash'],
+    ['#/names/', 'empty'],
+    ['#/params/__proto__', 'proto'],
+    ['#/chain/a', 'limit'],
+  ])('reads %s', (ref, name) => {
+    expect(read(ref)).toEqual({ value: { name } });
+  });
+
+  it.each([
+    ['#/names/a', 'it names this document, but "#/names/a" points to nothing in it'],
+    ['#/names/constructor', 'it names this document, but "#/names/constructor" points to nothing in it'],
+    ['#/names/toString/name', 'it names this document, but "#/names/toString/name" points to nothing in it'],
+    ['#/names/__proto__', 'it names this document, but "#/names/__proto__" points to nothing in it'],
+    ['#/list/length', 'it names this document, but "#/list/length" points to nothing in it'],
+    ['#/list/00', 'it names this document, but "#/list/00" points to nothing in it'],
+    ['#/list/-1', 'it names this document, but "#/list/-1" points to nothing in it'],
+    ['#/text/0', 'it names this document, but "#/text/0" points to nothing in it'],
+    [
+      '#/list/1/name',
+      'it names this document, but its pointer goes through another $ref (at "#/list/1"), which is not followed',
+    ],
+    ['#/broken', 'it names this document, but "#/list/9" points to nothing in it'],
+    ['#/text', 'it points to "a", not to an object'],
+    ['#/nothing', 'it points to null, not to an object'],
+    ['#/list', 'it points to an array, not to an object'],
+    ['#limit', 'its fragment is not a JSON Pointer'],
+    ['other.yaml#/list/0', 'it names another document, and with dereference: false none is read'],
+    ['https://example.com/openapi.yaml#/list/0', 'it names another document, and with dereference: false none is read'],
+    ['', 'it names another document, and with dereference: false none is read'],
+    ['#/circle/a', 'the references lead round in a circle'],
+    ['#/circle/in', 'the references lead round in a circle'],
+    ['#/circle/self', 'the references lead round in a circle'],
+  ])('says why %s cannot be read', (ref, problem) => {
+    expect(read(ref)).toEqual({ problem });
+  });
+
+  it('reads a reference by a URI of the document', () => {
+    const base = baseOf('https://example.com/api/openapi.yaml', 'https://example.org/canonical.yaml');
+    for (const uri of [
+      '',
+      'openapi.yaml',
+      'https://example.com/api/openapi.yaml',
+      'https://example.org/canonical.yaml',
+    ]) {
+      expect(read(`${uri}#/names/a%20b`, base)).toEqual({ value: { name: 'space' } });
+    }
+    for (const uri of ['other.yaml', 'https://example.com/openapi.yaml', 'http://[zz]/']) {
+      expect(read(`${uri}#/list/0`, base)).toEqual({
+        problem: 'it names another document, and with dereference: false none is read',
+      });
+    }
+  });
+
+  it('gives the object of the document itself, the same for every reference to it', () => {
+    const reader = localReferenceReader(root, undefined);
+    expect(reader(root.chain.a)).toEqual({ value: limit });
+    expect((reader(root.chain.a) as { value: object }).value).toBe(limit);
+    expect(reader(root.chain.c)).toBe(reader(root.chain.a));
+    // Whatever is read first
+    expect(reader(root.circle.b)).toBe(reader(root.circle.a));
+  });
+
+  it('takes one step for each reference, however many lead to it', () => {
+    const count = 20_000;
+    const chain: Record<string, object> = { end: { name: 'end' } };
+    for (let index = 0; index < count; index++) chain[index] = { $ref: `#/chain/${index === 0 ? 'end' : index - 1}` };
+    const reader = localReferenceReader({ chain }, undefined);
+    const started = performance.now();
+    let read = 0;
+    for (let index = count - 1; index >= 0; index--) if ('value' in reader(chain[index])) read++;
+    const elapsed = performance.now() - started;
+    expect(read).toBe(count);
+    // The product of both would be 200 million steps
+    expect(elapsed).toBeLessThan(3000);
+  });
+});
+
+describe('referenceFollower', () => {
+  const OWN = 'https://example.com/api/openapi.yaml';
+  const { base } = resolveDocumentBase({}, v('3.0.3'), OWN);
+
+  it('reads a `#` reference as dereferencing does, or decoded', () => {
+    const undecoded = referenceFollower();
+    const decoded = referenceFollower(undefined, true);
+    for (const [ref, as, asDecoded] of [
+      ['#', [], []],
+      ['#/a/b~1c~0d', ['a', 'b/c~d'], ['a', 'b/c~d']],
+      ['#/a%20b', ['a%20b'], ['a b']],
+      ['#//a/', ['a'], ['', 'a', '']],
+      ['#a', ['a'], undefined],
+    ] as const) {
+      expect([ref, undecoded(ref), decoded(ref)]).toEqual([ref, as, asDecoded]);
+    }
+  });
+
+  it.each([false, true])('reads one that names the document decoded, whatever `decoded` is: %p', (decoded) => {
+    const follow = referenceFollower(base, decoded);
+    const tokens = follow(`${OWN}#/a%20b`);
+    expect(tokens).toEqual(['a b']);
+    expect(follow('openapi.yaml#/a')).toEqual(['a']);
+    // Resolved once
+    expect(follow(`${OWN}#/a%20b`)).toBe(tokens);
+  });
+
+  it('does not follow one into another document, or without a URI to tell', () => {
+    expect(referenceFollower(base)('other.yaml#/a')).toBeUndefined();
+    expect(referenceFollower()(`${OWN}#/a`)).toBeUndefined();
   });
 });

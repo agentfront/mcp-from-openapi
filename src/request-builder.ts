@@ -24,7 +24,8 @@ export interface BuildHttpRequestOptions {
    * Accept `/` in the value of a path parameter and send it as `%2F`, for an
    * API whose ids contain one (`group/project`, `@scope/name`). Default
    * `false`: such a value is a {@link RequestBuildError}. With it, a `\` is
-   * still refused, and so is an empty, `.` or `..` segment (also as `%2e`).
+   * still refused, and so is an empty, `.` or `..` segment (also as `%2e`, or
+   * with parameters: `;v=1`, `..;v=1`).
    */
   allowPathSlashes?: boolean;
 }
@@ -356,10 +357,20 @@ function unchosenCredentials(mapper: readonly ParameterMapper[], input: object |
 }
 
 /**
+ * What some servers read of `segment`: they take what follows a `;` as its
+ * parameters (RFC 3986, section 3.3), leave them out and resolve what is left.
+ * They read `..;v=1` as `..` and `;v=1` as an empty segment, also as `%3Bv=1`.
+ */
+function withoutParameters(segment: string): string {
+  return segment.split(/;|%3b/i, 1)[0];
+}
+
+/**
  * Percent-encode text the input puts in the path: a parameter's value, an
  * item or a property name of it, or its `content` text. A path value is one
  * segment, so `/` and `\` are refused; with `allowSlashes` a `/` is sent as
- * `%2F`, and no segment it makes may be empty, `.` or `..` (or their `%2e`).
+ * `%2F`, and no segment it makes may be empty, `.` or `..` (or their `%2e`,
+ * or any of them with parameters: `;v=1`, `..;v=1`).
  */
 function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boolean): string {
   const fail = (reason: string): never => {
@@ -377,7 +388,7 @@ function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boo
     );
   }
   if (allowSlashes) {
-    const segments = text.split('/');
+    const segments = text.split('/').map(withoutParameters);
     // Text that is empty as a whole is left to assertPathNamesTemplateResource: an empty item of a list is sent
     if (segments.some((segment) => isDotSegment(segment) || (segment === '' && segments.length > 1))) {
       fail(`cannot have an empty, '.' or '..' segment`);
@@ -1524,7 +1535,9 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
   pathSegments.forEach((segment, index) => {
     const lastIndex = pathSegments.length - 1;
     const emptyAllowed = index === lastIndex && templateSegments[index] === '';
-    if (isDotSegment(segment) || (segment === '' && index > 0 && !emptyAllowed)) {
+    // `;id=7` is a matrix parameter; a `;` that starts a value is encoded
+    const empty = segment === '' || /^%3b/i.test(segment);
+    if (isDotSegment(withoutParameters(segment)) || (empty && index > 0 && !emptyAllowed)) {
       throw new RequestBuildError(
         `The request path ${describeValue(path)} has an empty or dot segment where its template ${describeValue(template)} names a resource`,
         { path: describeValue(path), template: describeValue(template) },

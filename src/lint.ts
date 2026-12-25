@@ -1,7 +1,7 @@
 import type { ParameterObject } from './types';
 import { isReferenceObject } from './types';
-import { analyzeParameters } from './parameter-resolver';
-import { readStatusKey } from './response-builder';
+import { analyzeParameters, textOf } from './parameter-resolver';
+import { isSuccessStatus, readStatusKey } from './response-builder';
 import { messageText, operationLabel } from './validator';
 import {
   MAX_CONVERSION_ENTRIES,
@@ -39,8 +39,74 @@ export interface LintResult {
   counts: { error: number; warning: number; info: number };
 }
 
-/** Query-parameter names that read as pagination controls (shared with response hints) */
-export const PAGINATION_PARAM = /^(page|limit|offset|cursor|per_page|pagesize|page_size|after|before)$/i;
+/**
+ * Query parameters that page a list, by their simplified name (`simplifiedName`),
+ * so `pagesize` stands for `pageSize`, `page_size` and `page[size]`. The name
+ * must be one of these as a whole: `created_after` is a filter, and `token` is
+ * not here, as APIs use it for a credential.
+ */
+const PAGING_NAMES = new Set([
+  // The page itself, also as JSON:API's `page[...]` family
+  'page',
+  'pagenumber',
+  'pagetoken',
+  'pageoffset',
+  'pagecursor',
+  'pageafter',
+  'pagebefore',
+  // How much of the list
+  'pagesize',
+  'pagelimit',
+  'perpage',
+  'limit',
+  'top',
+  'maxresults',
+  // Where to go on
+  'offset',
+  'startindex',
+  'startat',
+  'cursor',
+  'marker',
+  'after',
+  'before',
+  'startingafter',
+  'endingbefore',
+  'nexttoken',
+  'skiptoken',
+  'continuationtoken',
+]);
+
+/**
+ * Simplified names that page a list only beside another paging parameter, as
+ * `skip` with `take` and `first` with `last` or `after` do. Alone they are as
+ * likely to mean something else: `?last=7d`, `?first=Ada`.
+ */
+const PAIRED_PAGING_NAMES = new Set(['skip', 'take', 'first', 'last']);
+
+/** A name in lower case with its letters and digits only, of any script: `$top` is `top`, and `limité` is not `limit` */
+function simplifiedName(name: string): string {
+  return name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/** Whether a schema is that of a date, also as a member of a composition: OpenAPI 3.1 writes "or null" as an `anyOf` */
+function isDate(schema: unknown): boolean {
+  return composedSchemas([schema]).some(({ format }) => format === 'date' || format === 'date-time');
+}
+
+/**
+ * The names, as the document writes them, of the query parameters that page a
+ * list. A `start_at` that is a date is a filter, not the index `startAt` is.
+ * Shared with the response hints. Internal.
+ */
+export function paginationParameters(queryParameters: Array<{ name: string; schema: unknown }>): string[] {
+  const known = queryParameters
+    .map(({ name, schema }) => ({ name, simplified: simplifiedName(name), schema }))
+    .filter(({ simplified }) => PAGING_NAMES.has(simplified) || PAIRED_PAGING_NAMES.has(simplified))
+    .filter(({ simplified, schema }) => simplified !== 'startat' || !isDate(schema));
+  const names = new Set(known.map(({ simplified }) => simplified));
+  const paged = names.size > 1 || [...names].some((simplified) => PAGING_NAMES.has(simplified));
+  return paged ? [...new Set(known.map(({ name }) => name))] : [];
+}
 
 /** Nesting depth beyond which schemas measurably hurt agent accuracy */
 const DEEP_SCHEMA_THRESHOLD = 8;
@@ -51,7 +117,6 @@ const WIDE_SCHEMA_THRESHOLD = 30;
 interface SchemaShape {
   depth: number;
   widestObject: number;
-  hasArray: boolean;
 }
 
 /**
@@ -84,7 +149,6 @@ interface MeasureFrame {
   next: number;
   childDepth: number;
   widestObject: number;
-  hasArray: boolean;
 }
 
 /**
@@ -100,11 +164,11 @@ function measureSchema(root: unknown): SchemaShape {
   // A node's shape when known right away, else `undefined` with a frame pushed
   const enter = (node: unknown): SchemaShape | undefined => {
     if (node === null || typeof node !== 'object') {
-      return { depth: 0, widestObject: 0, hasArray: false };
+      return { depth: 0, widestObject: 0 };
     }
     if (seen.has(node)) {
       // null marks an in-progress ancestor (a real cycle); a value is a memo hit
-      return seen.get(node) ?? { depth: 0, widestObject: 0, hasArray: false };
+      return seen.get(node) ?? { depth: 0, widestObject: 0 };
     }
     seen.set(node, null);
     const record = node as Record<string, unknown>;
@@ -115,7 +179,6 @@ function measureSchema(root: unknown): SchemaShape {
       next: 0,
       childDepth: 0,
       widestObject: properties && typeof properties === 'object' ? Object.keys(properties).length : 0,
-      hasArray: record['type'] === 'array' || (Array.isArray(record['type']) && record['type'].includes('array')),
     });
     return undefined;
   };
@@ -127,17 +190,86 @@ function measureSchema(root: unknown): SchemaShape {
       // The child before `next` is measured
       frame.childDepth = Math.max(frame.childDepth, shape.depth);
       frame.widestObject = Math.max(frame.widestObject, shape.widestObject);
-      frame.hasArray = frame.hasArray || shape.hasArray;
     }
     if (frame.next < frame.children.length) {
       shape = enter(frame.children[frame.next++]);
       continue;
     }
     frames.pop();
-    shape = { depth: frame.childDepth + 1, widestObject: frame.widestObject, hasArray: frame.hasArray };
+    shape = { depth: frame.childDepth + 1, widestObject: frame.widestObject };
     seen.set(frame.node, shape);
   }
   return shape!;
+}
+
+type SchemaRecord = Record<string, unknown>;
+
+/** `schemas` and the members of their `allOf`, `anyOf` and `oneOf`, at any depth: all that describes one value */
+function composedSchemas(schemas: unknown[]): SchemaRecord[] {
+  const composed = new Set<SchemaRecord>();
+  const pending = [...schemas];
+  while (pending.length > 0) {
+    const schema = pending.pop();
+    if (!isSpecObject(schema) || composed.has(schema)) continue;
+    composed.add(schema);
+    for (const key of ['allOf', 'anyOf', 'oneOf']) {
+      const members = schema[key];
+      if (Array.isArray(members)) members.forEach((member) => pending.push(member));
+    }
+  }
+  return [...composed];
+}
+
+/** Whether one of the schemas of a value has the type `name`, alone or in a list of types */
+function hasType(schemas: SchemaRecord[], name: string): boolean {
+  return schemas.some(({ type }) => type === name || (Array.isArray(type) && type.includes(name)));
+}
+
+/** Whether a value is an array with no limit to its length */
+function isUnboundedArray(schemas: SchemaRecord[]): boolean {
+  return hasType(schemas, 'array') && schemas.every((schema) => schema['maxItems'] === undefined);
+}
+
+/**
+ * Whether a value is an array of objects with no limit to its length. Items
+ * still a `$ref` (`lintDocument` can get a document as written) count as
+ * objects: what a document gives a name to mostly is one.
+ */
+function isUnboundedArrayOfObjects(schemas: SchemaRecord[]): boolean {
+  if (!isUnboundedArray(schemas)) return false;
+  const items = composedSchemas(schemas.map((schema) => schema['items']));
+  return hasType(items, 'object') || items.some((item) => isSpecObject(item['properties']) || isReferenceObject(item));
+}
+
+/** Properties that hold a list beside the data, not the data; JSON:API has the related objects in `included` */
+const NOT_THE_DATA = new Set(['errors', 'messages', 'included']);
+
+/**
+ * Whether a response is a list, which needs paging: an array without
+ * `maxItems`, or a page of one. A page is an object without an `id` in which
+ * exactly one property is an array of objects without `maxItems`. An object
+ * with an `id`, or with several such lists, is one thing with its parts: a pet
+ * with its tags has nothing to page.
+ */
+function returnsList(response: unknown): boolean {
+  const schemas = composedSchemas([response]);
+  if (isUnboundedArray(schemas)) return true;
+
+  // By name, as several members of a composition can describe one property
+  const properties = new Map<string, unknown[]>();
+  for (const { properties: described } of schemas) {
+    if (!isSpecObject(described)) continue;
+    for (const [name, property] of Object.entries(described)) {
+      const known = properties.get(name);
+      if (known) known.push(property);
+      else properties.set(name, [property]);
+    }
+  }
+  if (properties.has('id')) return false;
+  const lists = [...properties].filter(
+    ([name, property]) => !NOT_THE_DATA.has(name) && isUnboundedArrayOfObjects(composedSchemas(property)),
+  );
+  return lists.length === 1;
 }
 
 /** Does a schema tree carry an `example`/`examples` keyword anywhere? Cycle-safe, any depth. */
@@ -238,13 +370,17 @@ export function lintDocument(document: object): LintResult {
   const findings: LintFinding[] = [];
   const operationIds = new Map<string, string[]>();
   // What paths sharing a path item (a `$ref`) share is measured once: its operations' parameters, and schemas
-  const shapes = new WeakMap<object, SchemaShape>();
-  const measure = (schema: unknown): SchemaShape => {
-    if (schema === null || typeof schema !== 'object') return measureSchema(schema);
-    const shape = shapes.get(schema) ?? measureSchema(schema);
-    shapes.set(schema, shape);
-    return shape;
+  const oncePerSchema = <T>(read: (schema: unknown) => T): ((schema: unknown) => T) => {
+    const known = new WeakMap<object, T>();
+    return (schema) => {
+      if (schema === null || typeof schema !== 'object') return read(schema);
+      const result = known.get(schema) ?? read(schema);
+      known.set(schema, result);
+      return result;
+    };
   };
+  const measure = oncePerSchema(measureSchema);
+  const isList = oncePerSchema(returnsList);
   const parameterSummaries = new WeakMap<object, ParameterSummary>();
   const summarizeParameters = (operation: object, pathLevel: unknown): ParameterSummary => {
     const known = parameterSummaries.get(operation);
@@ -259,7 +395,10 @@ export function lintDocument(document: object): LintResult {
     const summary: ParameterSummary = {
       pathLevel,
       undescribed: parameters.filter((param) => !param.description).map((param) => param.name),
-      paginated: parameters.some((param) => param.in === 'query' && PAGINATION_PARAM.test(param.name)),
+      paginated:
+        paginationParameters(
+          parameters.filter((param) => param.in === 'query').map(({ name, schema }) => ({ name, schema })),
+        ).length > 0,
     };
     parameterSummaries.set(operation, summary);
     return summary;
@@ -307,7 +446,7 @@ export function lintDocument(document: object): LintResult {
       }
 
       // description quality
-      const prose = `${operation.summary ?? ''} ${operation.description ?? ''}`.trim();
+      const prose = `${textOf(operation.summary) ?? ''} ${textOf(operation.description) ?? ''}`.trim();
       if (prose.length === 0) {
         findings.push({
           severity: 'warning',
@@ -341,10 +480,7 @@ export function lintDocument(document: object): LintResult {
       // success response presence + list-endpoint pagination
       const responses = (operation.responses ?? {}) as Record<string, unknown>;
       // Read as generation reads them: `2XX`, or a code from 200 to 299
-      const successCodes = Object.keys(responses).filter((key) => {
-        const status = readStatusKey(key);
-        return status === '2XX' || (typeof status === 'number' && status >= 200 && status < 300);
-      });
+      const successCodes = Object.keys(responses).filter((key) => isSuccessStatus(readStatusKey(key)));
       if (successCodes.length === 0 && !responses['default']) {
         findings.push({
           severity: 'warning',
@@ -355,7 +491,8 @@ export function lintDocument(document: object): LintResult {
         });
       }
 
-      let responseShape: SchemaShape = { depth: 0, widestObject: 0, hasArray: false };
+      let responseShape: SchemaShape = { depth: 0, widestObject: 0 };
+      let listReturned = false;
       for (const code of [...successCodes, 'default']) {
         const response = responses[code];
         if (!response || typeof response !== 'object' || isReferenceObject(response)) continue;
@@ -367,13 +504,14 @@ export function lintDocument(document: object): LintResult {
           responseShape = {
             depth: Math.max(responseShape.depth, shape.depth),
             widestObject: Math.max(responseShape.widestObject, shape.widestObject),
-            hasArray: responseShape.hasArray || shape.hasArray,
           };
+          // Beside a described success, `default` is the errors
+          if (code !== 'default' || successCodes.length === 0) listReturned ||= isList(schema);
         }
       }
 
       // GET and QUERY are the safe reads
-      if ((method === 'get' || method === 'query') && responseShape.hasArray) {
+      if ((method === 'get' || method === 'query') && listReturned) {
         if (!parameters.paginated) {
           findings.push({
             severity: 'warning',
@@ -389,14 +527,13 @@ export function lintDocument(document: object): LintResult {
       const body = operation.requestBody;
       const bodyContent =
         body && !isReferenceObject(body) ? (body.content as Record<string, unknown> | undefined) : undefined;
-      let requestShape: SchemaShape = { depth: 0, widestObject: 0, hasArray: false };
+      let requestShape: SchemaShape = { depth: 0, widestObject: 0 };
       for (const media of Object.values(bodyContent ?? {})) {
         const schema = media && typeof media === 'object' ? (media as Record<string, unknown>)['schema'] : undefined;
         const shape = measure(schema);
         requestShape = {
           depth: Math.max(requestShape.depth, shape.depth),
           widestObject: Math.max(requestShape.widestObject, shape.widestObject),
-          hasArray: requestShape.hasArray || shape.hasArray,
         };
       }
 

@@ -2,7 +2,8 @@
  * Tests for types utility functions
  */
 
-import { isReferenceObject, toJsonSchema } from '../types';
+import { OpenAPIToolGenerator } from '../generator';
+import { isReferenceObject, shareReadings, toJsonSchema } from '../types';
 import type { SchemaObject, ReferenceObject } from '../types';
 
 describe('isReferenceObject', () => {
@@ -251,16 +252,14 @@ describe('toJsonSchema', () => {
       expect(result.items?.type).toBe('string');
     });
 
-    it('should convert array of items schemas', () => {
+    it('converts a list of items schemas to prefixItems', () => {
       const schema = {
         type: 'array',
         items: [{ type: 'string' }, { type: 'number' }],
       } as any;
       const result = toJsonSchema(schema) as any;
 
-      expect(Array.isArray(result.items)).toBe(true);
-      expect((result.items as any[])[0].type).toBe('string');
-      expect((result.items as any[])[1].type).toBe('number');
+      expect(result).toEqual({ type: 'array', prefixItems: [{ type: 'string' }, { type: 'number' }] });
     });
 
     it('should convert items with reference', () => {
@@ -487,6 +486,18 @@ describe('toJsonSchema', () => {
 
       expect(result.properties?.id.examples).toEqual(['abc-123']);
     });
+  });
+
+  it('drops `id`, the draft-04 name of `$id`, but not a property of that name (issue #131)', () => {
+    const properties = { id: { type: 'string' } };
+    const schema = { id: 'https://api.example.com/schemas/pet', $id: 'https://api.example.com/schemas/pet', properties };
+    expect(toJsonSchema(schema as SchemaObject)).toEqual({ $id: schema.$id, properties });
+  });
+
+  it('drops `$async`, which only Ajv knows, but not a property of that name', () => {
+    const properties = { $async: { type: 'string' } };
+    const schema = { $async: true, properties, anyOf: [{ $async: true, required: ['$async'] }] };
+    expect(toJsonSchema(schema as SchemaObject)).toEqual({ properties, anyOf: [{ required: ['$async'] }] });
   });
 
   describe('XML Metadata Removal', () => {
@@ -911,16 +922,14 @@ describe('toJsonSchema shared references and limits (issue #48)', () => {
     // `[, x]` has a hole at index 0
     const result: any = toJsonSchema({
       allOf: [, { type: 'string' }],
-      items: [, { type: 'integer' }],
       prefixItems: [, { type: 'boolean' }],
     } as any);
 
-    for (const key of ['allOf', 'items', 'prefixItems']) {
+    for (const key of ['allOf', 'prefixItems']) {
       expect(result[key]).toHaveLength(2);
       expect(0 in result[key]).toBe(false);
     }
     expect(result.allOf[1]).toEqual({ type: 'string' });
-    expect(result.items[1]).toEqual({ type: 'integer' });
     expect(result.prefixItems[1]).toEqual({ type: 'boolean' });
   });
 
@@ -1016,6 +1025,100 @@ describe('toJsonSchema charges every keyword it copies (issue #50)', () => {
   });
 });
 
+describe('toJsonSchema reads the keywords of a schema once (issue #115)', () => {
+  /** A schema that counts how often the names of its `required` are looked at */
+  const counted = (extra: object = {}) => {
+    const reads = { count: 0 };
+    const required = ['a', 'b'];
+    required.every = function (...args: Parameters<typeof required.every>) {
+      reads.count++;
+      return Array.prototype.every.apply(this, args);
+    } as typeof required.every;
+    return { reads, schema: { type: 'object', required, ...extra } as Record<string, any> };
+  };
+
+  it('also when it is on a cycle, and converted once for every path to it', () => {
+    const { reads, schema } = counted();
+    schema['properties'] = Object.fromEntries(['a', 'b', 'c'].map((name) => [name, { items: schema, not: schema }]));
+    toJsonSchema({ properties: { one: schema, two: { items: schema }, three: { not: { items: schema } } } });
+    expect(reads.count).toBe(1);
+  });
+
+  it('and for all conversions told to share what they read, but no others', () => {
+    const { reads, schema } = counted();
+    const readings = new WeakMap();
+    for (let tool = 0; tool < 3; tool++) {
+      const sharedBudget = { nodes: 0, maxNodes: 100 };
+      shareReadings(sharedBudget, readings);
+      toJsonSchema(schema, { sharedBudget });
+      toJsonSchema(schema, { sharedBudget });
+    }
+    expect(reads.count).toBe(1);
+
+    // A caller can change its schema between two conversions
+    const sharedBudget = { nodes: 0, maxNodes: 100 };
+    expect(toJsonSchema(schema, { sharedBudget })).toHaveProperty('type', 'object');
+    schema['type'] = 'int';
+    expect(toJsonSchema(schema, { sharedBudget })).not.toHaveProperty('type');
+    expect(reads.count).toBe(3);
+  });
+
+  it('for all tools of a document', async () => {
+    const operation = (operationId: string) => ({
+      operationId,
+      parameters: ['a', 'b'].map((name) => ({ name, in: 'query', schema: { $ref: '#/components/schemas/Code' } })),
+      responses: { 204: { description: 'Done' } },
+    });
+    const tools = async (count: number) => {
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.1.0',
+        info: { title: 'Pets', version: '1' },
+        servers: [{ url: 'https://api.example.com' }],
+        components: { schemas: { Code: { type: 'string', pattern: '(wrong' } } },
+        paths: Object.fromEntries(Array.from({ length: count }, (_, i) => [`/p${i}`, { get: operation(`get${i}`) }])),
+      });
+      const compiled = jest.spyOn(globalThis, 'RegExp');
+      try {
+        expect(await generator.generateTools()).toHaveLength(count);
+        return compiled.mock.calls.filter(([pattern]) => pattern === '(wrong').length;
+      } finally {
+        compiled.mockRestore();
+      }
+    };
+    expect(await tools(20)).toBe(await tools(1));
+  });
+});
+
+describe('toJsonSchema on a value that is no schema (issue #123)', () => {
+  const convert = (schema: unknown) => toJsonSchema(schema as object);
+
+  it.each([[null], [7], ['text'], [['a', 'list']]])('reads %j as {}, at the root and in a property', (value) => {
+    expect(convert(value)).toEqual({});
+    expect(convert({ type: 'object', properties: { name: value, id: { type: 'string' } } })).toEqual({
+      type: 'object',
+      properties: { name: {}, id: { type: 'string' } },
+    });
+  });
+
+  it('reads null as {} in every map and list of schemas, and as items and additionalProperties', () => {
+    const maps = { properties: { a: null }, patternProperties: { a: null }, $defs: { a: null }, dependentSchemas: { a: null } };
+    expect(convert(maps)).toEqual({ properties: { a: {} }, patternProperties: { a: {} }, $defs: { a: {} }, dependentSchemas: { a: {} } });
+    expect(convert({ allOf: [null], anyOf: [null], prefixItems: [null] })).toEqual({ allOf: [{}], anyOf: [{}], prefixItems: [{}] });
+    expect(convert({ items: null, additionalProperties: null })).toEqual({ items: {}, additionalProperties: {} });
+  });
+
+  it('accepts what the rest of the schema accepts: no `not`, and `anyOf` in place of `oneOf`', () => {
+    // `{ not: {} }` accepts nothing, and beside `{}` every other member of a `oneOf` is a second match
+    expect(convert({ type: 'object', not: null })).toEqual({ type: 'object' });
+    expect(convert({ oneOf: [{ type: 'string' }, null] })).toEqual({ anyOf: [{ type: 'string' }, {}] });
+  });
+
+  it('leaves out the other keywords that hold one schema, and keeps their booleans', () => {
+    const wrong = { contains: null, unevaluatedItems: 'x', propertyNames: 1, then: [] };
+    expect(convert({ type: 'array', ...wrong, if: false, else: false })).toEqual({ type: 'array', if: false, else: false });
+  });
+});
+
 describe('toJsonSchema on boolean schemas', () => {
   const NEVER = { not: {} };
 
@@ -1032,7 +1135,6 @@ describe('toJsonSchema on boolean schemas', () => {
     const result = toJsonSchema({
       type: 'object',
       properties: { never: false, any: true },
-      items: [true, false],
       prefixItems: [false, true],
       allOf: [false],
       anyOf: [true, false],
@@ -1044,7 +1146,6 @@ describe('toJsonSchema on boolean schemas', () => {
     } as any) as any;
 
     expect(result.properties).toEqual({ never: NEVER, any: {} });
-    expect(result.items).toEqual([{}, NEVER]);
     expect(result.prefixItems).toEqual([NEVER, {}]);
     expect(result.allOf).toEqual([NEVER]);
     expect(result.anyOf).toEqual([{}, NEVER]);
@@ -1052,6 +1153,7 @@ describe('toJsonSchema on boolean schemas', () => {
     for (const key of ['$defs', 'definitions', 'dependentSchemas']) expect(result[key]).toEqual({ never: NEVER });
     expect(result.patternProperties).toEqual({ '^x-': NEVER });
     // `items: true` and `not: true` are subschemas too
+    expect(toJsonSchema({ items: [true, false] } as any)).toEqual({ prefixItems: [{}, NEVER] });
     expect(toJsonSchema({ type: 'array', items: true } as any)).toEqual({ type: 'array', items: {} });
     expect(toJsonSchema({ not: true } as any)).toEqual(NEVER);
   });

@@ -9,15 +9,22 @@
  * operations of the document (76 get, 50 post, 23 put, 23 delete, 5 patch, none
  * deprecated, each with its own operationId). It is linted through the generator, which dereferences it
  * first: `lintDocument` converts what it is given and does not follow a `$ref`
- * left in a 2.0 document. Of its 45 warnings and 261 infos, four codes were counted
+ * left in a 2.0 document. Of its 31 warnings and 261 infos, four codes were counted
  * again from the document itself (e2e/swagger2.e2e.ts reads the same document through
- * the converter): 43 `unpaginated-list` (a GET whose response holds an array and that
+ * the converter): 29 `unpaginated-list` (a GET whose response is a list and that
  * has no pagination parameter), 155 `missing-parameter-description` (operations with a
  * path, query or header parameter that has no description), 48 `missing-request-example`
  * (the operations with a body, 47 `in: body` and the one multipart upload) and 42
  * `vague-description` (summary and description under 20 characters).
  */
-import { OpenAPIToolGenerator, analyzeToolSet, detectSpecVersion, estimateToolTokens, lintDocument } from '../src';
+import {
+  OpenAPIToolGenerator,
+  analyzeToolSet,
+  detectSpecVersion,
+  estimateToolTokens,
+  lintDocument,
+  toSdkTool,
+} from '../src';
 import type { ClientTarget, JsonSchema, McpOpenAPITool, OpenAPIDocument } from '../src';
 import { loadFixture, loadJsonFixture } from './helpers/fixtures';
 import { compileAll } from './helpers/ajv';
@@ -27,11 +34,13 @@ const FIXTURES: Array<{
   file: string;
   toolCount: number;
   lintCounts: { error: number; warning: number; info: number };
+  /** Output schemas `toSdkTool` passes on, by default and with `includeAllResponses: false` (docs/response-schemas.md) */
+  sdkOutputs: [number, number];
 }> = [
-  { file: 'petstore-3.0.yaml', toolCount: 19, lintCounts: { error: 0, warning: 2, info: 8 } },
-  { file: 'github-trimmed-3.0.json', toolCount: 78, lintCounts: { error: 0, warning: 26, info: 15 } },
-  { file: 'discord-trimmed-3.1.json', toolCount: 60, lintCounts: { error: 0, warning: 64, info: 72 } },
-  { file: 'netlify-trimmed-2.0.json', toolCount: 177, lintCounts: { error: 0, warning: 45, info: 261 } },
+  { file: 'petstore-3.0.yaml', toolCount: 19, lintCounts: { error: 0, warning: 2, info: 8 }, sdkOutputs: [11, 11] },
+  { file: 'github-trimmed-3.0.json', toolCount: 78, lintCounts: { error: 0, warning: 26, info: 15 }, sdkOutputs: [17, 31] },
+  { file: 'discord-trimmed-3.1.json', toolCount: 60, lintCounts: { error: 0, warning: 64, info: 72 }, sdkOutputs: [12, 23] },
+  { file: 'netlify-trimmed-2.0.json', toolCount: 177, lintCounts: { error: 0, warning: 31, info: 261 }, sdkOutputs: [94, 94] },
 ];
 
 const TARGETS = ['claude', 'openai', 'gemini', 'strict'] as const satisfies readonly ClientTarget[];
@@ -51,7 +60,7 @@ const allSchemas = (tools: McpOpenAPITool[]): Array<{ label: string; schema: Jso
     ...(tool.outputSchema ? [{ label: `${tool.name} output`, schema: tool.outputSchema }] : []),
   ]);
 
-describe.each(FIXTURES)('story: real spec $file', ({ file, toolCount, lintCounts }) => {
+describe.each(FIXTURES)('story: real spec $file', ({ file, toolCount, lintCounts, sdkOutputs }) => {
   let document: OpenAPIDocument;
   let tools: McpOpenAPITool[];
 
@@ -104,6 +113,23 @@ describe.each(FIXTURES)('story: real spec $file', ({ file, toolCount, lintCounts
         const root = tool.inputSchema as Record<string, unknown>;
         expect(root['additionalProperties']).toBe(false);
       }
+    }
+  });
+
+  it('gives the SDK the output schemas of objects, picked from several responses only up to a length', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    const preferred = await generator.generateTools({ includeAllResponses: false });
+    const kept = (tool: McpOpenAPITool) => toSdkTool(tool)[1].outputSchema;
+    expect([tools, preferred].map((set) => set.filter(kept).length)).toEqual(sdkOutputs);
+
+    const picked = tools.flatMap((tool) => {
+      const schema = kept(tool);
+      return schema && schema !== tool.outputSchema ? [{ label: tool.name, schema }] : [];
+    });
+    expect(compileAll(picked)).toEqual([]);
+    for (const { schema } of picked) {
+      expect(schema.type).toBe('object');
+      expect(JSON.stringify(schema).length).toBeLessThanOrEqual(40_000);
     }
   });
 

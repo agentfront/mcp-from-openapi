@@ -6,14 +6,15 @@ import type {
   ResponseObject,
   GenerateOptions,
   MediaTypeObject,
+  ReferenceObject,
   ResponsesObject,
   ResponseStatusRange,
   ResponseStreamInfo,
   SchemaConversionOptions,
 } from './types';
 import { isPresentSchema, isReferenceObject, toJsonSchema } from './types';
+import { MarkedValues, recordLostExamples } from './marked-values';
 import { collectExampleValues } from './parameter-resolver';
-import { declaresNoSchema } from './media-type-schema';
 import { isSpecObject, ownProperty } from 'openapi-spec';
 
 /**
@@ -44,22 +45,68 @@ export function readStatusKey(key: string): ResponseStatus | undefined {
   return /^[1-5]\d{2}$/.test(key) ? Number(key) : undefined;
 }
 
+/** Response media types in order of preference; any other comes after these, in document order. */
+const RESPONSE_MEDIA_TYPE_PREFERENCES: readonly string[] = Object.freeze([
+  'application/json',
+  'application/hal+json',
+  'application/problem+json',
+  'application/xml',
+  'text/plain',
+  'text/html',
+]);
+
+/** The media type of a response's `content` its output schema is read from; `undefined` for an empty map. Internal. */
+export function responseMediaType(content: Record<string, unknown>): string | undefined {
+  return RESPONSE_MEDIA_TYPE_PREFERENCES.find((preference) => content[preference]) ?? Object.keys(content)[0];
+}
+
 /** Whether `status` is the range of `code`'s class (`'2XX'` covers 200 to 299). */
 function rangeCovers(status: ResponseStatus, code: number): boolean {
   return typeof status === 'string' && Number.isInteger(code) && Math.floor(code / 100) === Number(status[0]);
 }
 
+/** Whether a status is a success: a code from 200 to 299, or `2XX`. Internal, shared like `readStatusKey`. */
+export function isSuccessStatus(status: unknown): boolean {
+  return status === '2XX' || (typeof status === 'number' && status >= 200 && status < 300);
+}
+
+/** Whether a status is an error: a code from 400, `4XX` or `5XX`. Not a redirect, nor 0 (`default`). Internal. */
+export function isErrorStatus(status: unknown): boolean {
+  return status === '4XX' || status === '5XX' || (typeof status === 'number' && status >= 400);
+}
+
+/** Whether a status is a redirect: a code from 300 to 399, or `3XX`. */
+function isRedirectStatus(status: ResponseStatus): boolean {
+  return status === '3XX' || (typeof status === 'number' && status >= 300 && status < 400);
+}
+
+/** Whether a response has no body: it has no `content`, or one that lists no media type (`content: {}`) */
+function hasNoContent(response: ResponseObject): boolean {
+  const content: unknown = response.content;
+  return !content || (isSpecObject(content) && Object.keys(content).length === 0);
+}
+
+/** The Media Type Object a response's schema is read from, and its media type; neither for a `content` that is no map */
+function selectedMedia(response: ResponseObject): { contentType?: string; media?: unknown } {
+  const content: unknown = response.content;
+  const contentType = isSpecObject(content) ? responseMediaType(content) : undefined;
+  return contentType === undefined ? {} : { contentType, media: (content as Record<string, unknown>)[contentType] };
+}
+
 /**
- * Whether a response is a success (an explicit 2xx, or `2XX`) whose selected
- * media type has no schema (`declaresNoSchema`), so any value is a right
- * answer. Without its variant, the output schema would describe only the
- * errors and refuse that answer. An error response without a schema stays out:
- * its variant would accept every success too.
+ * Whether a response that yields no schema is a success or a redirect whose
+ * answer the document does not tell: its selected media type has no schema,
+ * or the response or the media type is a reference that was not read. Any
+ * value is then a right answer. Without its variant, the output schema would
+ * describe only the other responses and refuse that answer. An error response
+ * like that stays out, as its variant would accept every success too, and so
+ * does a stream (`itemSchema`), which is reported apart.
  */
-function acceptsAnything(status: ResponseStatus, content: unknown, contentType: string | undefined): boolean {
-  const success = status === '2XX' || (typeof status === 'number' && status >= 200 && status < 300);
-  // `content: {}` lists no media type
-  return success && isSpecObject(content) && contentType !== undefined && declaresNoSchema(content[contentType]);
+function acceptsAnything(status: ResponseStatus, response: ResponseObject | ReferenceObject): boolean {
+  if (!isSuccessStatus(status) && !isRedirectStatus(status)) return false;
+  if (isReferenceObject(response)) return true;
+  const itemSchema = ownProperty(selectedMedia(response).media, 'itemSchema');
+  return typeof itemSchema !== 'boolean' && !isSpecObject(itemSchema);
 }
 
 /** The first candidate with an explicit status code of class `digit` (2 for 200 to 299). */
@@ -88,10 +135,12 @@ function rangeOfClass<T extends { statusCode: ResponseStatus }>(candidates: T[],
  * the output schema, since a tool declaring one must return the complete
  * result as structured content, which an unbounded stream is not.
  *
- * A success response (2xx) whose media type has no `schema` at all, which
- * OpenAPI allows ("arbitrary JSON without constraints", `image/png: {}`),
- * accepts any value: it is a variant `{}` beside the other responses, and an
- * operation whose responses are all like that has no output schema.
+ * A success (2xx) or a redirect (3xx) whose media type has no `schema` at
+ * all, which OpenAPI allows ("arbitrary JSON without constraints",
+ * `image/png: {}`), or that is a reference that was not read, accepts any
+ * value: it is a variant `{}` beside the other responses, and an operation
+ * whose responses are all like that has no output schema. A response without
+ * `content`, or with an empty one, is `null`.
  */
 export class ResponseBuilder {
   private preferredStatusCodes: number[];
@@ -128,15 +177,33 @@ export class ResponseBuilder {
       return undefined;
     }
 
-    if (emitted.length === 1) {
-      return this.extractResponseSchema(emitted[0]);
-    }
-
+    const marks = this.unreadable();
+    const schemas = emitted.map((candidate) => this.extractResponseSchema(candidate, marks));
     // The union of all response schemas: `anyOf`, as a value can match more than one (two bodiless responses)
-    return {
-      anyOf: emitted.map((candidate) => this.extractResponseSchema(candidate)),
-      description: 'Response can be one of multiple status codes',
-    };
+    const schema: JsonSchema =
+      schemas.length === 1
+        ? schemas[0]
+        : { anyOf: schemas, description: 'Response can be one of multiple status codes' };
+    if (marks.lost) recordLostExamples(schema);
+    return schema;
+  }
+
+  /** Takes the `writeOnly` values, which a response does not have, out of the examples of one result */
+  private unreadable(): MarkedValues {
+    return new MarkedValues('writeOnly', this.schemaConversion.maxNodes);
+  }
+
+  /**
+   * Shows the examples of the whole content in `schema`, made of `described`,
+   * without what `marks` leaves out. They are read against the document's
+   * schema, as a value can go deeper than the converted one (`maxDepth`, a
+   * schema that contains itself).
+   */
+  private cleanExamples(schema: JsonSchema, described: unknown, marks: MarkedValues): void {
+    if (!Array.isArray(schema.examples)) return;
+    const examples = marks.omit(schema.examples, described);
+    if (examples) schema.examples = examples as JsonSchema['examples'];
+    else delete schema.examples;
   }
 
   /**
@@ -182,7 +249,11 @@ export class ResponseBuilder {
     if (candidates.length === 0) return undefined;
 
     const { statusCode, contentType, itemSchema } = this.selectPreferredResponse(candidates);
-    return { statusCode, contentType, itemSchema: toJsonSchema(itemSchema, this.schemaConversion) };
+    const converted = { ...toJsonSchema(itemSchema, this.schemaConversion) };
+    const marks = this.unreadable();
+    this.cleanExamples(converted, itemSchema, marks);
+    if (marks.lost) recordLostExamples(converted);
+    return { statusCode, contentType, itemSchema: converted };
   }
 
   /**
@@ -216,9 +287,6 @@ export class ResponseBuilder {
     const candidates: ResponseCandidate[] = [];
 
     for (const [statusCode, response] of Object.entries(responses)) {
-      // Skip if it's a reference object
-      if (isReferenceObject(response)) continue;
-
       // Skip 'default' for now, we'll handle it separately
       if (statusCode === 'default') continue;
 
@@ -228,7 +296,7 @@ export class ResponseBuilder {
 
       if (this.yieldsSchema(response)) {
         candidates.push({ statusCode: code, response });
-      } else if (acceptsAnything(code, response.content, this.selectContentType(response.content!))) {
+      } else if (acceptsAnything(code, response)) {
         candidates.push({ statusCode: code, response, acceptsAnything: true });
       }
     }
@@ -236,7 +304,7 @@ export class ResponseBuilder {
     // Handle default response if no other schemas found
     if (candidates.length === 0 && responses['default']) {
       const defaultResponse = responses['default'];
-      if (!isReferenceObject(defaultResponse) && this.yieldsSchema(defaultResponse)) {
+      if (this.yieldsSchema(defaultResponse)) {
         candidates.push({ statusCode: 0, response: defaultResponse });
       }
     }
@@ -249,23 +317,23 @@ export class ResponseBuilder {
   /**
    * Whether a response yields an output schema: one without content yields a
    * `null` schema; one with content needs a schema for its selected media type
-   * (a boolean `false` counts: it yields `{ not: {} }`, no value)
+   * (a boolean `false` counts: it yields `{ not: {} }`, no value). A
+   * reference that was not read yields none.
    */
-  private yieldsSchema(response: ResponseObject): boolean {
-    // 3.2 also allows a Reference Object here; like the rest of generation, read it as resolved
-    return (
-      !response.content ||
-      isPresentSchema((response.content as Record<string, MediaTypeObject>)[this.selectContentType(response.content)!]?.schema)
-    );
+  private yieldsSchema(response: ResponseObject | ReferenceObject): response is ResponseObject {
+    if (isReferenceObject(response)) return false;
+    return hasNoContent(response) || isPresentSchema(ownProperty(selectedMedia(response).media, 'schema'));
   }
 
   /**
    * Build the output schema of a single response
    */
-  private extractResponseSchema({ statusCode, response }: ResponseCandidate): JsonSchema {
+  private extractResponseSchema(candidate: ResponseCandidate, marks: MarkedValues): JsonSchema {
+    const { statusCode } = candidate;
+    const response = candidate.response as ResponseObject;
     // `description`, else (OpenAPI 3.2) `summary`
     const description = responseDescription(response);
-    if (!response.content) {
+    if (!candidate.acceptsAnything && hasNoContent(response)) {
       // Response with no content (e.g., 204 No Content)
       return {
         type: 'null',
@@ -274,13 +342,12 @@ export class ResponseBuilder {
       } as JsonSchema;
     }
 
-    // collectResponses only keeps responses that have a media type
-    const contentType = this.selectContentType(response.content)!;
-    // 3.2 also allows a Reference Object here; like the rest of generation, read it as resolved
-    const mediaType = (response.content[contentType] ?? {}) as MediaTypeObject;
+    // No media type is known of a response that was not read
+    const { contentType, media } = selectedMedia(response);
+    const mediaType = (media ?? {}) as MediaTypeObject;
 
     const schema: JsonSchema & { 'x-status-code'?: ResponseStatus } = {
-      // A success response without a schema accepts any value (see acceptsAnything)
+      // A response whose answer the document does not tell accepts any value (see acceptsAnything)
       ...(isPresentSchema(mediaType.schema) ? toJsonSchema(mediaType.schema!, this.schemaConversion) : {}),
       'x-status-code': statusCode,
     };
@@ -298,33 +365,12 @@ export class ResponseBuilder {
         schema.examples = mediaExamples as JsonSchema['examples'];
       }
     }
+    this.cleanExamples(schema, mediaType.schema, marks);
 
     // Add content type metadata
-    (schema as any)['x-content-type'] = contentType;
+    if (contentType !== undefined) (schema as any)['x-content-type'] = contentType;
 
     return schema;
-  }
-
-  /**
-   * Select the most appropriate content type
-   */
-  private selectContentType(content: Record<string, any>): string | undefined {
-    // Preference order for responses
-    const preferences = [
-      'application/json',
-      'application/hal+json',
-      'application/problem+json',
-      'application/xml',
-      'text/plain',
-      'text/html',
-    ];
-
-    for (const pref of preferences) {
-      if (content[pref]) return pref;
-    }
-
-    // Fallback to first available
-    return Object.keys(content)[0];
   }
 
   /**
@@ -378,8 +424,9 @@ export class ResponseBuilder {
  */
 interface ResponseCandidate {
   statusCode: ResponseStatus;
-  response: ResponseObject;
-  /** Its schema is `{}`: the media type declares none (see `acceptsAnything`) */
+  /** A reference only with `acceptsAnything` */
+  response: ResponseObject | ReferenceObject;
+  /** Its schema is `{}`: the document does not tell the answer (see `acceptsAnything`) */
   acceptsAnything?: true;
 }
 

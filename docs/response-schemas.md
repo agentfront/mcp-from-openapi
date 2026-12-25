@@ -93,7 +93,7 @@ const tools = await generator.generateTools({
 });
 ```
 
-The preferred response is selected from `preferredStatusCodes` (default `[200, 201, 204, 202, 203, 206]`), by the first of these rules that finds a response with a schema. A success response without a schema counts as one that accepts any value ([below](#a-success-response-without-a-schema)): when it is the preferred one, the tool has no `outputSchema`.
+The preferred response is selected from `preferredStatusCodes` (default `[200, 201, 204, 202, 203, 206]`), by the first of these rules that finds a response with a schema. A success or redirect without a schema counts as one that accepts any value ([below](#a-success-response-without-a-schema)): when it is the preferred one, the tool has no `outputSchema`.
 
 ### Selection Priority
 
@@ -148,7 +148,7 @@ Falls back to the first available content type. The selected type is annotated a
 
 ## No Content Responses (204)
 
-Responses without a `content` field (e.g., 204 No Content) produce a null schema:
+Responses without a `content` field (e.g., 204 No Content), or with an empty one (`content: {}`), produce a null schema:
 
 ```yaml
 responses:
@@ -164,7 +164,7 @@ responses:
 
 ## A Success Response Without a Schema
 
-OpenAPI does not require a `schema`: `application/json: {}` is any JSON value, and `image/png: {}` is a binary response. A success response (a `2xx` code or the `2XX` range) whose selected media type has no schema accepts any value. Beside other responses it is a variant without constraints, so the output schema does not describe only the errors:
+OpenAPI does not require a `schema`: `application/json: {}` is any JSON value, and `image/png: {}` is a binary response. A success response (a `2xx` code or the `2XX` range) or a redirect (`3xx`, `3XX`) whose selected media type has no schema accepts any value. Beside other responses it is a variant without constraints, so the output schema does not describe only the errors:
 
 ```yaml
 responses:
@@ -191,9 +191,10 @@ tool.outputSchema.anyOf;
 // ]
 ```
 
+- **A reference that was not read** is a variant like that too, as nothing is known of what it describes: a success or redirect that is an external `$ref`, or its media type (`dereference: false`, or a document that `refResolution` does not let the library read).
 - **When nothing else is described** the tool has no `outputSchema`: a single success response like that, or several, or the preferred one with `includeAllResponses: false`. A `default` response is not used in its place, since the operation has a numbered one.
-- **An error response without a schema** is left out, as is a `default` one: its variant would accept every success too.
-- **A media type with only `itemSchema`** is a stream, not a response without a schema ([Streaming Responses](#streaming-responses)), and a media type left as an unresolved `$ref` (`dereference: false`) is left out, since it may have a schema.
+- **An error response without a schema**, or one that was not read, is left out, as is a `default` one: its variant would accept every success too.
+- **A media type with only `itemSchema`** is a stream, not a response without a schema ([Streaming Responses](#streaming-responses)).
 
 ---
 
@@ -211,7 +212,60 @@ responses:
           type: object
 ```
 
-`default` is ignored when any numbered status code gives an output schema or is a [success response without a schema](#a-success-response-without-a-schema).
+`default` is ignored when any numbered status code gives an output schema or is a [success or redirect without a schema](#a-success-response-without-a-schema).
+
+---
+
+## Output Schemas in the MCP SDK
+
+`tool.outputSchema` holds everything the document says. [`toSdkTool`](./api-reference.md#tosdktool) passes on what an SDK client can use. A client of SDK v1 rejects the whole tool list when one tool has an output schema whose root is not `type: 'object'`, and every client checks the results of successful calls against the schema.
+
+- **One response**, which is what `includeAllResponses: false` gives, or an operation that describes only one: its schema, when the root is `type: 'object'`. An array, a string, a number or `null` is left out, and so is the schema of an error response alone (only a `404` is described, or a stream beside it).
+- **Several responses**, the default for most operations: the errors (`4xx`, `5xx`, `4XX`, `5XX`) are left out, since a failed call is returned with `isError: true`. One success is given by its own schema, several by their `anyOf` with `type: 'object'`. A `200` with an object and a `404` give the schema of the `200`, whatever the `404` is.
+
+A client refuses a result after the request was sent, so with several responses the tool gets no output schema where a right answer could be refused, or where the schema costs more than it tells:
+
+| The operation describes | Because |
+| --- | --- |
+| A success that is not always a JSON object: a list, a single value, an object or `null`, XML, no schema, no body, a `204` or `205`, a reference that was not read | Its answer would not match |
+| A redirect (`3xx`), a `304` included | The answer is that of another URL, or has no body |
+| A `HEAD` request | The answer has no body |
+| A streamed response (`metadata.responseStream`) | The answer can be a stream |
+| Successes of more than 40,000 characters of JSON, about 10,000 tokens | They would be part of every tool list |
+| `prefixItems` beside `items`, or `minContains: 0` (OpenAPI 3.1) | A client of SDK v1 reads them as an older JSON Schema does, and would refuse a right answer |
+| A `$ref`, an `$id` or an anchor that is left in the schema (`dereference: false`, a document that may not be read) | A client of SDK v1 rejects the whole tool list over a reference it cannot follow, or a name that is there twice |
+
+A `default` response beside a success is taken for an error, as in the rest of the library. An operation that offers JSON and another media type is described by its JSON, so ask the API for it, as the handler in the README does: `Accept: application/json, */*;q=0.8`. (An API that has no JSON can answer `406` to `application/json` alone. One whose JSON has a type of its own beside XML, such as `application/hal+json`, needs that type in the header.) A `2XX` range described with an object keeps its schema: the document gives every success that body. If the API also answers without one, describe the `204` too. Nothing reports a schema that is left out.
+
+A client `target` other than `gemini` moves the responses of a union to `x-variants`, which is left out; an object beside responses without a body, such as a `204`, is kept. `gemini` keeps one of the responses. For the four descriptions in `e2e/fixtures` (334 tools), `toSdkTool` keeps this many output schemas:
+
+| | No target | `strict`, `claude`, `openai` | `gemini` |
+| --- | --- | --- | --- |
+| Default | 134 | 88 | 166 |
+| `includeAllResponses: false` | 159 | 160 | 166 |
+
+**`includeAllResponses: false` keeps more of them**: the output schema is that of the [preferred response](#single-preferred-response) alone, whatever its length and the other responses are. A call the API answers with another success, such as a `204`, then has no result that matches. It can also make the tool list much longer: for the 60 Discord tools in `e2e/fixtures` it is 3,543 KB of JSON, 250 KB by default, and 188 KB without the schemas picked from several responses.
+
+**What a handler returns.** A tool whose output schema is kept must return `structuredContent` that matches it with every success. A handler that returns only text fails for such a tool, after the request was sent: `Tool getPet has an output schema but no structured content was provided`. Return a failed call with `isError: true` and its body in `content`, without `structuredContent`: a client of SDK v1 checks `structuredContent` against the output schema in an error result too. The [README](../README.md#serving-with-the-official-mcp-sdk) has a handler that does all of it.
+
+**The answers have to match the document now.** For a tool that got an output schema this way, an answer that the API's own description does not allow is an error result, although the request succeeded: `null` for a property that has `nullable: true` beside a `$ref`, an object that fits two schemas of a `oneOf`, a `date-time` without a time zone, an empty string with `format: uri`, a field more than `additionalProperties: false` allows. The handler in the README returns the answer with a note. If an API answers like that, take the output schemas out, as shown below.
+
+The schema of a single response is passed on with OpenAPI 3.1's `prefixItems` beside `items` and `minContains: 0`, as before. A client of SDK v1 reads them as an older JSON Schema does, and refuses a right answer that uses them; a client of SDK v2 does not.
+
+**To register fewer output schemas**, take them out of the config:
+
+```typescript
+// None, for a handler that returns only text
+const [name, { outputSchema, ...config }] = toSdkTool(tool);
+```
+
+```typescript
+// Only those of a single response, as in 2.11.3
+const [name, config] = toSdkTool(tool);
+if (tool.outputSchema?.type !== "object") delete config.outputSchema;
+```
+
+`McpServer` of SDK v1 takes only zod schemas. With `z.fromJSONSchema` as the wrapper it turns every success into an error when a schema has `anyOf`, `oneOf` or `allOf` at its root: take the output schemas out there, or serve them as they are with the low-level `Server`.
 
 ---
 
