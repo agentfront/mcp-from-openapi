@@ -316,8 +316,8 @@ jobs:
     needs: notes
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
-    # Pushes the release-pr branch, opens the pull request, and starts CI on it: a pull request
-    # opened with this token starts no workflow by itself. No secret but this token.
+    # Pushes the release-pr branch, opens the pull request, and starts CI on the branch: the
+    # runs of a pull request opened with this token wait for an approval. No secret but this token.
     permissions:
       contents: write
       pull-requests: write
