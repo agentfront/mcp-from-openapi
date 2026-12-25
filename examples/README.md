@@ -14,7 +14,7 @@ yarn build && yarn test:e2e
 | [http-requests](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/http-requests) | The request pipeline without any framework: `buildHttpRequest` + `SecurityResolver` → `fetch`, with full OpenAPI parameter serialization |
 | [secure-loading](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/secure-loading) | Loading untrusted specs safely: `fromURL` with `secureDefaults`, SSRF blocking, and host allowlists |
 | [curation](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/curation) | Taming a big API: filtering, overlay patches, trimming, lint findings, and token-budget reports |
-| [score](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) | Can an agent use this API? A command-line script that scores a spec, ranks what to fix first, and fails a CI job below a minimum |
+| [score](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) | Can an agent use this API? Two command-line scripts: one scores a spec, ranks what to fix first, and fails a CI job below a minimum; the other fails it only for issues a change made |
 | [client-targets](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/client-targets) | One spec, four schema dialects: `target: 'claude' \| 'openai' \| 'gemini' \| 'strict'` |
 | [typed-tools](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/typed-tools) | Code-execution surfaces: `dottedNaming` namespaces + `emitTypeSignatures` TypeScript contracts |
 | [arazzo-workflow](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/arazzo-workflow) | Multi-step workflows: an Arazzo document consolidated into one tool, executed step-by-step from its IR |
@@ -30,6 +30,6 @@ examples/<name>/
   example.e2e.ts   # executes the example for real; runs in CI via `yarn test:e2e`
 ```
 
-`score` is a command-line script, `example.mjs`, and its test runs it as a command.
+`score` has two command-line scripts, `example.mjs` and `changes.mjs`, and its test runs them as commands.
 
 Examples receive their base URL and credentials as parameters, so the tests drive them against a local server — point them at a real API in your own code.

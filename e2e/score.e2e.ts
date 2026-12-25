@@ -19,7 +19,7 @@ import { pathToFileURL } from 'url';
 import type { AnySchemaObject } from 'ajv';
 import Ajv2020 from 'ajv/dist/2020';
 import * as yaml from 'yaml';
-import { OpenAPIToolGenerator, SCORE_WEIGHTS } from '../src';
+import { compareScores, OpenAPIToolGenerator, SCORE_WEIGHTS } from '../src';
 import type { GenerateOptions, LoadOptions, OverlayDocument, ScoreReport } from '../src';
 import { outsideReferences } from '../src/outside-references';
 import { CHECKS } from '../src/score';
@@ -340,7 +340,7 @@ const HINTS: Record<keyof typeof CHECKS, Case[]> = {
   ],
   'unsafe-get': [
     [
-      does(set(GET, { summary: 'Cancel the orders of a customer.' })),
+      does(set(GET, { operationId: 'cancelOrders', summary: 'Cancel the orders of a customer.' })),
       {
         'declare it as POST': does(drop(GET), set('$.paths', { '/orders/cancel': { post: { operationId: 'cancelOrders', summary: 'Cancel the orders of a customer.', responses: { '204': { description: 'Cancelled' }, '400': refusal } } } })),
         'set readOnlyHint to false in the annotations of x-mcp': does(set(GET, { 'x-mcp': { annotations: { readOnlyHint: false } } })),
@@ -580,8 +580,43 @@ describe('story: every hint takes its issue away when it is followed to the lett
         const after = await scoreWith(spoil, fix);
         expect(codes(after)).not.toContain(code);
         expect(after.score).toBeGreaterThanOrEqual(before.score);
+        expect(compareScores(before, after).solved.map((issue) => issue.code)).toContain(code);
+        expect(compareScores(after, before).new.map((issue) => issue.code)).toContain(code);
       }
     }
+  });
+});
+
+describe('story: what changed between two scores', () => {
+  const report = async (name: string, load?: LoadOptions) => (await OpenAPIToolGenerator.fromFile(fixturePath(name), load)).score();
+  const equivalence = (version: string) => `supplementary/equivalence/${version}.yaml`;
+
+  it.each(['swagger-2.0', 'openapi-3.1', 'openapi-3.2'])('one API written in %s and in OpenAPI 3.0: nothing is new, nothing solved', async (version) => {
+    const [before, after] = await Promise.all([report(equivalence('openapi-3.0')), report(equivalence(version))]);
+    const changes = compareScores(before, after);
+
+    expect(changes).toMatchObject({ sameRules: true, gain: 0, new: [], solved: [], added: [], removed: [] });
+    expect(changes.open).toHaveLength([before, ...before.tools].flatMap(({ issues }) => issues).length);
+  });
+
+  it('a real API: exactly what an overlay takes away is new, and solved again without it', async () => {
+    const [good, other, gone] = ['/gists', '/gists/public', '/gists/starred'].map((path) => `$.paths['${path}'].get`);
+    const actions = [
+      { target: good, update: { summary: null, description: null } },
+      { target: other, update: { operationId: 'gists-of-everybody' } },
+      { target: gone, remove: true },
+    ];
+    const overlays: OverlayDocument[] = [{ overlay: '1.0.0', info: { title: 'Changes', version: '1' }, actions }];
+    const [before, after] = await Promise.all([report('github-trimmed-3.0.json'), report('github-trimmed-3.0.json', { overlays })]);
+    const changes = compareScores(before, after);
+    const places = (issues: typeof changes.new) => issues.map(({ code, pointer }) => [code, pointer]);
+
+    expect(places(changes.new)).toEqual([['missing-description', '/paths/~1gists/get']]);
+    expect(changes).toMatchObject({ solved: [], added: [], removed: ['/paths/~1gists~1starred/get'] });
+    expect(places(compareScores(after, before).solved)).toEqual(places(changes.new));
+    // The issues of the operation that went are in no list, and every other one is still open
+    const kept = before.tools.filter(({ path, method }) => !(path === '/gists/starred' && method === 'get'));
+    expect(changes.open).toHaveLength([before, ...kept].flatMap(({ issues }) => issues).length);
   });
 });
 
@@ -793,9 +828,9 @@ describe('story: docs/score.md', () => {
         .replace("'./petstore.yaml'", JSON.stringify(fixturePath('petstore-3.0.yaml')))
         // `report.score; // 87`, also with the comment on the lines below
         .replace(/^(\w.*);\s*((?:\/\/.*\n)+)/gm, (_, value, comment) => `shown.push([${value}, ${comment.replace(/^\/\/ ?/gm, '')}]);\n`);
-      await new AsyncFunction('OpenAPIToolGenerator', 'shown', code)(OpenAPIToolGenerator, shown);
+      await new AsyncFunction('OpenAPIToolGenerator', 'compareScores', 'shown', code)(OpenAPIToolGenerator, compareScores, shown);
     }
-    expect(shown).toHaveLength(9);
+    expect(shown).toHaveLength(13);
     for (const [actual, comment] of shown) expect(actual).toEqual(comment);
   });
 

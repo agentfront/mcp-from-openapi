@@ -1,12 +1,15 @@
 /** Runs the example as its README does: from the command line, with the built package. */
 import { spawnSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { fixturePath } from '../../e2e/helpers/fixtures';
 
-const run = (...args: string[]) =>
-  spawnSync(process.execPath, [join(__dirname, 'example.mjs'), ...args], { encoding: 'utf8' });
+const command =
+  (script: string) =>
+  (...args: string[]) =>
+    spawnSync(process.execPath, [join(__dirname, script), ...args], { encoding: 'utf8' });
+const run = command('example.mjs');
 
 describe('example: score', () => {
   it('prints the score, what to fix first and the tools that need it most', () => {
@@ -72,6 +75,80 @@ describe('example: score', () => {
       }
     } finally {
       rmSync(folder, { recursive: true });
+    }
+  });
+});
+
+describe('example: score changes', () => {
+  const compare = command('changes.mjs');
+  const createOrder = (schema: object, more: object = {}) => ({
+    operationId: 'createOrder',
+    requestBody: { content: { 'application/json': { schema } } },
+    responses: { '200': { description: 'OK' } },
+    ...more,
+  });
+  const shop = (paths: object) =>
+    JSON.stringify({ openapi: '3.0.3', info: { title: 'Shop', version: '1.0.0' }, servers: [{ url: 'https://shop.example' }], paths });
+  let folder: string;
+  const save = (name: string, text: string) => {
+    writeFileSync(join(folder, name), text);
+    return join(folder, name);
+  };
+  beforeAll(() => {
+    folder = mkdtempSync(join(tmpdir(), 'score-changes-'));
+  });
+  afterAll(() => rmSync(folder, { recursive: true }));
+
+  it('prints what its README shows, and fails a build for what is new', () => {
+    const before = save('before.json', shop({ '/orders': { post: createOrder({ type: 'object' }) } }));
+    const fixed = createOrder({ properties: { sku: { type: 'string' } } }, { summary: 'Create an order for a customer.' });
+    const after = save('after.json', shop({ '/orders': { post: fixed } }));
+
+    const { status, stdout, stderr } = compare(before, after);
+    expect([status, stderr]).toEqual([1, '']);
+    const readme = readFileSync(join(__dirname, 'README.md'), 'utf8');
+    const [, shown] = /\`\`\`text\n(\d+ -> [\s\S]*?)\`\`\`/.exec(readme)!;
+    expect(stdout).toBe(shown);
+
+    // The other way round, what is lost is new
+    expect(compare(after, before).stdout).toContain('2 new, 1 solved');
+  });
+
+  it('lets a build pass when nothing is new, whatever is still open', () => {
+    const petstore = fixturePath('petstore-3.0.yaml');
+    const { status, stdout } = compare(petstore, petstore);
+    expect(status).toBe(0);
+    expect(stdout).toMatch(/^87 -> 87 of 100: 0 new, 0 solved, \d+ still open\n$/);
+  });
+
+  it('says what concerns the whole API', () => {
+    const valid = save('valid.json', shop({ '/orders': { post: createOrder({ type: 'object' }) } }));
+    const invalid = save('invalid.json', shop({ orders: {}, '/orders': { post: createOrder({ type: 'object' }) } }));
+    expect(compare(valid, invalid).stdout).toContain('New:\n  invalid-document, the whole API\n');
+  });
+
+  it('says how it is used, and which spec it cannot read', () => {
+    const petstore = fixturePath('petstore-3.0.yaml');
+    for (const files of [[], [petstore], [petstore, petstore, petstore]]) {
+      expect(compare(...files)).toMatchObject({ status: 2, stderr: 'Usage: node changes.mjs <spec before> <spec after>\n' });
+    }
+    const { status, stderr } = compare(petstore, join(folder, 'missing.yaml'));
+    expect(status).toBe(2);
+    expect(stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
+  });
+
+  it('prints nothing of a spec that a terminal or a CI log would obey', () => {
+    const evil = '\u001b[2J\u009b2J\n::error::pwned\n##[error]pwned##vso[task.complete]';
+    const operation = { operationId: evil, summary: evil, parameters: [{ name: evil, in: 'query', schema: {} }], responses: {} };
+    const plain = save('plain.json', shop({}));
+    const spec = save('evil.json', shop({ [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 } } }));
+    for (const files of [
+      [plain, spec],
+      [spec, plain],
+    ]) {
+      const { stdout, stderr } = compare(...files);
+      expect(stdout + stderr).toContain('of 100:');
+      expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::|##\w*\[/m);
     }
   });
 });
