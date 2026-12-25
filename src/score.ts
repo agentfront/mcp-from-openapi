@@ -432,7 +432,8 @@ const startOf = (text: string): string => text.slice(0, 200);
  * tool.
  */
 const copyOf = (text: string): string => ` ${text}`;
-const startOfShown = (text: string, length = 200): string => copyOf(text).slice(1, length + 1);
+/** Its first characters, without the blanks before them */
+const startOfShown = (text: string, length = 200): string => copyOf(text).slice(1, LONGEST_READ + 1).trimStart().slice(0, length);
 
 /** The length of a short text. A character of Chinese, Japanese or Korean says at least as much as two letters. */
 const lengthOf = (text: string): number =>
@@ -549,8 +550,12 @@ const TAKES_ANYTHING = new RegExp(
   'i',
 );
 
-/** Any format, and XML: as with JSON, only a schema says what is in it */
-const ANY_OR_XML = /^(?:\*|(?:application|text)\/xml(?:;|$))/;
+/**
+ * Any format, XML, and SOAP, which is an envelope: as with JSON, only a schema
+ * says what is in it. Not every `+xml`: a feed (`application/rss+xml`) or a
+ * page (`application/xhtml+xml`) says what it is.
+ */
+const ANY_OR_XML = /^(?:\*|(?:application\/(?:soap\+)?|text\/)xml\s*(?:;|$))/i;
 
 /** Properties of an answer that are not what it returns: they tell about the call, or hold related objects (JSON:API's `included`) */
 const REPORT_NAMES = new Set(['errors', 'included', 'links', 'messages', 'meta', 'warnings']);
@@ -623,6 +628,24 @@ function propertiesOf(root: unknown, reads = UNLIMITED): Map<string, unknown[]> 
   return properties;
 }
 
+/**
+ * Adds to `names` the properties an object has to have: a schema of a tool
+ * asks for them itself, in a part, or in every alternative. Generation refuses
+ * one too deep for this.
+ */
+function addRequired(schema: unknown, names: Set<unknown>): Set<unknown> {
+  const listOf = (keyword: string): unknown[] => [ownProperty(schema, keyword) ?? []].flat();
+  for (const name of listOf('required')) names.add(name);
+  const [parts, ...choices] = ['allOf', 'anyOf', 'oneOf'].map(listOf);
+  // One alternative is no choice, and many can stand in one another
+  for (const part of [parts, ...choices.filter(({ length }) => length === 1)].flat()) addRequired(part, names);
+  for (const alternatives of choices.filter(({ length }) => length > 1)) {
+    const [first, ...others] = alternatives.map((alternative) => addRequired(alternative, new Set()));
+    for (const name of first) if (others.every((other) => other.has(name))) names.add(name);
+  }
+  return names;
+}
+
 const isDetailed = (schema: unknown, reads = UNLIMITED): boolean => propertiesOf(schema, reads).size > 0;
 
 /** Whether the description of a schema says that any value is right. Not when a depth cut took out what it is about. */
@@ -674,7 +697,7 @@ function isDescribed(root: unknown, name: string, run: Run): boolean {
     const description = ownProperty(schema, 'description');
     if (typeof description !== 'string') continue;
     if (description.length > LONGEST_READ) return true;
-    const letters = run.lettersOf(startOfShown(description));
+    const letters = run.lettersOf(startOfShown(description, LONGEST_READ));
     if (letters !== '' && letters !== run.lettersOf(startOf(name))) return true;
   }
   return false;
@@ -766,13 +789,13 @@ function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): T
       emptyBody = mapping;
     } else if ((mapping.wholeBody || mapping.wholeQuery) && isDetailed(schema)) {
       // A body that stays whole, with alternatives for example, is filled in property by property too
-      const needed = new Set([ownProperty(schema, 'required')].flat());
+      const needed = addRequired(schema, new Set());
       for (const [property, schemas] of propertiesOf(schema)) {
         inputs.push({
           label: `${inputKey}.${property}${origin}`,
           key: property,
           type,
-          required: needed.has(property),
+          required: required && needed.has(property),
           schemas,
           // One part can type and describe what another only narrows
           isTyped: schemas.some(isTyped),

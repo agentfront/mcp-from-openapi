@@ -55,6 +55,7 @@ const STATUS_LINES: Record<string, string> = {
   '/reason-escape': 'HTTP/1.1 200 O\u001bK',
   '/reason-delete': 'HTTP/1.1 200 O\u007fK',
   '/reason-plain': 'HTTP/1.1 200 Fine',
+  '/refused': `HTTP/1.1 403 No\u009b2J ${'x'.repeat(300)}`,
   '/redirect': 'HTTP/1.1 302 Found\r\nlocation: http://[',
   '/upgrade': 'HTTP/1.1 101 Switching Protocols\r\nupgrade: other\r\nconnection: upgrade',
   '/interim': 'HTTP/1.1 100 Continue',
@@ -139,6 +140,12 @@ describe('the pinned transport settles on every response a server can send', () 
     expect(error?.message).toContain(message);
     expect(error?.context?.['url']).toBe(`${server.baseUrl}${path}?...`.replace('//', '//***@'));
     expect(inspect(error, { depth: 9 })).not.toMatch(/us3r|s3cr3t/);
+  });
+
+  it('fromURL shows the reason a server gives without what a terminal obeys', async () => {
+    await expect(
+      OpenAPIToolGenerator.fromURL(`${server.baseUrl}/refused`, { refResolution: { allowInternalIPs: true }, timeout: 3000 }),
+    ).rejects.toThrow(new LoadError(`Failed to fetch OpenAPI spec from URL: 403 No\\u009b2J ${'x'.repeat(250)}...`));
   });
 
   it('fromURL rejects with a LoadError for a status outside 200-599', async () => {

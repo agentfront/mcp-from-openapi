@@ -165,6 +165,7 @@ import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
+import { once } from './once';
 import {
   fieldTypeDiagnostic,
   readOperationFields,
@@ -1535,7 +1536,9 @@ export class OpenAPIToolGenerator {
       });
 
       if (!response.ok) {
-        throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${response.status} ${response.statusText}`, {
+        // The server chooses the text, and a terminal can obey what is in it
+        const answer = `${response.status} ${messageText(response.statusText, REF_TEXT_MAX_LENGTH)}`;
+        throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${answer}`, {
           url: shownUrl(url),
           status: response.status,
         });
@@ -2445,6 +2448,8 @@ export class OpenAPIToolGenerator {
     const operations: GeneratedOperation[] = [];
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
+    // A naming callback receives the operation once its schemas are made, and may take a response out of it
+    const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
     const paths: unknown = document.paths;
     if (!isSpecObject(paths)) {
@@ -2490,6 +2495,7 @@ export class OpenAPIToolGenerator {
         try {
           // The entry found by the walk is built directly: looking it up again
           // per operation would make a large path item quadratic
+          const responses = options.namingStrategy?.toolNameGenerator && copyOf(entry.operation.responses);
           let tool = this.buildToolGuarded(pathStr, pathItem, entry, options);
           const { name } = tool;
           // Resolve tool-name collisions (e.g. duplicate operationIds) with a
@@ -2521,9 +2527,10 @@ export class OpenAPIToolGenerator {
           }
           schemaNodes.charge(tool);
           usedNames.add(tool.name);
+          const declared = responses ? { ...entry, operation: { ...entry.operation, responses } } : entry;
           operations.push({
             path: pathStr,
-            ...this.withReferencesRead(item, entry),
+            ...this.withReferencesRead(item, declared),
             tool,
             ...(tool.name !== name && { takenName: name }),
           });

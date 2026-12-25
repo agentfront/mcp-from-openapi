@@ -82,6 +82,9 @@ describe('outsideReferences', () => {
       ['a place under a URN', { $id: 'urn:shop:pet', $defs: { size }, items: { $ref: '#/$defs/size' }, not: { $ref: '#size' } }],
       ['an $id with an empty fragment', { properties: { a: { $ref: 'https://shop.example/pet' }, b: { ...pet, $id: 'https://shop.example/pet#' } } }],
       ['an $id that is no URL', { $id: 'http://[', properties: { a: { $ref: '#' } } }],
+      ['a letter written as an escape', { properties: { a: { $ref: 'https://shop.example/p%65t#s%69ze' }, b: pet, c: { $ref: '#s%69ze' }, d: size } }],
+      ['an $id with such a letter', { properties: { a: { $ref: 'https://shop.example/pet#size' }, b: { ...pet, $id: 'https://shop.example/p%65t' } } }],
+      ['an escape in capitals and in small letters', { properties: { a: { $ref: 'https://shop.example/%c3%a9' }, b: { $id: 'https://shop.example/%C3%A9' } } }],
     ])('leads there: %s', (_, schema) => {
       expect(outsideReferences(schema)).toEqual([]);
     });
@@ -90,6 +93,7 @@ describe('outsideReferences', () => {
       ['an $anchor of another $id', '#size'],
       ['a place under another $id', '#/$defs/size'],
       ['a place under an $id nothing has', 'https://shop.example/order#/$defs/size'],
+      ['an escaped slash, which separates nothing', 'https://shop.example%2Fpet'],
     ])('leads out when nothing has it: %s', (_, $ref) => {
       expect(outsideReferences({ properties: { a: { $ref }, b: pet } })).toEqual([$ref]);
     });

@@ -642,6 +642,10 @@ describe('story: the score and Ajv agree on which tools a client can use', () =>
       [true, 'https://shop.example/pet#/$defs/size'],
       [true, '#size', { items: size }],
       [true, 'pet#size', { $id: 'https://shop.example/order' }],
+      [true, 'https://shop.example/p%65t#s%69ze'],
+      [true, '#s%69ze', { items: size }],
+      [true, 'https://shop.example/%c3%a9', { items: { $id: 'https://shop.example/%C3%A9' } }],
+      [true, 'urn:shop:p%65t', { items: { $id: 'urn:shop:pet' } }],
       [true, '#/default', { default: 'Rex' }],
       [false, '#/default', { default: null }],
       [false, '#size'],
@@ -652,6 +656,8 @@ describe('story: the score and Ajv agree on which tools a client can use', () =>
       [false, 'https://shop.example/pet#nothing'],
       [false, 'https://shop.example/pet#/$defs/nothing'],
       [false, 'https://shop.example/order'],
+      [false, 'https://shop.example%2Fpet'],
+      [false, 'https://shop.example/pet#s%6Fze'],
     ];
     for (const [usable, $ref, more] of cases) {
       const schema: AnySchemaObject = { $defs: { pet }, ...more, properties: { a: { $ref } } };

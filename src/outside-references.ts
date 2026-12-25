@@ -15,6 +15,7 @@
  * @module
  */
 import { ownProperty } from 'openapi-spec';
+import { normalizeEscapes } from './base-uri';
 import { once } from './once';
 import { heldBy, type Holder } from './schema-names';
 
@@ -30,12 +31,15 @@ const LONGEST_READ = 1000;
 /** The same for one with a letter outside ASCII: a host of 1,000 of them takes milliseconds to read. No host has more than 253. */
 const LONGEST_INTERNATIONAL = 255;
 
-/** The URI an `$id` or a `#name` gives a schema, or a `$ref` names; `undefined` when it is too long */
+/**
+ * The URI an `$id` or a `#name` gives a schema, or a `$ref` names;
+ * `undefined` when it is too long. `#%73ize` is `#size`, as in Ajv.
+ */
 function resolveName(name: string, base: string): string | undefined {
   if (name.length > (/[^\0-\x7f]/.test(name.slice(0, LONGEST_READ)) ? LONGEST_INTERNATIONAL : LONGEST_READ)) return undefined;
   // Not every URI is a base for relative ones: `urn:pet`
   const uri = URL.canParse(name, base) ? new URL(name, base).href.replace(/#$/, '') : name;
-  return uri.length > LONGEST_READ ? undefined : uri;
+  return uri.length > LONGEST_READ ? undefined : normalizeEscapes(uri);
 }
 
 /** What a segment of a pointer names. A `%` that starts no escape stays as it is. */
