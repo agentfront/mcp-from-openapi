@@ -3130,9 +3130,12 @@ export class OpenAPIToolGenerator {
   ): McpOpenAPITool {
     const document = this.getDocument();
     const { pathItem, entry: readEntry } = this.withReferencesRead(loadedPathItem, loadedEntry);
+    // The conversion of a Swagger 2.0 document leaves out `parameters` that are no list, so the 2.0 document is asked
+    const writtenPathItem = this.swagger ? ownProperty(this.declaredDocument().paths, pathStr) : pathItem;
+    const written = this.swagger ? ownProperty(writtenPathItem, readEntry.method) : readEntry.operation;
     const unreadable =
-      unreadableParameters(pathItem, jsonPointer('paths', pathStr)) ??
-      unreadableParameters(readEntry.operation, operationPointer(pathStr, readEntry));
+      unreadableParameters(writtenPathItem, jsonPointer('paths', pathStr)) ??
+      unreadableParameters(written, operationPointer(pathStr, readEntry));
     if (unreadable !== undefined) {
       throw this.skipOperation(unreadable, { path: pathStr, method: readEntry.method });
     }

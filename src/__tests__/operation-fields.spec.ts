@@ -87,6 +87,74 @@ describe('an operation field of another type than the specification gives it (is
     ]);
   });
 
+  describe('parameters of a Swagger 2.0 document that are not a list', () => {
+    const swagger = (operation: object, pathItem: object = {}) => ({
+      swagger: '2.0',
+      info: { title: 'Pets', version: '1' },
+      host: '127.0.0.1',
+      schemes: ['http'],
+      paths: {
+        '/pets': {
+          ...pathItem,
+          get: { operationId: 'listPets', responses: { 204: { description: 'None' } }, ...operation },
+          post: { operationId: 'addPet', responses: { 204: { description: 'None' } } },
+        },
+      },
+    });
+    const run = async (document: object, options: object = { validate: false }) => {
+      const generator = await OpenAPIToolGenerator.fromJSON(document, options);
+      const names = (await generator.generateTools()).map(({ name }) => name);
+      const findings = generator.getDiagnostics().filter(({ code }) => code === 'INVALID_FIELD_TYPE');
+      return { generator, names, findings };
+    };
+
+    it('make no tool, as the conversion leaves them out', async () => {
+      for (const parameters of ['limit', 5, true, { limit: { in: 'query', type: 'integer' } }]) {
+        const { generator, names, findings } = await run(swagger({ parameters }));
+        expect(names).toEqual(['addPet']);
+        expect(findings).toEqual([
+          {
+            severity: 'warning',
+            code: 'INVALID_FIELD_TYPE',
+            message: expect.stringMatching(/^parameters must be an array, found .*; the operation makes no tool$/),
+            path: '/paths/~1pets/get/parameters',
+            document: 'source',
+          },
+        ]);
+        await expect(generator.generateTool('/pets', 'get')).rejects.toThrow('parameters must be an array');
+      }
+    });
+
+    it('make no tool of any operation of a path item that has them', async () => {
+      const { names, findings } = await run(swagger({}, { parameters: { limit: { in: 'query' } } }));
+      expect(names).toEqual([]);
+      expect(findings).toEqual([expect.objectContaining({ path: '/paths/~1pets/parameters', document: 'source' })]);
+    });
+
+    it('are read as absent when they hold nothing', async () => {
+      for (const parameters of [null, 0, false, '', {}]) {
+        const { names, findings } = await run(swagger({ parameters }, { parameters }));
+        expect(names).toEqual(['listPets', 'addPet']);
+        expect(findings).toEqual([]);
+      }
+    });
+
+    it('are found behind the reference of a path item', async () => {
+      const document = swagger({ parameters: 'limit' });
+      const { names, findings } = await run({
+        ...document,
+        paths: { '/pets': { $ref: '#/x-items/pets' } },
+        'x-items': { pets: document.paths['/pets'] },
+      });
+      expect(names).toEqual(['addPet']);
+      expect(findings).toEqual([expect.objectContaining({ path: '/paths/~1pets/get/parameters' })]);
+    });
+
+    it('are refused by validation', async () => {
+      await expect(run(swagger({ parameters: 'limit' }), {})).rejects.toThrow('parameters must be an array');
+    });
+  });
+
   it('names two operations with the same operationId that is no text apart', async () => {
     const document = documentWith({ operationId: 2024 });
     document.paths['/pets'].get.operationId = 2024 as unknown as string;
