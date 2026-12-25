@@ -1,7 +1,7 @@
 ## [2.11.3] - 2026-12-25
 
 ### Added
-- Diagnostic codes, all warnings: `INVALID_SCHEMA` (a keyword with a value a schema validator refuses, left out of the tool), `UNRESOLVED_REFERENCE` (a `$ref` within the document that finds nothing), `OVERLAY_TARGET_UNMATCHED` (an overlay action whose target matches nothing) and `EXAMPLES_OMITTED` (examples left out because finding their `readOnly` or `writeOnly` values takes too many steps).
+- Diagnostic codes, all warnings: `INVALID_SCHEMA` (a keyword with a value a schema validator refuses, left out of the tool), `INVALID_FIELD_TYPE` (a `summary` or `description` that is not text, read as absent), `OVERLAY_TARGET_UNMATCHED` (an overlay action whose target matches nothing) and `EXAMPLES_OMITTED` (examples left out because finding their `readOnly` or `writeOnly` values takes too many steps). `UNRESOLVED_REFERENCE` now also names a `$ref` within the document that finds nothing.
 
 ### Changed
 - A path value that is `..;v=1`, or that has another dot segment before a `;`, is refused like `..`. So is one that starts with a `;`, except in matrix style.
@@ -15,8 +15,9 @@
 ### Fixed
 - The `description` of a request body reaches the tool, and an example of a JSON object body reaches the inputs of its properties.
 - With `dereference: false`, parameters, bodies, responses and security schemes from `components` are read. A `$ref` parameter was an input named `undefined`, and a `$ref` body was lost.
-- With a client target, a tool whose success has no body has no output schema. It had the schema of its error.
-- A mistake in a schema (`type: int`, `enum: []`) costs its keyword, not the tool or the whole tool list. An empty schema (`name:` in YAML) accepts any value, and a `summary` or `description` that is not text is read as absent. `validate()` and `getDiagnostics()` name each mistake and its place.
+- With a client target, a tool whose success has no body no longer has the output schema of its error. `outputSchema` accepts any value and lists the responses in `x-variants`, or is `null` for `gemini`, and `toSdkTool()` leaves it out.
+- A mistake in a schema (`type: int`, `enum: []`) costs its keyword, not the tool or the whole tool list. An empty schema (`name:` in YAML) accepts any value, and a `summary` or `description` that is not text is read as absent. `validate()` and `getDiagnostics()` name each mistake and its place. An operation that made no tool because of such a mistake makes one now.
+- A `pattern` that only the `u` flag of JSON Schema refuses (`\d{3}\-\d{4}`, `[\w-.]`, `^{a}$`) is written so that it compiles and means the same. One that cannot be, or that means something else in another language (`\Z`, `a{,3}`), is left out with an `INVALID_SCHEMA` warning.
 - A component with an `$id` or `$anchor` can be used twice in one tool, and a `$ref` to an `$anchor`, or within a schema with its own `$id`, finds its schema (OpenAPI 3.1 and 3.2). The input was an empty schema.
 - A body whose `properties` is a list is one input, `body`. It was the inputs `0`, `1` and so on.
 - The SDK example in the README returns `structuredContent` and marks a failed call with `isError`.
