@@ -1438,10 +1438,10 @@ export class OpenAPIToolGenerator {
    *      the tool is made, but some calls cannot be built (a JSON cookie
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
-   *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, so
-   *      `buildHttpRequest` refuses it. `PATH_FRAGMENT_IGNORED`: a path has a
-   *      fragment, which a request never sends. Both are also validator
-   *      warnings;
+   *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, where
+   *      the path of an operation has no place; requests need a `baseUrl`
+   *      without one. `PATH_FRAGMENT_IGNORED`: a path has a fragment, which a
+   *      request never sends. Both are also validator warnings;
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
    *      `itemSchema` (a streamed upload); the tool takes no body input;
    *    - `INVALID_FIELD_TYPE`: a field has another type than the

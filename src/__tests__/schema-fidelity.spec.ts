@@ -1,3 +1,4 @@
+import Ajv2020 from 'ajv/dist/2020';
 import { OpenAPIToolGenerator } from '../generator';
 import { buildHttpRequest } from '../request-builder';
 import { SchemaBuilder } from '../schema-builder';
@@ -25,7 +26,13 @@ const jsonBody = (schema: unknown, required = true) => ({
 
 describe('a name the body requires and no property describes', () => {
   const text = { type: 'string' };
-  const made = async (schema: object, required = true, options: object = {}, load: object = {}) => {
+  const made = async (
+    schema: object,
+    required = true,
+    options: object = {},
+    load: object = {},
+    mediaType = 'application/json',
+  ) => {
     const generator = await OpenAPIToolGenerator.fromJSON(
       {
         openapi: '3.1.0',
@@ -37,7 +44,7 @@ describe('a name the body requires and no property describes', () => {
               operationId: 'p',
               parameters: [{ name: 'q', in: 'query', schema: text }],
               responses: ok,
-              ...jsonBody(schema, required),
+              requestBody: { required, content: { [mediaType]: { schema } } },
             },
           },
         },
@@ -58,6 +65,27 @@ describe('a name the body requires and no property describes', () => {
     for (const z of ['x', 1, null, { deep: [true] }])
       expect(buildHttpRequest(tool, { a: 'x', z }).rawBody).toEqual({ a: 'x', z });
     expect(() => buildHttpRequest(tool, { a: 'x' })).toThrow(/'z'.*is missing/);
+  });
+
+  it.each([
+    'application/x-www-form-urlencoded',
+    'application/x-www-form-urlencoded; charset=utf-8',
+    'multipart/form-data',
+  ])('takes no value that a form cannot say: %s', async (mediaType) => {
+    const schema = { type: 'object', required: ['a', 'z'], properties: { a: text } };
+    const { tool, required } = await made(schema, true, {}, {}, mediaType);
+    expect(required).toEqual(['a', 'z']);
+    const accepts = new Ajv2020({ strict: false }).compile(tool.inputSchema);
+    expect([null, []].filter((z) => accepts({ a: 'x', z }))).toEqual([]);
+    for (const z of ['', 'x', 0, false, {}, { deep: true }, [1, 2]]) {
+      expect(accepts({ a: 'x', z })).toBe(true);
+      // The name is on the wire: `z=`, `"z":` or `name="z"`
+      const { body } = buildHttpRequest(tool, { a: 'x', z });
+      expect(await new Response(body as BodyInit).text()).toMatch(/\bz\b/);
+    }
+    // An optional body has it as an optional input
+    const optional = await made(schema, false, {}, {}, mediaType);
+    expect(optional.tool.inputSchema.properties!['z']).toEqual({ 'x-parameter-location': 'body' });
   });
 
   it.each<[string, object, object]>([

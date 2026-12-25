@@ -2365,7 +2365,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   RECURSIVE_SCHEMA: 'RECURSIVE_SCHEMA',
   /**
    * Validator warning, recorded with `validate: false` too: a server URL has a query or a fragment, which OpenAPI does
-   * not allow. The path of an operation is added to the end of that URL, so `buildHttpRequest` refuses it.
+   * not allow: the path of an operation belongs at the end of the URL, where it would be a part of the query or
+   * fragment and not go where the document means it. Requests need a `baseUrl` without one.
    */
   INVALID_SERVER_URL: 'INVALID_SERVER_URL',
   /**

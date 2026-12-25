@@ -634,7 +634,7 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   'INVALID_SCHEMA',
   // a schema that contains itself: described once, any value is accepted where it comes again
   'RECURSIVE_SCHEMA',
-  // the tool is made, but buildHttpRequest needs a `baseUrl`: the server URL has a query or a fragment
+  // the tool is made, but a request needs a `baseUrl`: the server URL has a query or a fragment
   'INVALID_SERVER_URL',
   // the tool is made; the fragment in the key of its path is never sent
   'PATH_FRAGMENT_IGNORED',

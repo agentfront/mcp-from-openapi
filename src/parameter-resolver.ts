@@ -27,7 +27,7 @@ import {
   withTextName,
 } from 'openapi-spec';
 import { GenerationError } from './errors';
-import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
+import { classifyBodyMediaType, classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
 import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
@@ -589,9 +589,10 @@ export class ParameterResolver {
     if (flattened) {
       const requiredFields = flattened.required;
       // JSON Schema lets `required` name a property nothing describes: a request has to have it, with any value
+      const anyValue = required && isForm(contentType) ? ANY_FORM_VALUE : {};
       for (const name of requiredFields) {
         if (Object.hasOwn(flattened.properties, name)) continue;
-        if (flattened.noOthers === undefined) setOwnProperty(flattened.properties, name, {});
+        if (flattened.noOthers === undefined) setOwnProperty(flattened.properties, name, { ...anyValue });
         else ignored.push({ name, in: 'body', reason: `the body requires it, but ${flattened.noOthers}` });
       }
       // A required body with no required property to send is marked, so it is sent though the input gives none
@@ -1045,6 +1046,14 @@ function isOneSchema(definitions: Record<string, unknown>[]): boolean {
 const joinKeywords = (definitions: Record<string, unknown>[]): [string, unknown][] => [
   ...new Map(definitions.flatMap((definition) => Object.entries(definition))),
 ];
+
+/** Any value a field of a form can say: it has no `null` and no empty list */
+const ANY_FORM_VALUE: JsonSchema = { type: ['string', 'number', 'boolean', 'object', 'array'], minItems: 1 };
+
+function isForm(mediaType: string): boolean {
+  const kind = classifyBodyMediaType(mediaType);
+  return kind === 'form' || kind === 'multipart';
+}
 
 /** Keywords that, unless `false`, let a body (or `allOf` member) hold properties it does not name */
 const OPENING_KEYWORDS = ['additionalProperties', 'unevaluatedProperties'] as const;

@@ -144,7 +144,11 @@ describe('validate() reads a component where it is used, as generateTools() does
     expect(JSON.stringify(generator.getDocument())).toBe(before);
     const thrown = await generator.generateTools().then(
       () => undefined,
-      (error: ParseError) => error.context?.['errors'],
+      (error: ParseError) => {
+        // Another failure is not what `validate()` is compared with
+        if (error.context?.['errors'] === undefined) throw error;
+        return error.context['errors'];
+      },
     );
     expect(thrown ?? []).toEqual(errors);
     expect(valid).toBe(thrown === undefined);
@@ -238,7 +242,7 @@ describe('a text where servers belong', () => {
   });
 });
 
-describe('what buildHttpRequest refuses or does not send is a warning', () => {
+describe('what a request cannot say is a warning', () => {
   const found = async (document: object, options?: LoadOptions) => {
     const generator = await OpenAPIToolGenerator.fromJSON(document, options);
     const { valid, warnings = [] } = await generator.validate();
@@ -271,8 +275,8 @@ describe('what buildHttpRequest refuses or does not send is a warning', () => {
       await generator.generateTools();
       const messages = generator.getDiagnostics().map(({ message }) => message);
       expect(messages[0]).toBe(
-        'A server URL must not have a query: the path of an operation is added to its end, so buildHttpRequest ' +
-          'refuses it; pass a baseUrl',
+        'A server URL must not have a query: the path of an operation belongs at the end of the URL, where it would ' +
+          'be a part of the query and not go where the document means it; pass a baseUrl without one',
       );
       expect(messages[1]).toContain('must not have a fragment');
       expect(messages.join()).not.toContain('s3cret');
@@ -303,6 +307,19 @@ describe('what buildHttpRequest refuses or does not send is a warning', () => {
       expect(await found(document, options)).toEqual([['INVALID_FIELD_TYPE', `/paths/~1p/get/${field}`]]);
       const [tool] = await (await OpenAPIToolGenerator.fromJSON(document, options)).generateTools();
       expect(tool.mapper).toEqual([]);
+    });
+
+    it('nothing for what stands beside a reference to a request body: it is ignored', async () => {
+      const requestBody = { $ref: '#/components/requestBodies/Create', content: 5 };
+      const schema = { type: 'object', properties: { sku: { type: 'string' } } };
+      const Create = { content: { 'application/json': { schema } } };
+      const root = { components: { requestBodies: { Create } } };
+      const document = documentWith({ root, operation: { requestBody } });
+      for (const dereference of [true, false]) {
+        expect(await found(document, { ...options, dereference })).toEqual([]);
+        const generator = await OpenAPIToolGenerator.fromJSON(document, { ...options, dereference });
+        expect((await generator.generateTools())[0].mapper.map(({ key }) => key)).toEqual(['sku']);
+      }
     });
 
     it('nothing for a body without content, or a Swagger 2.0 document, which has neither field', async () => {

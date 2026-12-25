@@ -251,7 +251,7 @@ A property marked `readOnly: true` is left out of the input, and so is a `readOn
 
 An example of the whole body, written on its schema or on an `allOf` member, is split over the inputs: `example: { name: 'Ada', age: 36 }` gives `name.examples: ['Ada']` and `age.examples: [36]`. A property that has an example of its own keeps it. See [includeExamples](./configuration.md#includeexamples) for the order.
 
-A name that `required` lists and no member describes is an input too, which accepts any value: an API that checks its input refuses a body without it. When the body allows no other property (`additionalProperties: false`) it is not, and a `PARAMETER_IGNORED` diagnostic says so.
+A name that `required` lists and no member describes is an input too, which accepts any value (in a form any but `null` and an empty list, which a form cannot say): an API that checks its input refuses a body without it. When the body allows no other property (`additionalProperties: false`) it is not, and a `PARAMETER_IGNORED` diagnostic says so.
 
 ### Whole-body parameters
 

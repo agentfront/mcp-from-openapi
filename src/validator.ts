@@ -374,9 +374,9 @@ function describeServer(value: unknown): string {
 /**
  * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
  * have a query or a fragment, with the defaults of their variables put in:
- * the path of an operation is added to the end, so it would become a part of
- * them. A message does not show the URL, which can hold a password or a key.
- * `pointer` locates the list. Shared with the generator.
+ * OpenAPI puts the path of an operation at the end, where it would be a part
+ * of them. A message does not show the URL, which can hold a password or a
+ * key. `pointer` locates the list. Shared with the generator.
  */
 export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDiagnostic[] {
   if (!Array.isArray(servers)) return [];
@@ -390,12 +390,13 @@ export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDia
     });
     const mark = /[?#]/.exec(url)?.[0];
     if (mark === undefined) return [];
+    const part = mark === '?' ? 'query' : 'fragment';
     return {
       severity: 'warning' as const,
       code: DIAGNOSTIC_CODES.INVALID_SERVER_URL,
       message:
-        `A server URL must not have a ${mark === '?' ? 'query' : 'fragment'}: the path of an operation is added to ` +
-        'its end, so buildHttpRequest refuses it; pass a baseUrl',
+        `A server URL must not have a ${part}: the path of an operation belongs at the end of the URL, where it ` +
+        `would be a part of the ${part} and not go where the document means it; pass a baseUrl without one`,
       path: appendPointer(pointer, index, 'url'),
     };
   });
@@ -421,10 +422,12 @@ export function pathFragmentDiagnostics(path: string, pointer: string): SpecDiag
 /**
  * The `INVALID_FIELD_TYPE` warning for an operation's request body, or the
  * `content` of one, that is not an object: its tool takes no body input.
- * `pointer` locates the operation. Shared with the generator.
+ * `pointer` locates the operation. Shared with the generator. What stands
+ * beside a `$ref` is ignored, so it is not looked at.
  */
 export function requestBodyTypeDiagnostics(operation: unknown, pointer: string): SpecDiagnostic[] {
   const requestBody = ownProperty(operation, 'requestBody');
+  if (isReferenceObject(requestBody)) return [];
   const [field, value] = isSpecObject(requestBody)
     ? ['content', ownProperty(requestBody, 'content')]
     : ['requestBody', requestBody];
@@ -487,9 +490,10 @@ export function requestBodyTypeDiagnostics(operation: unknown, pointer: string):
  *   anything else that is no schema, where one belongs is an
  *   `INVALID_SCHEMA` warning, once per place however many operations use it.
  *   A schema that contains itself is correct, so the result does not list it.
- * - Warnings for what `buildHttpRequest` refuses or does not send: a server
- *   URL with a query or a fragment (`INVALID_SERVER_URL`), a path key with a
- *   fragment (`PATH_FRAGMENT_IGNORED`).
+ * - Warnings for what a request cannot say: a server URL with a query or a
+ *   fragment, where the path of an operation has no place
+ *   (`INVALID_SERVER_URL`), a path key with a fragment
+ *   (`PATH_FRAGMENT_IGNORED`).
  * - `$self` (3.2 and later) must be a string in the form of a URI reference,
  *   without a fragment (`INVALID_SELF`, an error). In a 3.0 or 3.1 document
  *   it is a `FEATURE_NEWER_THAN_DECLARED_VERSION` warning. The rules the
