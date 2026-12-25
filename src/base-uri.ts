@@ -782,6 +782,11 @@ export type LocalReferenceTarget = { value: object } | { problem: string };
 
 const CIRCULAR_REFERENCE: LocalReferenceTarget = { problem: 'the references lead round in a circle' };
 
+/** What `localReferenceReader` finds of a reference that leads out of the document, itself or through others */
+export const OTHER_DOCUMENT_REFERENCE: LocalReferenceTarget = {
+  problem: 'it names another document, and with dereference: false none is read',
+};
+
 /**
  * Reads Reference Objects of `root` that stay inside it (a fragment, or a
  * URI of the document) for `dereference: false`, without fetching or changing
@@ -823,9 +828,7 @@ function ownFragment(ref: string, base: DocumentBase | undefined): string | unde
 /** One step of `localReferenceReader`: what `ref` names in `root`, which can be a Reference Object itself */
 function localReferenceTarget(root: unknown, ref: string, base: DocumentBase | undefined): LocalReferenceTarget {
   const fragment = ref.startsWith('#') ? ref.slice(1) : ownFragment(ref, base);
-  if (fragment === undefined) {
-    return { problem: 'it names another document, and with dereference: false none is read' };
-  }
+  if (fragment === undefined) return OTHER_DOCUMENT_REFERENCE;
   const tokens = fragmentPointerTokens(fragment);
   if (tokens === undefined) return { problem: 'its fragment is not a JSON Pointer' };
   const problem = pointerTargetProblem(root, tokens);

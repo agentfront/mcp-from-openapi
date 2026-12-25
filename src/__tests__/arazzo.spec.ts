@@ -2281,6 +2281,322 @@ describe('fromArazzo over a source that references other documents', () => {
   });
 });
 
+describe('fromArazzo over a source whose path items are references within it', () => {
+  const ORDER = '/orders/{orderId}';
+  const CART = '/carts/{orderId}';
+  const POINTER = '#/paths/~1orders~1{orderId}';
+  const operation = (operationId: string): any => ({
+    operationId,
+    parameters: [{ name: 'orderId', in: 'path', required: true, schema: { type: 'string' } }],
+    responses: { '200': { description: 'OK' } },
+  });
+  const item = { get: operation('readOrder') };
+  const component = (name: string) => ({ $ref: `#/components/pathItems/${name}` });
+  const documentOf = (openapi: string, parts: any): any => ({
+    openapi,
+    info: { title: 'Shop', version: '1.0.0' },
+    servers: [{ url: 'https://shop.example.com' }],
+    ...parts,
+  });
+  const shop = (step: any): any =>
+    arazzoWith(
+      [
+        simpleWorkflow({
+          outputs: undefined,
+          steps: [{ stepId: 'read', parameters: [{ name: 'orderId', in: 'path', value: 'x' }], ...step }],
+        }),
+      ],
+      { sourceDescriptions: [{ name: 'shop', url: 'https://shop.example.com/openapi.json' }] },
+    );
+  const byPath = (pointer: string) => ({ operationPath: `{$sourceDescriptions.shop.url}${pointer}` });
+  const stepOf = async (step: any, source: any): Promise<OperationStepIR> => {
+    const [tool] = await fromArazzo(shop(step), { sources: { shop: source } });
+    return tool.metadata.workflow!.steps[0] as OperationStepIR;
+  };
+
+  /** A source is a document, a generator, or a generator that made its tools: a step finds the same in each */
+  const givenAs: Array<[string, (document: any, options?: any) => Promise<any>]> = [
+    ['a document', async (document) => document],
+    ['a generator', (document, options) => OpenAPIToolGenerator.fromJSON(document, options)],
+    [
+      'a generator that made its tools',
+      async (document, options) => {
+        const generator = await OpenAPIToolGenerator.fromJSON(document, options);
+        await generator.generateTools();
+        return generator;
+      },
+    ],
+  ];
+
+  const written: Array<[string, any]> = [
+    ['a component', { paths: { [ORDER]: component('Order') }, components: { pathItems: { Order: item } } }],
+    [
+      'a chain of components',
+      {
+        paths: { [ORDER]: component('First') },
+        components: { pathItems: { First: component('Second'), Second: component('Order'), Order: item } },
+      },
+    ],
+    [
+      'a component, with keywords beside the reference',
+      {
+        paths: { [ORDER]: { ...component('Order'), summary: 'One order', description: 'By its id' } },
+        components: { pathItems: { Order: item } },
+      },
+    ],
+    ['another path', { paths: { [ORDER]: { $ref: '#/paths/~1carts~1{orderId}' }, [CART]: { get: item.get } } }],
+    [
+      'a component, for its operation',
+      { paths: { [ORDER]: { get: { $ref: '#/x-operations/read' } } }, 'x-operations': { read: item.get } },
+    ],
+    ['paths that are a reference', { paths: { $ref: '#/x-paths' }, 'x-paths': { [ORDER]: item } }],
+  ];
+
+  describe.each(['3.0.4', '3.1.1', '3.2.0'])('OpenAPI %s', (version) => {
+    describe.each(givenAs)('given as %s', (_given, sourceOf) => {
+      it.each(written)('finds the operation in %s', async (what, parts) => {
+        const document = documentOf(version, parts);
+        const direct = await OpenAPIToolGenerator.fromJSON(document);
+        const tool = await direct.generateTool(ORDER, 'get');
+
+        const step = await stepOf(byPath(`${POINTER}/get`), await sourceOf(document));
+        expect([step.path, step.method]).toEqual([ORDER, 'get']);
+        expect([step.operation.mapper, step.operation.inputSchema]).toEqual([tool.mapper, tool.inputSchema]);
+
+        for (const operationId of ['readOrder', '$sourceDescriptions.shop.readOrder']) {
+          const found = await stepOf({ operationId }, await sourceOf(document));
+          // An operation written in another path is that path's
+          expect([found.path, found.operationId]).toEqual([what === 'another path' ? CART : ORDER, 'readOrder']);
+          expect(found.operation.mapper).toEqual(tool.mapper);
+        }
+      });
+    });
+  });
+
+  it.each(givenAs)('finds an additional operation in a map that is a reference (%s)', async (_given, sourceOf) => {
+    const parts = {
+      paths: { [ORDER]: { additionalOperations: { $ref: '#/x-operations' } } },
+      'x-operations': { PURGE: operation('purgeOrder') },
+    };
+    const source = await sourceOf(documentOf('3.2.0', parts));
+    expect((await stepOf({ operationId: 'purgeOrder' }, source)).method).toBe('PURGE');
+    expect((await stepOf(byPath(`${POINTER}/additionalOperations/PURGE`), source)).path).toBe(ORDER);
+
+    // OpenAPI 3.1 has no such map
+    const older = await sourceOf(documentOf('3.1.1', parts));
+    await expectArazzoError(stepOf({ operationId: 'purgeOrder' }, older), /not found in any supplied source \(shop\)$/);
+  });
+
+  it.each(givenAs)('finds the operation of a Swagger 2.0 path item (%s)', async (_given, sourceOf) => {
+    const get = { ...item.get, parameters: [{ name: 'orderId', in: 'path', required: true, type: 'string' }] };
+    const source = await sourceOf({
+      swagger: '2.0',
+      info: { title: 'Shop', version: '1.0.0' },
+      host: 'shop.example.com',
+      paths: { [ORDER]: { $ref: '#/x-items/order' }, '/none': { $ref: '#/x-items/none' } },
+      'x-items': { order: { get } },
+    });
+    expect((await stepOf({ operationId: 'readOrder' }, source)).path).toBe(ORDER);
+    const step = await stepOf(byPath(`${POINTER}/get`), source);
+    expect(step.operation.servers).toEqual([{ url: 'https://shop.example.com' }]);
+    await expectArazzoError(
+      stepOf(byPath('#/paths/~1none/get'), source),
+      /Operation not found: GET \/none; path "\/none" .* "#\/x-items\/none" points to nothing in it$/,
+    );
+  });
+
+  describe.each(givenAs)('given as %s', (_given, sourceOf) => {
+    it('names the reference that leads nowhere, and still finds the other operations', async () => {
+      const cases: Array<[any, string]> = [
+        [
+          { $ref: '#/components/pathItems/Nope' },
+          'it names this document, but "#/components/pathItems/Nope" points to nothing in it',
+        ],
+        [component('Round'), 'the references lead round in a circle'],
+        [{ $ref: '#/paths/~1orders~1{orderId}' }, 'the references lead round in a circle'],
+        [{ $ref: '#/info/title' }, 'it points to "Shop", not to an object'],
+      ];
+      for (const [reference, reason] of cases) {
+        const source = await sourceOf(
+          documentOf('3.1.1', {
+            paths: {
+              [ORDER]: reference,
+              '/carts': { get: { operationId: 'listCarts', responses: item.get.responses } },
+            },
+            components: { pathItems: { Round: component('Back'), Back: component('Round') } },
+          }),
+        );
+        const note = `; path "${ORDER}" of source "shop" is a reference that was not resolved: ${reason}`;
+        const message = (step: any) => stepOf(step, source).then(String, (error: ArazzoError) => error.message);
+
+        expect(await message({ operationId: 'readOrder' })).toBe(
+          `operationId "readOrder" not found in any supplied source (shop)${note}`,
+        );
+        expect(await message({ operationId: '$sourceDescriptions.shop.readOrder' })).toBe(
+          `operationId "readOrder" not found in source "shop"${note}`,
+        );
+        expect(await message(byPath(`${POINTER}/get`))).toBe(
+          `Failed to resolve GET ${ORDER} from source "shop": Operation not found: GET ${ORDER}${note}`,
+        );
+        // Nothing to add about a path that is not a reference
+        expect(await message(byPath('#/paths/~1carts/post'))).toMatch(/Operation not found: POST \/carts$/);
+        expect((await stepOf({ operationId: 'listCarts', parameters: [] }, source)).path).toBe('/carts');
+      }
+    });
+
+    it('counts the references that lead nowhere, and names those of the source a step pins', async () => {
+      const broken = await sourceOf(
+        documentOf('3.1.1', {
+          paths: { '/a': component('A'), '/b': component('B'), '/c': component('C') },
+          components: {},
+        }),
+      );
+      const doc = shop({ operationId: 'readOrder' });
+      doc.sourceDescriptions.push({ name: 'other', url: 'https://other.example.com/openapi.json' });
+      const find = (operationId: string) => {
+        doc.workflows[0].steps[0].operationId = operationId;
+        return fromArazzo(doc, { sources: { shop: broken, other: ordersDoc() } });
+      };
+      await expectArazzoError(
+        find('readOrder'),
+        /; path "\/a" of source "shop" is a reference that was not resolved \(and 2 more\): it names/,
+      );
+      await expectArazzoError(find('$sourceDescriptions.other.readOrder'), /not found in source "other"$/);
+    });
+
+    it('refuses an operationId that two paths have through one component, and finds each by its path', async () => {
+      const source = await sourceOf(
+        documentOf('3.1.1', {
+          paths: { [ORDER]: component('Order'), [CART]: component('Order') },
+          components: { pathItems: { Order: item } },
+        }),
+      );
+      for (const operationId of ['readOrder', '$sourceDescriptions.shop.readOrder']) {
+        await expectArazzoError(
+          stepOf({ operationId }, source),
+          /operationId "readOrder" is duplicated inside source "shop" \("GET \/orders\/\{orderId\}", "GET \/carts\/\{orderId\}"\); name the operation with an operationPath$/,
+        );
+      }
+      expect((await stepOf(byPath(`${POINTER}/get`), source)).path).toBe(ORDER);
+      expect((await stepOf(byPath('#/paths/~1carts~1{orderId}/get'), source)).path).toBe(CART);
+    });
+
+    it('refuses an operationId that a component gives to another operation too', async () => {
+      const paths = Object.fromEntries(['/a', '/b', '/c'].map((name) => [name, { get: operation('readOrder') }]));
+      const source = await sourceOf(
+        documentOf('3.1.1', {
+          paths: { [ORDER]: component('Order'), ...paths },
+          components: { pathItems: { Order: item } },
+        }),
+      );
+      await expectArazzoError(
+        stepOf({ operationId: 'readOrder' }, source),
+        /duplicated inside source "shop" \("GET \/orders\/\{orderId\}", "GET \/a", "GET \/b", and 1 more\)/,
+      );
+    });
+  });
+
+  it('dereferences a generator once, and leaves the given document as it was', async () => {
+    const document = documentOf('3.1.1', written[0][1]);
+    const before = structuredClone(document);
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    await stepOf({ operationId: 'readOrder' }, generator);
+    const read = generator.getDocument();
+    expect(read.paths[ORDER]).toEqual(item);
+
+    await stepOf({ operationId: 'readOrder' }, generator);
+    await generator.generateTools();
+    expect(generator.getDocument()).toBe(read);
+    expect(document).toEqual(before);
+  });
+
+  it.each(givenAs.slice(1))(
+    'finds what only the reader of several documents resolves (%s)',
+    async (_given, sourceOf) => {
+      const source = await sourceOf(
+        documentOf('3.1.1', {
+          paths: {
+            // Keywords beside the reference are kept, and a pointer goes on through another reference
+            [ORDER]: { $ref: '#/paths/~1carts~1{orderId}', get: operation('readOwnOrder') },
+            [CART]: { get: item.get },
+            '/through/{orderId}': { $ref: '#/x-through/order' },
+            '/file': { $ref: './file.json' },
+          },
+          'x-through': { $ref: '#/x-items' },
+          'x-items': { order: { get: operation('readThrough') } },
+        }),
+        { secureDefaults: true },
+      );
+      expect((await stepOf({ operationId: 'readOwnOrder' }, source)).path).toBe(ORDER);
+      expect((await stepOf({ operationId: 'readOrder' }, source)).path).toBe(CART);
+      expect((await stepOf({ operationId: 'readThrough' }, source)).path).toBe('/through/{orderId}');
+      await expectArazzoError(
+        stepOf(byPath('#/paths/~1through~1{orderId}/post'), source),
+        /Operation not found: POST \/through\/\{orderId\}$/,
+      );
+    },
+  );
+
+  it('passes on why a source cannot be dereferenced: a document that contains itself', async () => {
+    const generator = await OpenAPIToolGenerator.fromYAML(
+      [
+        'openapi: 3.1.0',
+        'info: { title: Shop, version: 1.0.0 }',
+        'x-loop: &loop { self: *loop }',
+        "paths: { /orders: { $ref: '#/x-items/orders' } }",
+        'x-items: { orders: { get: { operationId: listOrders } } }',
+      ].join('\n'),
+    );
+    const failure = await stepOf({ operationId: 'listOrders' }, generator).catch((error: Error) => error);
+    expect(failure).toMatchObject({ name: 'ParseError' });
+    // As its generation says
+    await expect(generator.generateTools()).rejects.toThrow((failure as Error).message);
+  });
+
+  it('says when a source does not dereference', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      documentOf('3.1.1', {
+        paths: { [ORDER]: component('Order'), '/file': { $ref: './file.json' } },
+        components: { pathItems: { Order: item } },
+      }),
+      { dereference: false },
+    );
+    expect((await generator.generateTools()).length).toBe(0);
+    for (const pointer of [POINTER, '#/paths/~1file']) {
+      await expectArazzoError(
+        stepOf(byPath(`${pointer}/get`), generator),
+        /of source "shop" is a reference that was not resolved: dereference is false$/,
+      );
+    }
+  });
+
+  it.each(givenAs.slice(1))(
+    'reads them the same beside a reference to another document (%s)',
+    async (_given, sourceOf) => {
+      const source = await sourceOf(
+        documentOf('3.1.1', {
+          paths: {
+            [ORDER]: { $ref: '#/paths/~1carts~1{orderId}' },
+            [CART]: { get: item.get },
+            '/round': component('Round'),
+            '/file': { $ref: './file.json' },
+          },
+          components: { pathItems: { Round: component('Round') } },
+        }),
+        { secureDefaults: true },
+      );
+      expect((await stepOf({ operationId: 'readOrder' }, source)).path).toBe(CART);
+      expect((await stepOf(byPath(`${POINTER}/get`), source)).path).toBe(ORDER);
+      await expectArazzoError(
+        stepOf(byPath('#/paths/~1round/get'), source),
+        /is a reference that was not resolved: the references lead round in a circle$/,
+      );
+      // Left by secureDefaults, which reads no other document
+      await expectArazzoError(stepOf(byPath('#/paths/~1file/get'), source), /; path "\/file" .* was not resolved$/);
+    },
+  );
+});
+
 describe('fromArazzo over a Swagger 2.0 source', () => {
   /** The pets API of `petstoreDoc`, written in Swagger 2.0, with a `trace` operation 2.0 does not have. */
   const swaggerPets = (): any => ({
