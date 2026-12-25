@@ -14,10 +14,10 @@ const document = (more: Values, openapi = '3.2.0') => ({ openapi, info: { title:
 const responses = { 200: { description: 'ok' } };
 
 describe('assertBoundedOperations', () => {
-  const check = (more: Values, generating = true): void => {
+  const check = (more: Values, generating = true, maxSchemaNodes?: number): void => {
     const shared = document(more) as never;
     const layout = resolveOperationLayout(detectSpecVersion(shared));
-    assertBoundedOperations(shared, layout, (value) => value, generating);
+    assertBoundedOperations(shared, layout, (value) => value, generating, maxSchemaNodes);
   };
   /** `uses` paths that all have the same `pathItem` */
   const sharedBy = (uses: number, pathItem: unknown) => ({ paths: map(uses, () => pathItem) });
@@ -135,6 +135,29 @@ describe('assertBoundedOperations', () => {
     for (let level = 0; level < 40; level++) value = { left: value, right: value };
     expect(() => check(inMeta(10, value))).not.toThrow();
     expect(() => check(inMeta(30, value))).toThrow(ParseError);
+  });
+
+  it('counts as much of a value as `maxSchemaNodes` lets a tool copy, and never less than the default does', () => {
+    // 200,200 values: the third use repeats them for the second time, the fourth for the third
+    const value = list(200, () => map(1000, () => 1, 'k'));
+    const at = (uses: number, maxSchemaNodes?: number) => () => check(inMeta(uses, value), true, maxSchemaNodes);
+    expect(at(3, 1_000_000)).not.toThrow();
+    expect(at(4, 1_000_000)).toThrow(ParseError);
+    // Up to 25,000 of them, and the 1,000 of the entry where reading stops
+    for (const maxSchemaNodes of [undefined, 1, 25_000]) {
+      expect(at(19, maxSchemaNodes)).not.toThrow();
+      expect(at(22, maxSchemaNodes)).toThrow(ParseError);
+    }
+  });
+
+  it('refuses a value that expands without end where `maxSchemaNodes` is no limit, though one operation has it', () => {
+    let value: unknown = 1;
+    for (let level = 0; level < 40; level++) value = { left: value, right: value };
+    expect(() => check(inMeta(1, value), true, Infinity)).toThrow(ParseError);
+    // A long value that repeats nothing is no such value
+    const long = list(600, () => map(1000, () => 1, 'k'));
+    expect(() => check(inMeta(1, long), true, Infinity)).not.toThrow();
+    expect(() => check(inMeta(2, long), true, Infinity)).toThrow(ParseError);
   });
 
   it('leaves out a value inside itself, as a copy does, and counts one that stands beside itself', () => {
@@ -290,6 +313,23 @@ describe('a document whose operations share too much', () => {
     expect((await generator.validate()).valid).toBe(true);
     expect((await generator.generateTool('/p1', 'get')).metadata.servers).toHaveLength(3000);
     expect(await errorOf(generator.generateTools())).toMatchObject(refusal);
+  });
+
+  it('is refused when a raised `maxSchemaNodes` lets each tool copy more', async () => {
+    const values = list(200, () => map(1000, () => 1, 'k'));
+    const more = document({
+      paths: map(10, () => ({ $ref: '#/components/pathItems/Shared' })),
+      components: { pathItems: { Shared: { get: { responses, 'x-frontmcp': { meta: { values } } } } } },
+    });
+    const generator = await OpenAPIToolGenerator.fromJSON(more);
+    expect((await generator.validate()).valid).toBe(true);
+    expect(await errorOf(generator.generateTools({ maxSchemaNodes: 1_000_000 }))).toMatchObject(refusal);
+    expect(await errorOf(generator.score({ maxSchemaNodes: Infinity }))).toMatchObject(refusal);
+    // With the default limit no tool can hold the value, and the run goes on
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await generator.generateTools()).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(10);
+    warn.mockRestore();
   });
 
   it('is no document of many regional servers, which each tool copies in no time', async () => {

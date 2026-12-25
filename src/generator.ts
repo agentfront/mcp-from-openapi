@@ -1687,8 +1687,8 @@ export class OpenAPIToolGenerator {
   }
 
   /** `document`, or a `ParseError` when its operations share so much that reading it for each one could take minutes */
-  private bounded(document: OpenAPIDocument, generating: boolean): OpenAPIDocument {
-    assertBoundedOperations(document, this.operationLayout, this.readReference, generating);
+  private bounded(document: OpenAPIDocument, generating: boolean, maxSchemaNodes?: number): OpenAPIDocument {
+    assertBoundedOperations(document, this.operationLayout, this.readReference, generating, maxSchemaNodes);
     return document;
   }
 
@@ -2457,7 +2457,7 @@ export class OpenAPIToolGenerator {
 
   /** Every operation the options select, in order, with the tool it makes or the reason it makes none */
   private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
-    const document = this.bounded(this.getDocument(), true);
+    const document = this.bounded(this.getDocument(), true, resolveSchemaLimits(options).maxNodes);
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
