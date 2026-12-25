@@ -156,6 +156,9 @@ function holdsNode(root: unknown, test: (node: Record<string, unknown>) => boole
 /** Keywords that refuse what a removed `properties` or `prefixItems` allowed, when `false` */
 const CLOSING_KEYWORDS = ['additionalProperties', 'unevaluatedProperties', 'items', 'unevaluatedItems'] as const;
 
+/** Ends the description of a schema cut at the depth limit. Internal: `score()` reads it as no description. */
+export const TRUNCATION_NOTE = '[Truncated: nested schema exceeds maxSchemaDepth]';
+
 /** Keywords whose subschema a value must not match (`not`) or only selects a branch (`if`) */
 const NEGATED_OR_CONDITIONAL_KEYWORDS: ReadonlySet<string> = new Set(['not', 'if']);
 
@@ -606,8 +609,7 @@ export class SchemaBuilder {
         requiredRemoved = copyRecord['required'] !== undefined;
         delete copyRecord['required'];
         if (opened) for (const key of CLOSING_KEYWORDS) if (copyRecord[key] === false) delete copyRecord[key];
-        const note = '[Truncated: nested schema exceeds maxSchemaDepth]';
-        copy.description = copy.description ? `${copy.description} ${note}` : note;
+        copy.description = copy.description ? `${copy.description} ${TRUNCATION_NOTE}` : TRUNCATION_NOTE;
       }
     }
 

@@ -264,11 +264,12 @@ describe('a document whose operations share too much', () => {
   it.each([
     ['OpenAPI', shared],
     ['Swagger 2.0', swagger],
-  ])('is refused by generateTools() and validate(), on every call: %s', async (_label, more) => {
+  ])('is refused by generateTools(), score() and validate(), on every call: %s', async (_label, more) => {
     for (const validate of [true, false]) {
       const generator = await OpenAPIToolGenerator.fromJSON(more, { validate });
       for (let call = 0; call < 2; call++) {
         expect(await errorOf(generator.generateTools())).toMatchObject(refusal);
+        expect(await errorOf(generator.score())).toMatchObject(refusal);
         expect(await errorOf(generator.validate())).toMatchObject(refusal);
       }
     }

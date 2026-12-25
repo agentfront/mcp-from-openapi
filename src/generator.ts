@@ -109,6 +109,7 @@ import { applyOverlayActions } from './overlay';
 import type { OverlayDocument, UnmatchedAction } from './overlay';
 import { removeInvalidMcpHeaders } from './mcp-header';
 import { lintDocument, paginationParameters, type LintResult } from './lint';
+import { scoreOperations, type GeneratedOperation, type ScoreReport } from './score';
 import {
   Validator,
   duplicateParameterDiagnostic,
@@ -165,6 +166,7 @@ import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
+import { once } from './once';
 import {
   fieldTypeDiagnostic,
   readOperationFields,
@@ -1114,6 +1116,11 @@ function matchesAnyGlob(path: string, globs: string[]): boolean {
   return globs.some((glob) => matchesGlob(normalizeEscapes(glob), canonicalPath));
 }
 
+/** Whether the path globs of the options select a path */
+function matchesPathFilters(path: string, { includePaths, excludePaths }: GenerateOptions): boolean {
+  return (!includePaths || matchesAnyGlob(path, includePaths)) && !(excludePaths && matchesAnyGlob(path, excludePaths));
+}
+
 /**
  * Trim leading/trailing underscores without regex — `/_+$/`-style trailing
  * repetition is polynomial on adversarial inputs (CodeQL js/polynomial-redos),
@@ -1530,7 +1537,9 @@ export class OpenAPIToolGenerator {
       });
 
       if (!response.ok) {
-        throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${response.status} ${response.statusText}`, {
+        // The server chooses the text, and a terminal can obey what is in it
+        const answer = `${response.status} ${messageText(response.statusText, REF_TEXT_MAX_LENGTH)}`;
+        throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${answer}`, {
           url: shownUrl(url),
           status: response.status,
         });
@@ -1798,6 +1807,29 @@ export class OpenAPIToolGenerator {
     // overlays + dereferencing apply, but validation never gates linting.
     await this.initialize(false);
     return lintDocument(this.getDocument());
+  }
+
+  /**
+   * Score how well an agent can use the tools this document makes, 0 to 100:
+   * can it find each tool, fill in its inputs, understand its answer and
+   * afford its size? The tools scored are the ones `generateTools(options)`
+   * makes, so pass the options you generate with. Each issue says what it
+   * costs and how to fix it, and `fixes` ranks them by what they gain.
+   *
+   * An invalid document is scored too, with at most 50, as is one with a
+   * tool whose schema has a `$ref` to something outside it, which no client
+   * can follow. An operation that makes no tool scores 0, with the reason.
+   * Throws only the `ParseError` of a document that cannot be read, or whose
+   * operations share too many values, and the `SchemaError` of
+   * `maxTotalSchemaNodes`. Records the diagnostics `generateTools` records.
+   */
+  async score(options: GenerateOptions = {}): Promise<ScoreReport> {
+    await this.initialize(false);
+    // With `validate: false` the warnings stay out of `getDiagnostics()`, as in generation
+    const validation = this.options.validate
+      ? await this.validateOnce()
+      : await new Validator().validate(this.bounded(this.declaredDocument(), false));
+    return scoreOperations([...this.generateOperations(options)], validation.errors ?? [], options, this.swagger);
   }
 
   // NOTE: internal/private-address blocking + IPv4-mapped-IPv6 decoding now live
@@ -2417,16 +2449,24 @@ export class OpenAPIToolGenerator {
    */
   async generateTools(options: GenerateOptions = {}): Promise<McpOpenAPITool[]> {
     await this.initialize();
-
-    const document = this.bounded(this.getDocument(), true);
     const tools: McpOpenAPITool[] = [];
+    // One at a time: with `dereference: false` an operation holds copies that only `score()` reads
+    for (const { tool } of this.generateOperations(options)) if (tool !== undefined) tools.push(tool);
+    return tools;
+  }
+
+  /** Every operation the options select, in order, with the tool it makes or the reason it makes none */
+  private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
+    const document = this.bounded(this.getDocument(), true);
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
+    // A naming callback receives the operation once its schemas are made, and may take a response out of it
+    const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
     const paths: unknown = document.paths;
     if (!isSpecObject(paths)) {
       if (paths !== undefined) this.addDiagnostic(fieldTypeDiagnostic('paths must be an object', paths, '/paths'));
-      return tools;
+      return;
     }
 
     // Deterministic ordering (MCP 2026-07-28 SHOULD): paths sorted by code
@@ -2440,12 +2480,14 @@ export class OpenAPIToolGenerator {
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
       if (isReferenceObject(pathItem)) {
+        const message = `Path ${describeValue(pathStr)} is a reference that was not resolved; its operations make no tools`;
         this.addDiagnostic({
           severity: 'warning',
           code: DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
-          message: `Path ${describeValue(pathStr)} is a reference that was not resolved; its operations make no tools`,
+          message,
           path: jsonPointer('paths', pathStr),
         });
+        if (matchesPathFilters(pathStr, options)) yield { path: pathStr, reason: message };
         continue;
       }
 
@@ -2462,10 +2504,13 @@ export class OpenAPIToolGenerator {
           continue;
         }
 
+        let generated: GeneratedOperation;
         try {
           // The entry found by the walk is built directly: looking it up again
           // per operation would make a large path item quadratic
+          const responses = options.namingStrategy?.toolNameGenerator && copyOf(entry.operation.responses);
           let tool = this.buildToolGuarded(pathStr, pathItem, entry, options);
+          const { name } = tool;
           // Resolve tool-name collisions (e.g. duplicate operationIds) with a
           // stable, content-derived suffix — the (method, path) pair is unique
           // per operation, so the suffixed name is deterministic across runs.
@@ -2495,25 +2540,33 @@ export class OpenAPIToolGenerator {
           }
           schemaNodes.charge(tool);
           usedNames.add(tool.name);
-          tools.push(tool);
+          const declared = responses ? { ...entry, operation: { ...entry.operation, responses } } : entry;
+          generated = {
+            path: pathStr,
+            ...this.withReferencesRead(item, declared),
+            tool,
+            ...(tool.name !== name && { takenName: name }),
+          };
         } catch (error: unknown) {
           if (runFailures.has(error as object)) throw error;
-          // Skipped on purpose: the reason is already a diagnostic
-          if (skippedOperations.has(error as object)) continue;
+          // It can quote the document: nothing a terminal or a log obeys is printed, and no more than this
           /* c8 ignore next */
-          const errorMessage = error instanceof Error ? error.message : String(error);
-          console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, errorMessage);
-          this.addDiagnostic({
-            severity: 'warning',
-            code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
-            message: `${operationLabel(method, pathStr)} makes no tool: ${messageText(errorMessage, DEREFERENCE_ERROR_MAX_LENGTH)}`,
-            path: operationPointer(pathStr, entry),
-          });
+          const reason = messageText(error instanceof Error ? error.message : String(error), DEREFERENCE_ERROR_MAX_LENGTH);
+          // One skipped on purpose has its reason in a diagnostic already
+          if (!skippedOperations.has(error as object)) {
+            console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, reason);
+            this.addDiagnostic({
+              severity: 'warning',
+              code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
+              message: `${operationLabel(method, pathStr)} makes no tool: ${reason}`,
+              path: operationPointer(pathStr, entry),
+            });
+          }
+          generated = { path: pathStr, pathItem, entry, reason };
         }
+        yield generated;
       }
     }
-
-    return tools;
   }
 
   /**
@@ -3677,11 +3730,7 @@ export class OpenAPIToolGenerator {
       return false;
     }
 
-    // Path glob filters
-    if (options.includePaths && !matchesAnyGlob(path, options.includePaths)) {
-      return false;
-    }
-    if (options.excludePaths && matchesAnyGlob(path, options.excludePaths)) {
+    if (!matchesPathFilters(path, options)) {
       return false;
     }
 

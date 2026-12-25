@@ -55,7 +55,7 @@ interface Resource {
 }
 
 /** An object of a tool's schema in which a validator looks for names, and the one that holds it */
-interface Holder {
+export interface Holder {
   readonly schema: SchemaRecord;
   readonly within: Holder | undefined;
   /** No schema but a value (of an `x-` extension, `externalDocs`, ...): a name in it is none to anyone but a validator */
@@ -79,7 +79,7 @@ const LITERAL_KEYWORDS: ReadonlySet<string> = new Set(['default', 'const', 'enum
  * (and in it, `properties` like a map of them), but no list. A property named
  * `$id` is not a name.
  */
-function heldBy(holder: Holder): Holder[] {
+export function heldBy(holder: Holder): Holder[] {
   const held: Holder[] = [];
   const add = (schema: unknown, value: boolean): void => {
     if (isSpecObject(schema)) held.push({ schema, within: holder, value });
