@@ -1,6 +1,6 @@
 # Score: can an agent use this API?
 
-A script that scores a spec from the command line: how well an agent can use its tools, what to fix first, and which tools need it most. With a minimum it exits with 1 below it, so a CI job can keep a spec from getting worse.
+A script that scores a spec from the command line: how well an agent can use its tools, what to fix first, and which tools need it most. With a minimum it exits with 1 below it, so a CI job can keep a spec from getting worse. It exits with 2 when it cannot read the spec.
 
 ## What it demonstrates
 
@@ -17,7 +17,7 @@ node examples/score/example.mjs https://petstore3.swagger.io/api/v3/openapi.json
 ```
 
 ```text
-87 of 100, grade B: 19 tool(s), about 2343 tokens
+87 of 100, grade B: 19 tool(s), about 2337 tokens
   discovery  96
   inputs     85
   outputs    71
@@ -25,7 +25,7 @@ node examples/score/example.mjs https://petstore3.swagger.io/api/v3/openapi.json
 
 What to fix first:
   +5 missing-error-schema, 19 tool(s)
-    Write one error schema that lists its properties, and use it in every error response.
+    Write one error schema that lists its properties (a low maxSchemaDepth or dereference: false cuts them off), and use it in every error response.
   ...
 
 The tools that need it most:

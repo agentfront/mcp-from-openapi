@@ -13,7 +13,7 @@ describe('example: score', () => {
     const { status, stdout } = run(fixturePath('petstore-3.0.yaml'));
 
     expect(status).toBe(0);
-    expect(stdout).toContain('87 of 100, grade B: 19 tool(s), about 2343 tokens\n  discovery  96\n');
+    expect(stdout).toContain('87 of 100, grade B: 19 tool(s), about 2337 tokens\n  discovery  96\n');
     expect(stdout).toContain('What to fix first:\n  +5 missing-error-schema, 19 tool(s)\n');
     expect(stdout).toContain('  75 deletePet (/paths/~1pet~1{petId}/delete)\n    -10 The agent has to fill in a credential itself: api_key.\n');
   });
@@ -54,10 +54,16 @@ describe('example: score', () => {
       const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 } } } };
       writeFileSync(join(folder, 'openapi.json'), JSON.stringify(spec));
 
-      const { status, stdout, stderr } = run(join(folder, 'openapi.json'));
-      expect(status).toBe(0);
-      expect(stdout).toContain('The tools that need it most:');
-      expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::/m);
+      // The error of one it cannot read quotes it
+      writeFileSync(join(folder, 'broken.yaml'), `openapi: "3.0.3${evil}`);
+
+      const [scored, broken] = ['openapi.json', 'broken.yaml'].map((file) => run(join(folder, file)));
+      expect([scored.status, broken.status]).toEqual([0, 2]);
+      expect(scored.stdout).toContain('The tools that need it most:');
+      expect(broken.stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
+      for (const { stdout, stderr } of [scored, broken]) {
+        expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::/m);
+      }
     } finally {
       rmSync(folder, { recursive: true });
     }

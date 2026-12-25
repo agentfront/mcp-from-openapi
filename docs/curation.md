@@ -49,7 +49,7 @@ const generator = await OpenAPIToolGenerator.fromURL(specUrl, {
 });
 ```
 
-Overlays apply **eagerly at construction** — before dereferencing and validation — so `validate()`, `getDocument()`, `lint()`, and generation all see the same curated document (an overlay can even fix an invalid spec). Actions run in order, each matched node exactly once. `applyOverlay(document, overlay)` is exported for standalone use.
+Overlays apply **eagerly at construction** — before dereferencing and validation — so `validate()`, `getDocument()`, `lint()`, `score()`, and generation all see the same curated document (an overlay can even fix an invalid spec). Actions run in order, each matched node exactly once. `applyOverlay(document, overlay)` is exported for standalone use.
 
 **Update semantics** (per the Overlay spec): object targets deep-merge, array targets append, primitive targets are replaced. `remove: true` deletes matched nodes.
 

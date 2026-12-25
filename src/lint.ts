@@ -204,14 +204,24 @@ function measureSchema(root: unknown): SchemaShape {
 
 type SchemaRecord = Record<string, unknown>;
 
+/** How many schemas and properties may still be read. Below 0 reading ends, and what was found means nothing. Internal. */
+export interface Reads {
+  left: number;
+}
+
+export const UNLIMITED: Reads = { left: Infinity };
+
 /** `schemas` and the members of their `allOf`, `anyOf` and `oneOf`, at any depth: all that describes one value */
-function composedSchemas(schemas: unknown[]): SchemaRecord[] {
+function composedSchemas(schemas: unknown[], reads = UNLIMITED): SchemaRecord[] {
   const composed = new Set<SchemaRecord>();
   const pending = [...schemas];
-  while (pending.length > 0) {
+  while (pending.length > 0 && reads.left >= 0) {
     const schema = pending.pop();
+    reads.left--;
     if (!isSpecObject(schema) || composed.has(schema)) continue;
     composed.add(schema);
+    // A list of types is read too, and can be endless
+    if (Array.isArray(schema['type'])) reads.left -= schema['type'].length;
     for (const key of ['allOf', 'anyOf', 'oneOf']) {
       const members = schema[key];
       if (Array.isArray(members)) members.forEach((member) => pending.push(member));
@@ -235,9 +245,12 @@ function isUnboundedArray(schemas: SchemaRecord[]): boolean {
  * still a `$ref` (`lintDocument` can get a document as written) count as
  * objects: what a document gives a name to mostly is one.
  */
-function isUnboundedArrayOfObjects(schemas: SchemaRecord[]): boolean {
+function isUnboundedArrayOfObjects(schemas: SchemaRecord[], reads: Reads): boolean {
   if (!isUnboundedArray(schemas)) return false;
-  const items = composedSchemas(schemas.map((schema) => schema['items']));
+  const items = composedSchemas(
+    schemas.map((schema) => schema['items']),
+    reads,
+  );
   return hasType(items, 'object') || items.some((item) => isSpecObject(item['properties']) || isReferenceObject(item));
 }
 
@@ -249,17 +262,20 @@ const NOT_THE_DATA = new Set(['errors', 'messages', 'included']);
  * `maxItems`, or a page of one. A page is an object without an `id` in which
  * exactly one property is an array of objects without `maxItems`. An object
  * with an `id`, or with several such lists, is one thing with its parts: a pet
- * with its tags has nothing to page.
+ * with its tags has nothing to page. Shared with the score, which reads all
+ * responses of a document within one limit. Internal.
  */
-function returnsList(response: unknown): boolean {
-  const schemas = composedSchemas([response]);
+export function returnsList(response: unknown, reads = UNLIMITED): boolean {
+  const schemas = composedSchemas([response], reads);
   if (isUnboundedArray(schemas)) return true;
 
   // By name, as several members of a composition can describe one property
   const properties = new Map<string, unknown[]>();
   for (const { properties: described } of schemas) {
     if (!isSpecObject(described)) continue;
-    for (const [name, property] of Object.entries(described)) {
+    const entries = Object.entries(described);
+    reads.left -= entries.length;
+    for (const [name, property] of entries) {
       const known = properties.get(name);
       if (known) known.push(property);
       else properties.set(name, [property]);
@@ -267,7 +283,7 @@ function returnsList(response: unknown): boolean {
   }
   if (properties.has('id')) return false;
   const lists = [...properties].filter(
-    ([name, property]) => !NOT_THE_DATA.has(name) && isUnboundedArrayOfObjects(composedSchemas(property)),
+    ([name, property]) => !NOT_THE_DATA.has(name) && isUnboundedArrayOfObjects(composedSchemas(property, reads), reads),
   );
   return lists.length === 1;
 }
@@ -318,7 +334,8 @@ const LISTED_NAMES = 10;
 export function listNames(names: string[], maxLength?: number): string {
   const listed = names
     .slice(0, LISTED_NAMES)
-    .map((name) => messageText(name, maxLength))
+    // Cut again once it is escaped, which can make it six times as long
+    .map((name) => messageText(messageText(name, maxLength), maxLength))
     .join(', ');
   return names.length > LISTED_NAMES ? `${listed} and ${names.length - LISTED_NAMES} more` : listed;
 }

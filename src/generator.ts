@@ -1746,11 +1746,11 @@ export class OpenAPIToolGenerator {
    * costs and how to fix it, and `fixes` ranks them by what they gain.
    *
    * An invalid document is scored too, with at most 50, as is one with a
-   * tool whose schema is not valid JSON Schema (validation does not look
-   * into schemas). An operation that makes no tool scores 0, with the
-   * reason. Throws only what `lint()` throws for a document that cannot be
-   * read, and the `SchemaError` of `maxTotalSchemaNodes`. Records the
-   * diagnostics `generateTools` records.
+   * tool whose schema has a `$ref` to something outside it, which no client
+   * can follow. An operation that makes no tool scores 0, with the reason.
+   * Throws only what `lint()` throws for a document that cannot be read, and
+   * the `SchemaError` of `maxTotalSchemaNodes`. Records the diagnostics
+   * `generateTools` records.
    */
   async score(options: GenerateOptions = {}): Promise<ScoreReport> {
     await this.initialize(false);
@@ -2436,7 +2436,12 @@ export class OpenAPIToolGenerator {
           }
           schemaNodes.charge(tool);
           usedNames.add(tool.name);
-          operations.push({ path: pathStr, pathItem, entry, tool, ...(tool.name !== name && { takenName: name }) });
+          operations.push({
+            path: pathStr,
+            ...this.withReferencesRead(pathItem, entry),
+            tool,
+            ...(tool.name !== name && { takenName: name }),
+          });
         } catch (error: unknown) {
           if (runFailures.has(error as object)) throw error;
           /* c8 ignore next */

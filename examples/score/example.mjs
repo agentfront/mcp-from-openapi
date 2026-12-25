@@ -2,7 +2,8 @@
  * Score: can an agent use this API?
  *
  * Prints how well an agent can use the tools of a spec, what to fix first and
- * which tools need it most. Give a minimum to exit with 1 below it, in CI:
+ * which tools need it most. Give a minimum to exit with 1 below it, in CI (2
+ * is for a spec it cannot read):
  *
  *   node example.mjs ./openapi.yaml
  *   node example.mjs https://petstore3.swagger.io/api/v3/openapi.json 80
@@ -16,12 +17,15 @@ if (source === undefined || !/^(100|\d{1,2})$/.test(minimum)) {
   process.exit(2);
 }
 
-const generator = /^https?:\/\//.test(source)
-  ? await OpenAPIToolGenerator.fromURL(source)
-  : await OpenAPIToolGenerator.fromFile(source);
-
-// Pass the options you generate with: they change the tools, and so the score
-const report = await generator.score();
+const load = /^https?:\/\//.test(source) ? 'fromURL' : 'fromFile';
+const report = await OpenAPIToolGenerator[load](source)
+  // Pass the options you generate with: they change the tools, and so the score
+  .then((generator) => generator.score())
+  .catch((error) => {
+    // Not the error itself: its cause quotes the spec as it is, with what a terminal or a CI log obeys
+    console.error(error.message);
+    process.exit(2);
+  });
 
 const { score, grade, toolCount, tokens, categories, issues, fixes, tools } = report;
 console.log(`${score} of 100, grade ${grade}: ${toolCount} tool(s), about ${tokens} tokens`);

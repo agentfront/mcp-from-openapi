@@ -2,7 +2,7 @@
  * Tests for the agent-readiness lint
  */
 
-import { lintDocument } from '../lint';
+import { lintDocument, returnsList } from '../lint';
 import { OpenAPIToolGenerator } from '../generator';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -1094,5 +1094,28 @@ describe('unpaginated-list is about a GET that returns a list (issue #127)', () 
     const wide = object(Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`p${i}`, string])));
 
     expect(lint({ 200: json(pet), default: json(wide) }).findings.map(({ code }) => code)).toContain('wide-schema');
+  });
+});
+
+describe('returnsList within a limit, as the score reads all responses of a document', () => {
+  const order = { type: 'object', properties: { id: { type: 'string' } } };
+  const page = {
+    allOf: [{ description: 'A page of orders.' }, { type: 'object' }],
+    properties: { orders: { type: 'array', items: { anyOf: [order, order] } }, total: { type: 'integer' } },
+  };
+  const read = (left: number) => {
+    const reads = { left };
+    return { isList: returnsList(page, reads), count: left - reads.left };
+  };
+
+  it('counts each schema and each property it reads', () => {
+    // The page with its two parts, its two properties, the schema of each, and the items with their two alternatives
+    expect(read(100)).toEqual({ isList: true, count: 3 + 2 + 2 + 3 });
+  });
+
+  it('reads no schema past the limit', () => {
+    expect(read(9).isList).toBe(true);
+    // The first of the three schemas uses up the limit of 0. The two properties are counted, and their schemas not read
+    expect(read(0)).toEqual({ isList: false, count: 1 + 2 });
   });
 });

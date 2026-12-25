@@ -4,24 +4,24 @@
  * library:
  *
  * - the real MCP SDK client, which stops listing ANY tool when one output
- *   schema it is sent is not JSON Schema it can compile: the reason such a
- *   document scores at most 50;
- * - Ajv, for what is valid JSON Schema 2020-12, keyword by keyword;
+ *   schema it is sent is one it cannot compile: the reason such a document
+ *   scores at most 50;
+ * - Ajv, for what a `$ref` finds in the schema of a tool;
  * - the real descriptions, counted from the files themselves.
  *
  * Every hint is followed to the letter and has to take its issue away, and
  * `docs/score.md` is held to the score.
  */
+import { spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import Ajv, { type AnySchemaObject } from 'ajv';
-import Ajv2019 from 'ajv/dist/2019';
+import { pathToFileURL } from 'url';
+import type { AnySchemaObject } from 'ajv';
 import Ajv2020 from 'ajv/dist/2020';
 import * as yaml from 'yaml';
-import { OpenAPIToolGenerator } from '../src';
-import { SCORE_WEIGHTS } from '../src';
+import { OpenAPIToolGenerator, SCORE_WEIGHTS } from '../src';
 import type { GenerateOptions, LoadOptions, OverlayDocument, ScoreReport } from '../src';
-import { findSchemaProblems } from '../src/schema-problem';
+import { outsideReferences } from '../src/outside-references';
 import { CHECKS } from '../src/score';
 import { fixturePath, loadFixture } from './helpers/fixtures';
 import { startMcpPair } from './helpers/mcp';
@@ -42,7 +42,7 @@ paths:
           description: OK
           content:
             application/json:
-              schema: { type: array, items: { type: object, properties: { id: { type: string }, total: { type: money } } } }
+              schema: { type: array, items: { type: object, properties: { id: { type: string }, total: { $ref: ./money.yaml } } } }
     post:
       operationId: createOrder
       requestBody:
@@ -69,11 +69,14 @@ describe('story: score, fix with an overlay, score again', () => {
   const update = (target: string, value: Record<string, unknown>) => ({ target, update: value });
   const load = (...actions: OverlayDocument['actions']) =>
     OpenAPIToolGenerator.fromYAML(SHOP, {
+      secureDefaults: true,
       overlays: actions.length === 0 ? [] : [{ overlay: '1.0.0', info: { title: 'Fixes', version: '1' }, actions }],
     });
   const codes = (report: ScoreReport) => report.fixes.map(({ code }) => code);
   const order = "$.paths['/orders'].post";
-  const total = "$.paths['/orders'].get.responses['200'].content['application/json'].schema.items.properties.total";
+  const row = "$.paths['/orders'].get.responses['200'].content['application/json'].schema.items";
+  /** The schema of the other file, in its place */
+  const moved = [{ target: `${row}.properties.total`, remove: true }, update(row, { properties: { total: { type: 'number' } } })];
   const problem = { type: 'object', properties: { message: { type: 'string' } } };
   const failure = { '400': { description: 'Refused', content: { 'application/json': { schema: problem } } } };
 
@@ -83,9 +86,9 @@ describe('story: score, fix with an overlay, score again', () => {
     expect(before).toMatchObject({ score: 50, grade: 'F', valid: true, toolCount: 2 });
     expect(before.issues.map(({ code }) => code)).toEqual(['invalid-tool-schemas']);
     expect(before.tools.map(({ name, score }) => [name, score])).toEqual([['listOrders', 75], ['createOrder', 45]]);
-    await expect(listTools(broken)).rejects.toThrow('type must be JSONType');
+    await expect(listTools(broken)).rejects.toThrow("can't resolve reference ./money.yaml");
 
-    const mended = await load(update(total, { type: 'number' }));
+    const mended = await load(...moved);
     const after = await mended.score();
     expect(after.issues).toEqual([]);
     expect(after.tools.map(({ name, score }) => [name, score])).toEqual([['listOrders', 90], ['createOrder', 45]]);
@@ -93,7 +96,7 @@ describe('story: score, fix with an overlay, score again', () => {
   });
 
   it('each fix it asks for takes the issue away, up to 100', async () => {
-    const actions = [update(total, { type: 'number' })];
+    const actions = [...moved];
     const steps: Array<[string, ReturnType<typeof update>]> = [
       ['missing-description', update(order, { summary: 'Create an order for a customer.' })],
       ['untyped-body', update(`${order}.requestBody.content['application/json'].schema`, { properties: { sku: { type: 'string', description: 'What to order.' } } })],
@@ -116,8 +119,12 @@ describe('story: score, fix with an overlay, score again', () => {
   });
 });
 
-/** What spoils a good document or mends it: overlay actions, options, or both */
+/** A schema in a file of its own */
+const ID_FILE = pathToFileURL(fixturePath('supplementary/multi-file/schemas/Id.yaml')).href;
+
+/** What spoils a good document or mends it: overlay actions, options, or another document */
 interface Change {
+  document?: string;
   actions?: OverlayDocument['actions'];
   options?: GenerateOptions;
   load?: LoadOptions;
@@ -155,6 +162,23 @@ components:
     Refused: { description: Refused, content: { application/json: { schema: { type: object, properties: { message: { type: string } } } } } }
 `;
 
+/** A download, in Swagger 2.0 */
+const INVOICE = `
+swagger: '2.0'
+info: { title: Shop, version: 1.0.0 }
+host: shop.example
+schemes: [https]
+paths:
+  /orders:
+    get:
+      operationId: getInvoices
+      summary: Download the invoices of a customer.
+      produces: [application/pdf]
+      responses:
+        '200': { description: OK }
+        '400': { description: Refused, schema: { type: object, properties: { message: { type: string } } } }
+`;
+
 const GET = "$.paths['/orders'].get";
 const POST = "$.paths['/orders'].post";
 const BODY = `${POST}.requestBody.content['application/json'].schema`;
@@ -164,6 +188,7 @@ const set = (target: string, update: unknown) => ({ target, update });
 const drop = (target: string) => ({ target, remove: true });
 const does = (...actions: NonNullable<Change['actions']>): Change => ({ actions });
 const generatesWith = (options: GenerateOptions): Change => ({ options });
+const loadsWith = (load: LoadOptions): Change => ({ load });
 const named = (toolNameGenerator: (path: string, method: string) => string): Change => generatesWith({ namingStrategy: { toolNameGenerator } });
 /** `count` objects inside each other, the innermost with 60 properties */
 const deep = (count: number): object =>
@@ -174,171 +199,363 @@ const lines = { type: 'array', description: 'The lines.', items: { type: 'object
 const answer = { description: 'The order', content: { 'application/json': { schema: { type: 'object', properties: { id: { type: 'string' } } } } } };
 const refusal = { description: 'Refused', content: { 'application/json': { schema: { type: 'object', properties: { message: { type: 'string' } } } } } };
 
-/**
- * For every check, what spoils the good document, and each fix its hint names,
- * followed to the letter. The type asks for an entry when a check is added.
- */
-const HINTS: Record<keyof typeof CHECKS, Array<[spoil: Change, ...fixes: Change[]]>> = {
+/** What spoils the good document, and each fix, under the words of the hint it follows */
+type Case = [spoil: Change, fixes: Record<string, Change | Change[]>];
+
+/** What cuts off a part of the tools' schemas, and what brings it back: a depth, or a `$ref` a client target cannot write */
+const TOO_LOW: Case = [generatesWith({ maxSchemaDepth: 1 }), { 'a low maxSchemaDepth': generatesWith({ maxSchemaDepth: 10 }) }];
+const NOT_READ: Case = [
+  { ...generatesWith({ target: 'claude' }), ...loadsWith({ dereference: false }) },
+  { 'dereference: false cuts them off': loadsWith({ dereference: true }) },
+];
+/** The same for a document that is changed too */
+const cutOff = (...changes: NonNullable<Change['actions']>): Case[] =>
+  [TOO_LOW, NOT_READ].map(([spoil, fixes]) => [{ ...spoil, ...does(...changes) }, fixes]);
+
+/** What leaves a `$ref` in the schemas of tools, and what takes it out */
+const unread = (holder: string, name: string): Case[] => {
+  const becomes = (schema: object): Change => does(drop(`${holder}.${name}`), set(holder, { [name]: schema }));
+  return [
+    [
+      { ...becomes({ $ref: '#/components/schemas/Sku' }), ...loadsWith({ dereference: false }) },
+      { 'Generate with dereference: true': loadsWith({ dereference: true }) },
+    ],
+    [
+      { ...becomes({ $ref: ID_FILE }), ...loadsWith({ secureDefaults: true }) },
+      {
+        'let the generator read it (refResolution)': loadsWith({ refResolution: { allowedProtocols: ['file'] } }),
+        'move that schema into the document': becomes({ type: 'string', description: 'What to order.' }),
+      },
+    ],
+  ];
+};
+
+const SHOWN = 'in the text it shows: the summary';
+/** For every check, one case or more. The type asks for an entry when a check is added. */
+const HINTS: Record<keyof typeof CHECKS, Case[]> = {
   'invalid-document': [
-    [does(set(POST, { parameters: [{ name: 'shop', in: 'nowhere' }] })), does(drop(`${POST}.parameters`))],
+    [
+      does(set(POST, { parameters: [{ name: 'shop', in: 'nowhere' }] })),
+      { 'Fix every error generateTools() throws': does(drop(`${POST}.parameters`)) },
+    ],
+    // validate() reads no `$ref` of this one, and calls it valid
+    [
+      does(set('$.components', { parameters: { Shop: { in: 'query' } } }), set(POST, { parameters: [{ $ref: '#/components/parameters/Shop' }] })),
+      { 'Fix every error generateTools() throws': does(set('$.components.parameters.Shop', { name: 'shop', description: 'Which shop.', schema: { type: 'string' } })) },
+    ],
   ],
-  'invalid-tool-schemas': [[does(set(SKU, { type: 'text' })), does(set(SKU, { type: 'string' }))]],
+  'invalid-tool-schemas': unread('$.components.schemas.Order.properties', 'total').map(([spoil, fixes]) => [
+    spoil,
+    { 'Fix the invalid-input-schema and invalid-output-schema issues of the tools': Object.values(fixes).flat() },
+  ]),
   'no-operations': [
-    [does(set('$.paths.*.*', { deprecated: true })), generatesWith({ includeDeprecated: true }), does(set('$.paths', { '/shops': { get: { responses: { '200': answer } } } }))],
+    [
+      does(set('$.paths.*.*', { deprecated: true })),
+      {
+        'Add operations under paths': does(set('$.paths', { '/shops': { get: { responses: { '200': answer } } } })),
+        'select more of them: deprecated ones are left out by default': generatesWith({ includeDeprecated: true }),
+      },
+    ],
   ],
   'large-tool-set': [
     [
       does(set('$.paths', Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`/shops/${i}`, { get: { tags: ['shops'], responses: { '200': answer } } }])))),
-      generatesWith({ includeTags: ['orders', 'checkout'] }),
-      generatesWith({ includePaths: ['/orders'] }),
-      generatesWith({ includeMethods: ['post'] }),
+      {
+        'select them by tag': generatesWith({ includeTags: ['orders', 'checkout'] }),
+        'path or method': [generatesWith({ includePaths: ['/orders'] }), generatesWith({ includeMethods: ['post'] })],
+      },
     ],
   ],
   'no-tool': [
     [
       does(set(POST, { security: [{ key: [] }] }), set('$.components', { securitySchemes: {} })),
-      does(set('$.components.securitySchemes', { key: { type: 'http', scheme: 'bearer' } })),
+      { 'Fix what the message names': does(set('$.components.securitySchemes', { key: { type: 'http', scheme: 'bearer' } })) },
     ],
     [
       { ...does(set('$.paths', { '/shops': { $ref: './shops.yaml' } })), load: { secureDefaults: true } },
-      does(drop("$.paths['/shops']"), set('$.paths', { '/shops': { get: { operationId: 'listShops', responses: { '200': answer } } } })),
+      { 'Fix what the message names': does(drop("$.paths['/shops']"), set('$.paths', { '/shops': { get: { operationId: 'listShops', responses: { '200': answer } } } })) },
     ],
   ],
-  'missing-description': [[does(drop(`${POST}.summary`)), does(set(POST, { summary: 'Create an order for a customer.' }))]],
+  'missing-description': [
+    [does(drop(`${POST}.summary`)), { 'Add a summary that says what the operation does': does(set(POST, { summary: 'Create an order for a customer.' })) }],
+  ],
   'vague-description': [
     [
       does(set(POST, { summary: 'Create order', description: 'Use it once the customer has paid.' })),
-      does(set(POST, { summary: 'Create an order once the customer has paid.' })),
-      generatesWith({ descriptionStrategy: 'combined' }),
+      {
+        [`Say when to use the tool ${SHOWN}`]: does(set(POST, { summary: 'Create an order once the customer has paid.' })),
+        "descriptionStrategy 'combined' shows the spec's description too": generatesWith({ descriptionStrategy: 'combined' }),
+      },
+    ],
+    [
+      does(set(POST, { 'x-mcp': { description: 'Create order' } })),
+      { 'x-mcp': does(set(POST, { 'x-mcp': { description: 'Create an order once the customer has paid.' } })) },
+    ],
+    [
+      { ...does(set(POST, { description: 'Create order' })), ...generatesWith({ descriptionStrategy: 'descriptionOnly' }) },
+      {
+        'unless x-mcp or descriptionStrategy picks another text': does(set(POST, { description: 'Create an order once the customer has paid.' })),
+        "descriptionStrategy 'combined' shows the spec's description too": generatesWith({ descriptionStrategy: 'combined' }),
+      },
     ],
   ],
   'shared-description': [
-    [does(set('$.paths.*.*', { summary: 'Work with the orders of a customer.' })), does(set(POST, { summary: 'Create an order for a customer.' }))],
+    [
+      does(set('$.paths.*.*', { summary: 'Work with the orders of a customer.' })),
+      { [`Say what sets the tool apart from the others ${SHOWN}`]: does(set(POST, { summary: 'Create an order for a customer.' })) },
+    ],
+    [
+      does(set('$.paths.*.*', { 'x-mcp': { description: 'Work with the orders of a customer.' } })),
+      { 'x-mcp': does(set(POST, { 'x-mcp': { description: 'Create an order for a customer.' } })) },
+    ],
   ],
-  'missing-operation-id': [[does(drop(`${POST}.operationId`)), does(set(POST, { operationId: 'createOrder' }))]],
+  'missing-operation-id': [[does(drop(`${POST}.operationId`)), { 'Add a short operationId': does(set(POST, { operationId: 'createOrder' })) }]],
+  'hashed-name': [
+    [
+      does(set(POST, { operationId: '注文' })),
+      {
+        'Write the operationId': does(set(POST, { operationId: 'createOrder' })),
+        'with letters (A to Z) or digits': does(set(POST, { operationId: '注文2' })),
+      },
+    ],
+    [does(set(POST, { 'x-mcp': { name: '注文' } })), { 'the name x-mcp sets': does(set(POST, { 'x-mcp': { name: 'order注文' } })) }],
+  ],
   'duplicate-name': [
-    [does(set(GET, { operationId: 'createOrder' })), does(set(GET, { operationId: 'listOrders' }))],
-    [does(set(GET, { operationId: 'order/new' }), set(POST, { operationId: 'order new' })), does(set(GET, { operationId: 'order/list' }))],
-    [does(set('$.paths.*.*', { 'x-mcp': { name: 'order' } })), does(set(GET, { 'x-mcp': { name: 'orders' } }))],
-    [named(() => 'order'), named((_, method) => `${method}_order`)],
+    [does(set(GET, { operationId: 'createOrder' })), { 'Give each operation an operationId that differs from the others': does(set(GET, { operationId: 'listOrders' })) }],
+    [
+      does(set(GET, { operationId: 'order/new' }), set(POST, { operationId: 'order new' })),
+      { 'in its letters (A to Z) or digits': does(set(GET, { operationId: 'order/list' })) },
+    ],
+    [does(set('$.paths.*.*', { 'x-mcp': { name: 'order' } })), { 'its own name where x-mcp': does(set(GET, { 'x-mcp': { name: 'orders' } })) }],
+    [named(() => 'order'), { 'or a toolNameGenerator sets it': named((_, method) => `${method}_order`) }],
   ],
   'cut-name': [
     [
       does(set(POST, { operationId: `createOrder${'ForACustomer'.repeat(5)}` })),
-      does(set(POST, { operationId: 'createOrder' })),
-      generatesWith({ maxToolNameLength: 100 }),
+      {
+        'Shorten what the message names': does(set(POST, { operationId: 'createOrder' })),
+        'raise maxToolNameLength': generatesWith({ maxToolNameLength: 100 }),
+      },
     ],
   ],
   'unsafe-get': [
     [
       does(set(GET, { summary: 'Cancel the orders of a customer.' })),
-      does(set(GET, { 'x-mcp': { annotations: { readOnlyHint: false } } })),
-      does(set(GET, { summary: 'List the orders a customer can cancel.' })),
-      does(drop(GET), set('$.paths', { '/orders/cancel': { post: { operationId: 'cancelOrders', summary: 'Cancel the orders of a customer.', responses: { '204': { description: 'Cancelled' }, '400': refusal } } } })),
+      {
+        'declare it as POST': does(drop(GET), set('$.paths', { '/orders/cancel': { post: { operationId: 'cancelOrders', summary: 'Cancel the orders of a customer.', responses: { '204': { description: 'Cancelled' }, '400': refusal } } } })),
+        'set readOnlyHint to false in the annotations of x-mcp': does(set(GET, { 'x-mcp': { annotations: { readOnlyHint: false } } })),
+        'start the text the tool shows with what it returns: the summary': does(set(GET, { summary: 'List the orders a customer can cancel.' })),
+      },
     ],
   ],
-  'invalid-input-schema': [[does(set(SKU, { type: 'text' })), does(set(SKU, { type: 'string' }))]],
+  'invalid-input-schema': unread(`${BODY}.properties`, 'sku'),
   'credential-input': [
     [
       does(set(GET, { parameters: [{ name: 'X-API-Key', in: 'header', schema: { type: 'string' } }] })),
-      does(
-        set('$.components', { securitySchemes: { key: { type: 'apiKey', in: 'header', name: 'X-API-Key' } } }),
-        set(GET, { security: [{ key: [] }] }),
-        drop(`${GET}.parameters[?(@.name=='X-API-Key')]`),
-      ),
+      {
+        'Declare it as a security scheme and remove the parameter': does(
+          set('$.components', { securitySchemes: { key: { type: 'apiKey', in: 'header', name: 'X-API-Key' } } }),
+          set(GET, { security: [{ key: [] }] }),
+          drop(`${GET}.parameters[?(@.name=='X-API-Key')]`),
+        ),
+      },
     ],
   ],
   'untyped-body': [
+    ...cutOff(drop(`${BODY}.properties`), set(BODY, { anyOf: [{ $ref: '#/components/schemas/Order' }] })),
     [
       does(drop(`${BODY}.properties`)),
-      does(set(BODY, { properties: { sku: { type: 'string', description: 'What to order.' } } })),
-      does(set(BODY, { additionalProperties: { type: 'string' } })),
-      does(drop(`${POST}.requestBody`)),
+      {
+        'List the properties of the body in its schema': does(set(BODY, { properties: { sku: { type: 'string', description: 'What to order.' } } })),
+        'say what its additionalProperties take if it is a map': [
+          does(set(BODY, { additionalProperties: { type: 'string' } })),
+          does(set(BODY, { additionalProperties: { type: 'object', properties: { count: { type: 'integer' } } } })),
+        ],
+        'say "any value" in the description of the requestBody': does(set(`${POST}.requestBody`, { description: 'Any value the shop can store.' })),
+        'Remove requestBody if the operation takes none': does(drop(`${POST}.requestBody`)),
+      },
     ],
     [
-      does(drop(`${BODY}.properties`), set(BODY, { additionalProperties: false })),
-      does(set(BODY, { properties: { sku: { type: 'string', description: 'What to order.' } } })),
-      does(drop(`${POST}.requestBody`)),
+      does(drop(`${BODY}.properties`), set(BODY, { additionalProperties: false }), set(`${POST}.requestBody`, { required: true })),
+      {
+        'List the properties of the body in its schema': does(set(BODY, { properties: { sku: { type: 'string', description: 'What to order.' } } })),
+        'Remove requestBody if the operation takes none': does(drop(`${POST}.requestBody`)),
+      },
     ],
   ],
   'untyped-inputs': [
-    [does(drop(`${SKU}.type`)), does(set(SKU, { type: 'string' }))],
-    [does(set(SKU, { type: 'array' })), does(set(SKU, { items: { type: 'string' } }))],
+    ...cutOff(drop(SKU), set(BODY, { properties: { sku: { $ref: '#/components/schemas/Order', description: 'What to order.' } } })),
+    [
+      does(drop(`${SKU}.type`)),
+      {
+        'Give each parameter and body property a type': does(set(SKU, { type: 'string' })),
+        'Where any value is right, say "any value" in the description': does(set(SKU, { description: 'What to order, any value.' })),
+      },
+    ],
+    [does(set(SKU, { type: 'int' })), { 'a type of JSON Schema (integer, not int)': does(set(SKU, { type: 'integer' })) }],
+    [does(set(SKU, { type: 'array' })), { 'a list its items': does(set(SKU, { items: { type: 'string' } })) }],
     [
       does(set(SKU, { type: 'object' })),
-      does(set(SKU, { properties: { code: { type: 'string' } } })),
-      does(set(SKU, { additionalProperties: { type: 'string' } })),
+      {
+        'an object its properties': does(set(SKU, { properties: { code: { type: 'string' } } })),
+        'a map what its additionalProperties take': does(set(SKU, { additionalProperties: { type: 'string' } })),
+      },
+    ],
+    [
+      does(set(SKU, { type: 'object', additionalProperties: { type: 'object' } })),
+      { 'a map what its additionalProperties take': does(set(SKU, { additionalProperties: { properties: { code: { type: 'string' } } } })) },
+    ],
+    // The tool leaves out what the server sets, and then asks for an object of nothing
+    [
+      does(set(BODY, { properties: { times: { type: 'object', description: 'When it was made.', properties: { created: { type: 'string', readOnly: true } } } } })),
+      { 'Mark a property readOnly when everything in it is': does(set(`${BODY}.properties.times`, { readOnly: true })) },
     ],
   ],
   'undescribed-inputs': [
-    [does(drop(`${SKU}.description`)), does(set(SKU, { description: 'What to order.' }))],
-    [does(drop(`${GET}.parameters[0].description`)), does(set(`${GET}.parameters[0]`, { description: 'How many orders to return.' }))],
-    [does(drop(BODY), set(`${POST}.requestBody.content['application/json']`, { schema: lines }), drop(`${BODY}.description`)), does(set(BODY, { description: 'The lines.' }))],
-    // The description next to the $ref does not count in 3.0, that of the schema does
+    [does(drop(`${SKU}.description`)), { 'each property of the body': does(set(SKU, { description: 'What to order.' })) }],
     [
-      does(drop(SKU), set(BODY, { properties: { sku: { $ref: '#/components/schemas/Sku', description: 'What to order.' } } })),
-      does(set('$.components.schemas.Sku', { description: 'What to order.' })),
+      does(drop(`${GET}.parameters[0].description`)),
+      { 'Describe each parameter': does(set(`${GET}.parameters[0]`, { description: 'How many orders to return.' })) },
     ],
     [
-      does(drop(SKU), set(BODY, { properties: { sku: { allOf: [{ $ref: '#/components/schemas/Sku' }] } } })),
-      does(set('$.components.schemas.Sku', { description: 'What to order.' })),
-      does(set(SKU, { description: 'What to order.' })),
+      does(drop(BODY), set(`${POST}.requestBody.content['application/json']`, { schema: lines }), drop(`${BODY}.description`)),
+      { 'a body that is a list, a text or a file, in its requestBody': does(set(`${POST}.requestBody`, { description: 'The lines.' })) },
     ],
     [
       does(drop(`${POST}.requestBody.content['application/json']`), set(`${POST}.requestBody`, { content: { 'image/png': {} } })),
-      does(set(`${POST}.requestBody.content['image/png']`, { schema: { description: 'A photo of what to order.' } })),
+      { 'a body that is a list, a text or a file, in its requestBody': does(set(`${POST}.requestBody`, { description: 'A photo of what to order.' })) },
+    ],
+    // The description next to the $ref does not count in any version, that of the schema does
+    ...['3.0.3', '3.1.0', '3.2.0'].map((openapi): Case => [
+      does(set('$', { openapi }), drop(SKU), set(BODY, { properties: { sku: { $ref: '#/components/schemas/Sku', description: 'What to order.' } } })),
+      {
+        'each property of the body': does(set('$.components.schemas.Sku', { description: 'What to order.' })),
+        'A description next to a $ref is not read: put the $ref in an allOf': does(drop(`${SKU}['$ref']`), set(SKU, { allOf: [{ $ref: '#/components/schemas/Sku' }] })),
+      },
+    ]),
+    [
+      does(drop(SKU), set(BODY, { properties: { sku: { allOf: [{ $ref: '#/components/schemas/Sku' }] } } })),
+      { 'each property of the body': ['$.components.schemas.Sku', SKU].map((place) => does(set(place, { description: 'What to order.' }))) },
     ],
   ],
   'missing-request-example': [
     [
       does(set(BODY, { properties: { lines } })),
-      does(set(`${BODY}.properties.lines`, { example: [{ count: 1 }] })),
-      { ...does(set(`${POST}.requestBody.content['application/json']`, { example: { sku: 'a', lines: [{ count: 1 }] } })), ...generatesWith({ includeExamples: true }) },
+      {
+        'Add an example to the schema of the body': [
+          does(set(BODY, { example: { sku: 'a', lines: [{ count: 1 }] } })),
+          does(set(`${BODY}.properties.lines`, { example: [{ count: 1 }] })),
+        ],
+        'or to its media type and generate with includeExamples': {
+          ...does(set(`${POST}.requestBody.content['application/json']`, { example: { sku: 'a', lines: [{ count: 1 }] } })),
+          ...generatesWith({ includeExamples: true }),
+        },
+      },
+    ],
+    [
+      { ...does(set(BODY, { properties: { lines }, example: { sku: 'a', lines: [{ count: 1 }] } })), ...generatesWith({ stripExamples: true }) },
+      { 'stripExamples removes both': generatesWith({ stripExamples: false }) },
     ],
   ],
-  'invalid-output-schema': [
-    [does(set('$.components.schemas.Order.properties.total', { type: 'money' })), does(set('$.components.schemas.Order.properties.total', { type: 'number' }))],
-  ],
+  'invalid-output-schema': unread('$.components.schemas.Order.properties', 'total'),
   'missing-success-response': [
-    [does(drop(`${POST}.responses['201']`)), does(set(`${POST}.responses`, { '201': answer })), does(set(`${POST}.responses`, { '204': { description: 'Created' } }))],
+    [
+      does(drop(`${POST}.responses['201']`)),
+      {
+        'Declare the success response with its schema': does(set(`${POST}.responses`, { '201': answer })),
+        'or 204 if it returns nothing': does(set(`${POST}.responses`, { '204': { description: 'Created' } })),
+      },
+    ],
   ],
   'missing-response-schema': [
+    TOO_LOW,
+    NOT_READ,
     [
       does(drop(`${POST}.responses['201'].content`)),
-      does(set(`${POST}.responses['201']`, answer)),
-      does(set(`${POST}.responses['201']`, { content: {} })),
-      does(drop(`${POST}.responses['201']`), set(`${POST}.responses`, { '204': { description: 'Created' } })),
+      {
+        'Give the response a schema that lists its properties': does(set(`${POST}.responses['201']`, answer)),
+        'If it returns nothing, declare 204': does(drop(`${POST}.responses['201']`), set(`${POST}.responses`, { '204': { description: 'Created' } })),
+      },
     ],
-    [does(drop(`${GET}.responses['200'].content`)), does(set(`${GET}.responses['200']`, answer))],
-    [generatesWith({ maxSchemaDepth: 1 }), generatesWith({ maxSchemaDepth: 10 })],
+    [
+      does(drop(`${GET}.responses['200'].content`)),
+      {
+        'Give the response a schema that lists its properties': does(set(`${GET}.responses['200']`, answer)),
+        'A file needs only its media type (application/pdf)': does(set(`${GET}.responses['200']`, { content: { 'application/pdf': {} } })),
+      },
+    ],
+    [
+      does(drop(`${POST}.responses['201'].content`), set(`${POST}.responses['201']`, { content: { 'application/json': {}, 'application/xml': answer.content['application/json'] } })),
+      { 'in the media type the tool shows: application/json, if it has that': does(set(`${POST}.responses['201']`, answer)) },
+    ],
+    [{ document: INVOICE }, { 'and in Swagger 2.0 also schema: { type: file }': does(set(`${GET}.responses['200']`, { schema: { type: 'file' } })) }],
   ],
   'missing-error-response': [
-    [does(drop(`${POST}.responses['400']`)), does(set(`${POST}.responses`, { '409': refusal })), does(set(`${POST}.responses`, { default: refusal }))],
+    [
+      does(drop(`${POST}.responses['400']`)),
+      {
+        'Declare the 4xx responses a caller can act on': does(set(`${POST}.responses`, { '409': refusal })),
+        'or a default response, with a schema': does(set(`${POST}.responses`, { default: refusal })),
+      },
+    ],
   ],
-  'missing-error-schema': [[does(drop('$.components.responses.Refused.content')), does(set('$.components.responses.Refused', refusal))]],
+  'missing-error-schema': [
+    TOO_LOW,
+    [
+      does(drop('$.components.responses.Refused.content')),
+      { 'Write one error schema that lists its properties': does(set('$.components.responses.Refused', refusal)) },
+    ],
+    [
+      { ...NOT_READ[0], ...does(set(`${POST}.responses`, { '400': { content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } } } }), drop(`${POST}.responses['400']['$ref']`)) },
+      NOT_READ[1],
+    ],
+  ],
   'unpaginated-list': [
     [
       does(drop(`${GET}.parameters`)),
-      ...['limit', 'page', 'cursor'].map((name) => does(set(GET, { parameters: [{ name, in: 'query', description: 'Which orders.', schema: { type: 'string' } }] }))),
-      does(set(LIST, { maxItems: 100 })),
+      {
+        'Add a limit, page or cursor parameter': ['limit', 'page', 'cursor'].map((name) =>
+          does(set(GET, { parameters: [{ name, in: 'query', description: 'Which orders.', schema: { type: 'string' } }] })),
+        ),
+        'or maxItems when the list is always short': does(set(LIST, { maxItems: 100 })),
+      },
     ],
   ],
   'heavy-tool': [
-    [does(set(SKU, { description: 'What to order. '.repeat(400) })), does(set(SKU, { description: 'What to order.' })), generatesWith({ maxDescriptionLength: 100 })],
-    [does(set(BODY, { properties: { part: deep(3) } })), generatesWith({ maxSchemaDepth: 3 }), generatesWith({ maxProperties: 3 })],
+    [
+      does(set(SKU, { description: 'What to order. '.repeat(400) })),
+      {
+        'Shorten what the message names': does(set(SKU, { description: 'What to order.' })),
+        'maxDescriptionLength help with many properties and long descriptions': generatesWith({ maxDescriptionLength: 100 }),
+      },
+    ],
+    [
+      does(set(BODY, { properties: { part: deep(3) } })),
+      {
+        'generate with a lower maxSchemaDepth': generatesWith({ maxSchemaDepth: 3 }),
+        'maxProperties and maxDescriptionLength help with many properties': generatesWith({ maxProperties: 3 }),
+      },
+    ],
   ],
   'heavy-output-schema': [
-    [does(set('$.components.schemas.Order.properties', { part: deep(3) })), generatesWith({ maxSchemaDepth: 3 }), generatesWith({ maxProperties: 5 })],
-    [does(set('$.components.schemas.Order', { description: 'An order. '.repeat(30000) })), generatesWith({ maxDescriptionLength: 100 })],
+    [
+      does(set('$.components.schemas.Order.properties', { part: deep(3) })),
+      { 'Generate with a lower maxSchemaDepth': generatesWith({ maxSchemaDepth: 3 }), 'or with maxProperties': generatesWith({ maxProperties: 5 }) },
+    ],
+    [
+      does(set('$.components.schemas.Order', { description: 'An order. '.repeat(30000) })),
+      { 'or maxDescriptionLength': generatesWith({ maxDescriptionLength: 100 }) },
+    ],
   ],
 };
 
 const scoreWith = async (...changes: Change[]): Promise<ScoreReport> => {
   const actions = changes.flatMap((change) => change.actions ?? []);
   const overlays = actions.length === 0 ? [] : [{ overlay: '1.0.0', info: { title: 'Changes', version: '1' }, actions }];
+  const { document = GOOD } = changes.find((change) => change.document !== undefined) ?? {};
   const load = Object.assign({ overlays }, ...changes.map((change) => change.load)) as LoadOptions;
   const options = Object.assign({}, ...changes.map((change) => change.options)) as GenerateOptions;
-  return (await OpenAPIToolGenerator.fromYAML(GOOD, load)).score(options);
+  return (await OpenAPIToolGenerator.fromYAML(document, load)).score(options);
 };
 
 describe('story: every hint takes its issue away when it is followed to the letter', () => {
@@ -349,10 +566,17 @@ describe('story: every hint takes its issue away when it is followed to the lett
   });
 
   it.each(Object.entries(HINTS))('%s', async (code, cases) => {
-    for (const [spoil, ...fixes] of cases) {
+    // Every fix is one the hint names, and every sentence of the hint has one
+    const { hint } = CHECKS[code as keyof typeof CHECKS];
+    const followed = cases.flatMap(([, fixes]) => Object.keys(fixes));
+    expect(followed.filter((words) => !hint.includes(words))).toEqual([]);
+    const sentences = hint.split(/(?<=\.) (?=[A-Z])/);
+    expect(sentences.filter((sentence) => !followed.some((words) => sentence.includes(words)))).toEqual([]);
+
+    for (const [spoil, fixes] of cases) {
       const before = await scoreWith(spoil);
       expect(codes(before)).toContain(code);
-      for (const fix of fixes) {
+      for (const fix of Object.values(fixes).flat()) {
         const after = await scoreWith(spoil, fix);
         expect(codes(after)).not.toContain(code);
         expect(after.score).toBeGreaterThanOrEqual(before.score);
@@ -361,13 +585,39 @@ describe('story: every hint takes its issue away when it is followed to the lett
   });
 });
 
-describe('story: the official client and the schema check agree on what is broken', () => {
-  const options = { strict: false, logger: false, validateFormats: false } as const;
-  const [ajv2020, ajv2019, ajv7] = [new Ajv2020(options), new Ajv2019(options), new Ajv(options)];
-  /** An empty enum, a pattern it cannot compile and a repeated name pass the meta-schema, so it has to compile too */
-  const isValid = (schema: AnySchemaObject, ajv: Ajv = ajv2020): boolean => {
+describe('story: the score needs little more memory than the tools it reads', () => {
+  const uses = (name: string) => ({ anyOf: Array.from({ length: 60 }, () => ({ $ref: `#/components/schemas/${name}` })) });
+  const levels = (count: number, last: object): object => (count === 0 ? last : { anyOf: [levels(count - 1, last)] });
+  const text = `${'.'.repeat(200)}${'x'.repeat(5000)}`;
+  const fields = { a: { type: 'string' }, b: { type: 'string' } };
+
+  // A note joined to a long text takes no room, until something reads the whole and so writes it out: here for 0.5 GB
+  it.each<[string, GenerateOptions, object]>([
+    ['leaves out properties', { maxProperties: 1 }, uses('Some')],
+    ['cuts off what is too deep', { maxSchemaDepth: 10 }, levels(6, uses('Some'))],
+  ])('when a note says 90,000 times that the tool %s', (_, options, schema) => {
+    const operation = { parameters: [{ name: 'q', in: 'query', schema }], responses: { '200': answer } };
+    const document = {
+      openapi: '3.0.3',
+      info: { title: 'Shop', version: '1.0.0' },
+      paths: Object.fromEntries(Array.from({ length: 25 }, (_entry, i) => [`/p${i}`, { get: operation }])),
+      components: { schemas: { One: { type: 'object', description: text, properties: fields }, Some: uses('One') } },
+    };
+    const script = `
+      const { OpenAPIToolGenerator } = require(${JSON.stringify(join(__dirname, '..', 'dist'))});
+      OpenAPIToolGenerator.fromJSON(${JSON.stringify(document)})
+        .then((generator) => generator.score(${JSON.stringify(options)}))
+        .then(({ toolCount, tokens }) => console.log(toolCount, tokens > 1e8));`;
+    const { stdout } = spawnSync(process.execPath, ['--max-old-space-size=150', '-e', script], { encoding: 'utf8' });
+    expect(stdout).toBe('25 true\n');
+  });
+});
+
+describe('story: the score and Ajv agree on which tools a client can use', () => {
+  const ajv = new Ajv2020({ strict: false, logger: false, validateFormats: false });
+  const isUsable = (schema: AnySchemaObject | undefined): boolean => {
     try {
-      ajv.compile(schema);
+      if (schema !== undefined) ajv.compile(schema);
       return true;
     } catch {
       return false;
@@ -376,54 +626,16 @@ describe('story: the official client and the schema check agree on what is broke
     }
   };
 
-  it.each<[string, Record<string, unknown>]>([
-    ['type: int', { type: 'int' }],
-    ['required: true', { type: 'string', required: true }],
-    ['a pattern of another language', { type: 'string', pattern: '(?i)a' }],
-    ['a pattern without the u flag', { type: 'string', pattern: '^\\d\\-\\d$' }],
-    ['a number as text', { type: 'string', minLength: '1' }],
-    ['no value to choose', { enum: [] }],
-    ['a reference to another file', { $ref: './pet.yaml' }],
-  ])('%s', async (_, schema) => {
-    const [tool] = await (await OpenAPIToolGenerator.fromYAML(SHOP)).generateTools();
-    const outputSchema = { type: 'object' as const, properties: { field: schema } };
-    const { client, shutdown } = await startMcpPair([{ ...tool, outputSchema }], async () => ({ content: [] }));
-    await expect(client.listTools()).rejects.toThrow();
-    await shutdown();
-    expect(findSchemaProblems(outputSchema)).toHaveLength(1);
-  });
-
-  it('agrees with Ajv on every keyword of JSON Schema 2020-12, whatever its value', () => {
-    // prettier-ignore
-    const keywords = ['type', 'dependencies', 'enum', 'const', 'multipleOf', 'maximum', 'exclusiveMaximum', 'minimum', 'exclusiveMinimum', 'maxLength', 'minLength', 'pattern', 'maxItems', 'minItems', 'uniqueItems', 'maxContains', 'minContains', 'maxProperties', 'minProperties', 'required', 'dependentRequired', 'title', 'description', 'default', 'deprecated', 'readOnly', 'writeOnly', 'examples', 'format', 'contentEncoding', 'contentMediaType', 'contentSchema', 'prefixItems', 'items', 'contains', 'additionalProperties', 'properties', 'patternProperties', 'dependentSchemas', 'propertyNames', 'if', 'then', 'else', 'allOf', 'anyOf', 'oneOf', 'not', 'unevaluatedItems', 'unevaluatedProperties', '$defs', 'definitions', '$id', '$anchor', '$dynamicAnchor', '$dynamicRef', '$comment', 'id'];
-    // prettier-ignore
-    const values = [null, true, false, 0, 1, -1, 1.5, '', 'a', 'string', 'int', '1', '(', '(?i)a', '\\-', [], ['a'], ['a', 'a'], ['string'], ['string', 'null'], ['string', 'string'], ['string', null], [1], [{}], [true], [{ type: 'int' }], [{}, 'a'], {}, { a: {} }, { a: true }, { a: 1 }, { a: ['b'] }, { a: ['b', 'b'] }, { a: { type: 'int' } }, { type: 'string' }, { type: 'int' }, { type: ['string', 'int'] }, { required: true }, { properties: { a: { required: true } } }, 'a#b', 'a#', '#a', { '^x\\-': {} }];
-
-    const schemas = keywords.flatMap((keyword) => values.map((value) => ({ [keyword]: value })));
-    expect(schemas.filter((schema) => isValid(schema) !== (findSchemaProblems(schema).length === 0))).toEqual([]);
-  });
-
-  it.each([
-    ['http://json-schema.org/draft-07/schema#', ajv7],
-    ['https://json-schema.org/draft/2019-09/schema', ajv2019],
-  ])('agrees with Ajv on what is different in %s', ($schema, ajv) => {
-    // An empty list in items is left out: the meta-schema of these dialects refuses it, clients do not
-    // prettier-ignore
-    const values = [null, true, 5, 'a', 'a#', '#a', 'a#b', ['a'], ['a', 'a'], [{}], [true], [{ type: 'int' }], [{}, 'a'], {}, { a: 1 }, { a: ['b'] }, { a: ['b', 'b'] }, { a: { type: 'int' } }, { type: 'int' }];
-    const schemas = ['items', 'additionalItems', 'dependencies', '$id'].flatMap((keyword) =>
-      values.map((value) => ({ $schema, properties: { a: { [keyword]: value } } })),
-    );
-    expect(schemas.filter((schema) => isValid(schema, ajv) !== (findSchemaProblems(schema).length === 0))).toEqual([]);
-    expect(schemas.filter((schema) => isValid(schema, ajv))).not.toHaveLength(0);
-  });
-
-  it('agrees with Ajv on what a $ref finds', () => {
+  it('on what a $ref finds', () => {
     const size = { $anchor: 'size', type: 'string' };
     const pet = { $id: 'https://shop.example/pet', $defs: { size }, properties: { size: { $ref: '#/$defs/size' }, again: { $ref: '#size' } } };
-    const cases: Array<[isValid: boolean, $ref: string, more?: object]> = [
+    const cases: Array<[isUsable: boolean, $ref: string, more?: object]> = [
       [true, '#'],
       [true, '#/$defs/pet'],
       [true, '#/$defs/pet/$defs/size'],
+      [true, '#/%24defs/pet'],
+      [true, '#/$defs/a~1b', { $defs: { 'a/b': size } }],
+      [true, '#/$defs/a%2Fb', { $defs: { 'a/b': size } }],
       [true, 'https://shop.example/pet'],
       [true, 'https://shop.example/pet#'],
       [true, 'https://shop.example/pet#size'],
@@ -434,55 +646,60 @@ describe('story: the official client and the schema check agree on what is broke
       [false, '#/default', { default: null }],
       [false, '#size'],
       [false, '#/$defs/size'],
+      [false, '#/$defs%2Fpet'],
+      [false, '#/$defs/pet/$defs/size/type/nothing'],
       [false, 'pet#size'],
       [false, 'https://shop.example/pet#nothing'],
       [false, 'https://shop.example/pet#/$defs/nothing'],
       [false, 'https://shop.example/order'],
     ];
-    for (const [valid, $ref, more] of cases) {
-      const schema = { ...more, properties: { a: { $ref } }, $defs: { pet } };
-      expect([schema, isValid(schema), findSchemaProblems(schema).length === 0]).toEqual([schema, valid, valid]);
+    for (const [usable, $ref, more] of cases) {
+      const schema: AnySchemaObject = { $defs: { pet }, ...more, properties: { a: { $ref } } };
+      expect([schema, isUsable(schema), outsideReferences(schema)]).toEqual([schema, usable, usable ? [] : [$ref]]);
     }
   });
 
-  it('agrees with Ajv on a name two schemas have', () => {
-    const [named, anchored, dynamic] = [{ $id: 'x' }, { $anchor: 'x' }, { $dynamicAnchor: 'x' }];
-    const inside = (uri: string) => ({ $id: uri, properties: { p: named, q: anchored } });
-    const schemas: Array<[isValid: boolean, schema: object]> = [
-      [false, { properties: { a: named, b: named } }],
-      [false, { properties: { a: named, b: { $id: 'x#' } } }],
-      [false, { properties: { a: anchored }, items: dynamic }],
-      [false, { allOf: [anchored, anchored] }],
-      [false, { $defs: { a: named }, not: { anyOf: [named] } }],
-      [false, { $id: 'https://a.example/x', items: named }],
-      [true, { properties: { a: named, b: { $id: 'y' } } }],
-      [true, { properties: { a: inside('https://a.example/'), b: inside('https://b.example/') } }],
-      [true, { default: { a: named, b: named }, enum: [named, named.$id], const: named }],
-    ];
-    for (const [valid, schema] of schemas) {
-      expect([schema, isValid(schema), findSchemaProblems(schema).length === 0]).toEqual([schema, valid, valid]);
-    }
+  it.each<[file: string, load: LoadOptions, unusable: number, tools: number]>([
+    ['petstore-3.0.yaml', {}, 0, 19],
+    ['petstore-3.0.yaml', { dereference: false }, 13, 19],
+    ['discord-trimmed-3.1.json', { dereference: false }, 60, 60],
+  ])('on the tools of %s, loaded with %j', async (file, load, unusable, count) => {
+    const generator = await OpenAPIToolGenerator.fromFile(fixturePath(file), load);
+    const { tools } = await generator.score();
+    const verdicts = (await generator.generateTools()).map(({ name, inputSchema, outputSchema }) => {
+      const has = (code: string) => tools.find((tool) => tool.name === name)!.issues.some((issue) => issue.code === code);
+      return {
+        name,
+        ajv: [isUsable(inputSchema), isUsable(outputSchema)],
+        score: [!has('invalid-input-schema'), !has('invalid-output-schema')],
+      };
+    });
+    expect(verdicts.filter(({ ajv, score }) => ajv.join() !== score.join())).toEqual([]);
+    expect([verdicts.filter(({ ajv }) => ajv.includes(false)).length, verdicts.length]).toEqual([unusable, count]);
   });
 });
 
-/** What `score()` says about four real APIs, next to the same facts counted from their files */
+/** What `score()` says about four real APIs, next to the same facts counted from their files and what `lint()` finds */
 describe.each([
-  ['petstore-3.0.yaml', { score: 87, grade: 'B' }],
-  ['github-trimmed-3.0.json', { score: 96, grade: 'A' }],
-  ['discord-trimmed-3.1.json', { score: 67, grade: 'D' }],
-  ['netlify-trimmed-2.0.json', { score: 87, grade: 'B' }],
-])('story: %s', (file, expected) => {
+  ['petstore-3.0.yaml', { score: 87, grade: 'B' }, 2],
+  ['github-trimmed-3.0.json', { score: 96, grade: 'A' }, 0],
+  ['discord-trimmed-3.1.json', { score: 73, grade: 'C' }, 5],
+  ['netlify-trimmed-2.0.json', { score: 93, grade: 'A' }, 28],
+])('story: %s', (file, expected, endlessLists) => {
   type Operation = { summary?: string; description?: string; operationId?: string; deprecated?: boolean; responses: object };
   const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
   let operations: Operation[];
   let report: ScoreReport;
+  let lists: string[];
 
   beforeAll(async () => {
     const document = yaml.parse(loadFixture(file)) as { paths: Record<string, Record<string, Operation>> };
     operations = Object.values(document.paths)
       .flatMap((item) => METHODS.flatMap((method) => item[method] ?? []))
       .filter(({ deprecated }) => !deprecated);
-    report = await (await OpenAPIToolGenerator.fromJSON(document)).score();
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    report = await generator.score();
+    lists = (await generator.lint()).findings.filter(({ code }) => code === 'unpaginated-list').map(({ path }) => path);
   });
   const toolsWith = (code: string): number => report.fixes.find((fix) => fix.code === code)?.tools ?? 0;
 
@@ -506,6 +723,14 @@ describe.each([
         return text.length > 0 && text.length < 20;
       }),
     );
+  });
+
+  it('takes points for an endless list only where lint() finds one', () => {
+    const endless = report.tools
+      .filter(({ issues }) => issues.some(({ code }) => code === 'unpaginated-list'))
+      .map(({ method, path }) => `${method!.toUpperCase()} ${path}`);
+    expect(endless.filter((label) => !lists.includes(label))).toEqual([]);
+    expect(endless.length).toBe(endlessLists);
   });
 });
 

@@ -65,12 +65,15 @@ export function estimateJsonTokens(root: unknown): number {
       length += String(value).length;
     } else {
       // `[1,2]` and `{"a":1}`: one character to open, and one after each part
-      const parts = Object.entries(value).filter(([, part]) => part !== undefined);
-      length += Math.max(2, parts.length + 1);
-      for (const [key, part] of parts) {
-        if (!Array.isArray(value)) length += key.length + 3;
+      const isList = Array.isArray(value);
+      let parts = 0;
+      for (const [key, part] of isList ? value.entries() : Object.entries(value)) {
+        if (part === undefined) continue;
+        parts++;
+        if (!isList) length += (key as string).length + 3;
         pending.push(part);
       }
+      length += Math.max(2, parts + 1);
     }
   }
   return Math.ceil(length / 4);

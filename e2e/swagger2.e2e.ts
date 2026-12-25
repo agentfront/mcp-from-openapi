@@ -20,7 +20,7 @@
  * 2. EQUIVALENCE. e2e/fixtures/supplementary/equivalence holds ONE API written five times (Swagger 2.0 in one file and
  *    over twelve, OpenAPI 3.0, 3.1 and 3.2; see its README). Under every option set the five give the same tool
  *    contract (name, order, title, description, input and output schema, mapper, annotations, security, servers,
- *    metadata), the same requests for the same input, and the same lint findings; the converted 2.0 document is the
+ *    metadata), the same requests for the same input, the same lint findings, and the same score; the converted 2.0 document is the
  *    hand-written 3.0 one; the twelve-file one differs in exactly the three `components` sections the README names (its
  *    non-equivalence 11). Nothing is excluded from the comparison.
  * 3. BEHAVIOURS the conversion has to get right where Swagger 2.0 and OpenAPI 3 disagree, each written from the two
@@ -839,6 +839,14 @@ describe('story: one API in five spellings gives one tool contract', () => {
       expect({ form: form.label, lint: await (await openForm(form)).lint() }).toEqual({ form: form.label, lint: reference });
     }
     expect(reference.findings.length).toBeGreaterThan(0);
+  });
+
+  it.each(OPTION_SETS)('has the same score from every form: $label', async ({ options }) => {
+    const reference = await (await openForm(EQUIVALENT_FORMS[2])).score(options);
+    for (const form of EQUIVALENT_FORMS) {
+      expect({ form: form.label, report: await (await openForm(form)).score(options) }).toEqual({ form: form.label, report: reference });
+    }
+    expect(reference.fixes.length).toBeGreaterThan(0);
   });
 });
 

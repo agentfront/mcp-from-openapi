@@ -105,12 +105,22 @@ describe('generator.score()', () => {
       ['no summary and no description', { summary: undefined }, { 'missing-description': 20 }],
       ['a blank summary', { summary: '  ' }, { 'missing-description': 20 }],
       ['only the text a tool gets without one', { summary: undefined, description: 'POST /orders' }, { 'missing-description': 20 }],
-      ['a short summary', { summary: 'Create order' }, { 'vague-description': 5 }],
+      ['a blank description', { summary: undefined, description: ' ' }, { 'missing-description': 20 }],
+      ['a short summary', { summary: 'Create an order now' }, { 'vague-description': 5 }],
+      ['a summary of 20 characters', { summary: 'Create an order now.' }, {}],
+      // A character of these says as much as two letters, or more
+      ['a short summary in Chinese', { summary: '创建订单' }, { 'vague-description': 5 }],
+      ['a sentence in Chinese', { summary: '客户付款后为其创建订单。' }, {}],
+      ['a sentence in Japanese', { summary: '支払い後に注文を作成します。' }, {}],
+      ['a sentence in Korean', { summary: '고객의 주문을 생성합니다.' }, {}],
       ['a description and no summary', { summary: undefined, description: 'Create an order in the shop.' }, {}],
       ['no operationId', { operationId: undefined }, { 'missing-operation-id': 10 }],
       ['an operationId too long for a name', { operationId: 'createOrder'.repeat(7) }, { 'cut-name': 3 }],
       ['an operationId with characters a name cannot have', { operationId: '__create  order__' }, {}],
       ['one that also ends like a cut name', { operationId: 'create__order_20240101' }, {}],
+      ['one that does so after a slash', { operationId: 'order/20240101' }, {}],
+      ['one without a character a name can have', { operationId: '注文を取得する' }, { 'hashed-name': 10 }],
+      ['one that has some', { operationId: '注文を取得する.v2' }, {}],
       ['a name and a description of an extension', { operationId: undefined, summary: undefined, 'x-mcp': { name: 'order', description: 'Create an order in the shop.' } }, {}],
       ['an empty description of an extension', { 'x-mcp': { description: '' } }, { 'missing-description': 20 }],
     ])('reads %s', async (_, changes, issues) => {
@@ -128,6 +138,16 @@ describe('generator.score()', () => {
 
       const named = { namingStrategy: { toolNameGenerator: () => 'order' } };
       expect(await lost(good({ operationId: undefined }), { options: named })).toEqual({});
+      expect(await lost(good({ operationId: '注文' }), { options: named })).toEqual({});
+    });
+
+    it('says which name it is about', async () => {
+      const message = async (changes: object) => (await toolScore(good(changes))).issues[0].message;
+      const long = 'createOrder'.repeat(7);
+      expect(await message({ operationId: long })).toBe('The operationId has 77 characters, so the name is cut and ends in a hash.');
+      expect(await message({ 'x-mcp': { name: long } })).toBe('The name in x-mcp has 77 characters, so the name is cut and ends in a hash.');
+      expect(await message({ operationId: '注文' })).toBe('The operationId has no character the name of a tool can have, so the name is a hash.');
+      expect(await message({ 'x-mcp': { name: '注文' } })).toBe('The name in x-mcp has no character the name of a tool can have, so the name is a hash.');
     });
 
     describe('a tool that says it only reads', () => {
@@ -141,7 +161,22 @@ describe('generator.score()', () => {
         },
       );
 
-      it.each(['Returns a token that was revoked.', 'Update history of an order.', 'Open orders of a customer.', 'Set of all orders of a shop.', 'Shares of the owners of a shop.'])(
+      it('knows what changes something', async () => {
+        const verbs =
+          'Activates Adds Approves Archives Assigns Blocks Cancels Changes Clears Closes Creates Deactivates Deletes Denies Destroys ' +
+          'Disables Dismisses Enables Imports Inserts Installs Invites Joins Locks Merges Modifies Moves Mutes Pauses Posts Publishes ' +
+          'Purges Pushes Registers Rejects Removes Renames Replaces Resets Restarts Restores Resumes Revokes Rotates Saves Schedules ' +
+          'Sends Sets Shares Starts Stops Suspends Syncs Terminates Transfers Triggers Uninstalls Unlocks Updates Uploads Deny Modify';
+        const paths = Object.fromEntries(verbs.split(' ').map((verb) => [`/${verb}`, { get: get(`${verb} an order of the shop.`, { operationId: verb }) }]));
+        const { tools } = await scoreOf(documentOf(paths));
+        expect(tools.filter(({ issues }) => issues[0]?.code !== 'unsafe-get').map(({ name }) => name)).toEqual([]);
+      });
+
+      it.each([
+        ...['Returns a token that was revoked.', 'Update history of an order.', 'Open orders of a customer.', 'Set of all orders of a shop.'],
+        ...['Shares of the owners of a shop.', 'Posts a user has liked, newest first.', 'Changes the customer had made to an order.'],
+        ...['Open a stream of new orders.', 'Submit a query and return the matching orders.'],
+      ])(
         'does, when its description starts with "%s"',
         async (summary) => {
           // Whatever its name says: this one is `updateHistory`
@@ -193,6 +228,8 @@ describe('generator.score()', () => {
       ['an object with an empty map of properties', { type: 'object', properties: {}, description: 'The order.' }],
       ['an object open to any property', { type: ['object', 'null'], additionalProperties: true }],
       ['a list that does not say of what', { type: 'array', description: 'The orders.' }],
+      ['a list that says how long it is, not of what', { type: 'array', minItems: 1, maxItems: 9, uniqueItems: true, description: 'The orders.' }],
+      ['an object that says how many properties it has, not which', { type: 'object', minProperties: 1, maxProperties: 9 }],
       ['no constraint', {}],
       ['no schema', undefined],
       ['only alternatives that name nothing', { anyOf: [{ type: 'object' }, { type: 'array', items: {} }, { type: 'null' }] }],
@@ -215,14 +252,88 @@ describe('generator.score()', () => {
       expect(await lost(body(schema))).toEqual({});
     });
 
+    it.each([
+      ...['Any value.', 'Any JSON is allowed.', 'any valid JSON type', 'Any data to keep.', 'Any keys.', 'Any object.', 'Any property.', 'Any properties.'],
+      ...['Arbitrary metadata to keep with the order.', 'A set of key-value pairs.', 'Key value pairs.', 'A key/value map.', 'Free-form notes.', 'Can be anything.'],
+      ...['Any value is right.', 'An object with any keys you like.', 'Contains `key:value` pairs.', 'Input keys and values of the job.'],
+      ...['A set of key\u2013value pairs.', 'The name/value pairs to keep.'],
+      ...['The value. Has to be a valid, non-empty [JSON](https://www.json.org) value.', 'Must be a [valid](https://www.json.org), non-empty JSON blob.'],
+      ...['A valid JSON object.', 'Valid JSON', 'Must contain valid JSON.', 'Any properties are allowed.', 'Any keys can be used.', 'Any key you like.'],
+    ])('asks for no type where any value is right: "%s"', async (description) => {
+      const schemas = [{}, { type: 'object' }, { type: 'object', additionalProperties: true }];
+      const parameters = schemas.map((schema, i) => ({ name: `p${i}`, in: 'query', description, schema }));
+      const properties = Object.fromEntries(schemas.map((schema, i) => [`p${i}`, { ...schema, description }]));
+      expect(await lost(good({ parameters, requestBody: json({ type: 'object', properties }) }))).toEqual({});
+      for (const schema of schemas) expect(await lost(good({ requestBody: { ...json(schema), description } }))).toEqual({});
+    });
+
+    it.each([
+      ...['The options of the order.', 'Matches many of the values.', 'Not valid once it is sent.', 'The keys to turn on.'],
+      ...['The order, as valid JSON.', 'Any other keys are rejected.', 'Any properties not sent stay.', 'Orders with any of the values.', 'The name and value of a tag.'],
+      ...['If any data is invalid, the call fails.', "Don't send any value.", 'Not editable: any value returns 400.', 'Fails if anything is missing.'],
+      ...['A valid JSON object with the order.', 'Valid JSON is what the shop expects.', 'Any properties you omit stay.', 'Any keys are removed.'],
+    ])(
+      'asks for one where the description says something else: "%s"',
+      async (description) => {
+        expect(await lost(good({ requestBody: { ...json({}), description } }))).toEqual({ 'untyped-body': 20 });
+        expect(await lost(good({ parameters: [{ name: 'more', in: 'query', description, schema: {} }], requestBody: undefined }))).toEqual({ 'untyped-inputs': 15 });
+      },
+    );
+
+    it('finds that any value is right in each part of a schema that can say so', async () => {
+      const $ref = '#/components/schemas/Any';
+      const parts = [
+        ...[{ $ref }, { allOf: [{ $ref }] }, { nullable: true, allOf: [{ $ref }] }, { anyOf: [{ $ref }, { type: 'object' }] }],
+        ...[{ type: 'array', items: { $ref } }, { type: 'object', additionalProperties: { $ref } }],
+      ];
+      const at = async (description: string) => {
+        const components = { schemas: { Any: { type: 'object', description } } };
+        const operations = parts.flatMap((schema) => [
+          good({ parameters: [{ name: 'more', in: 'query', schema: { description: 'What to keep.', ...schema } }], requestBody: undefined }),
+          body({ type: 'object', properties: { more: { allOf: [schema], description: 'What to keep.' } } }),
+          good({ requestBody: { content: json(schema).content }, responses: { '200': json(schema), '400': json(schema) } }),
+        ]);
+        const { tools } = await scoreOf(documentOf(Object.fromEntries(operations.map((post, i) => [`/${i}`, { post }])), { components }));
+        const found = tools.flatMap(({ issues }) => issues.map(({ code }) => code)).filter((code) => /^untyped|-schema$/.test(code));
+        return [...new Set(found)].sort();
+      };
+      expect(await at('Arbitrary keys of the shop.')).toEqual([]);
+      expect(await at('The keys of the shop.')).toEqual(['missing-error-schema', 'missing-response-schema', 'untyped-body', 'untyped-inputs']);
+    });
+
+    it('finds it wherever it stands in a description, up to 1,000 characters', async () => {
+      const at = async (description: string) => Object.keys(await lost(good({ parameters: [{ name: 'more', in: 'query', description, schema: {} }] })));
+      const text = 'What to keep with the order. '.repeat(30);
+      expect(await at(text)).toContain('untyped-inputs');
+      expect(await at(`${text}Any value.`)).not.toContain('untyped-inputs');
+      // Longer ones are not read, and say something
+      expect(await at(text.padEnd(1000, '.'))).toContain('untyped-inputs');
+      expect(await at(text.padEnd(1001, '.'))).not.toContain('untyped-inputs');
+    });
+
+    it('does not take a description for a type when a depth cut took out what it is about', async () => {
+      const deep = (description: string) => ({ type: 'object', description, properties: { a: { type: 'object', properties: { b: TEXT } } } });
+      const at = (description: string) =>
+        lost(good({ requestBody: json({ type: 'object', properties: { settings: deep(description) } }), responses: { '200': json(deep(description)), '400': ERROR } }), {
+          options: { maxSchemaDepth: 1 },
+        });
+      expect(await at('Key/value pairs of the shop.')).toMatchObject({ 'untyped-inputs': 8 });
+      // Too long to read
+      expect(await at('The settings. '.repeat(100))).not.toHaveProperty('untyped-inputs');
+    });
+
     it('charges little for a body that does little harm', async () => {
-      const closed = { type: 'object', properties: {}, additionalProperties: false };
-      expect(await lost(body(closed))).toEqual({ 'untyped-body': 5 });
+      const closed = json({ type: 'object', properties: {}, additionalProperties: false });
+      expect(await lost(good({ requestBody: { ...closed, required: true } }))).toEqual({ 'untyped-body': 5 });
+      // One the call can leave out is no input at all
+      expect(await lost(good({ requestBody: closed }))).toEqual({});
 
       // Where no body is expected, unless it is required
       const content = json({ type: 'object' });
       expect(await lost(good({ requestBody: content }), { method: 'delete' })).toEqual({ 'untyped-body': 5 });
       expect(await lost(good({ requestBody: { ...content, required: true } }), { method: 'delete' })).toEqual({ 'untyped-body': 20 });
+      for (const method of ['options', 'trace']) expect(await lost(good({ requestBody: content }), { method })).toMatchObject({ 'untyped-body': 5 });
+      for (const method of ['put', 'patch']) expect(await lost(good({ requestBody: content }), { method })).toEqual({ 'untyped-body': 20 });
     });
 
     it('is not misled by a client target that closes every object', async () => {
@@ -232,7 +343,8 @@ describe('generator.score()', () => {
         expect(await at(good({ parameters: [open], requestBody: undefined }))).toEqual({ 'untyped-inputs': 15 });
         for (const schema of [{ type: 'object' }, { type: 'object', properties: {}, required: [] }]) {
           expect(await at(body(schema))).toEqual({ 'untyped-body': 20 });
-          expect(await at(body({ ...schema, additionalProperties: false }))).toEqual({ 'untyped-body': 5 });
+          const closed = { ...json({ ...schema, additionalProperties: false }), required: true };
+          expect(await at(good({ requestBody: closed }))).toEqual({ 'untyped-body': 5 });
         }
         const labels = { type: 'object', description: 'Labels.', additionalProperties: { type: 'string' } };
         expect(await at(good({ parameters: [{ ...open, schema: labels }] }))).toEqual({});
@@ -243,6 +355,7 @@ describe('generator.score()', () => {
       ['a file without a schema', 'application/octet-stream', {}, { 'undescribed-inputs': 6 }],
       ['a described file', 'image/*', { schema: { description: 'The photo.' } }, {}],
       ['a described text', 'text/plain', { schema: { description: 'The note.' } }, {}],
+      ['an XML object with a property that says nothing', 'application/xml', { schema: { type: 'object', properties: { a: { description: 'x' } } } }, { 'untyped-inputs': 8 }],
       ['an XML object that names nothing', 'application/xml', { schema: { type: 'object', description: 'The order.' } }, { 'untyped-body': 20 }],
       ['anything, in any format', '*/*', { schema: { description: 'The order.' } }, { 'untyped-body': 20 }],
     ])('reads a body that is %s', async (_, mediaType, media, issues) => {
@@ -252,7 +365,7 @@ describe('generator.score()', () => {
     it('charges inputs without a type or a description by their share', async () => {
       const parameters = [
         { name: 'a', in: 'query', description: 'Typed.', schema: { type: 'string' } },
-        { name: 'b', in: 'query', description: 'Any value.', schema: { default: 1, 'x-note': 'no type' } },
+        { name: 'b', in: 'query', description: 'The size.', schema: { default: 1, 'x-note': 'no type' } },
         { name: 'c', in: 'query', schema: { type: 'string' } },
       ];
       const tool = await toolScore(good({ parameters, requestBody: undefined }));
@@ -280,6 +393,11 @@ describe('generator.score()', () => {
       expect(tools[0].issues.map(({ code, points }) => [code, points])).toEqual([['undescribed-inputs', 12]]);
     });
 
+    it('takes a range for a description', async () => {
+      const parameters = [{ name: 'size', in: 'query', description: '1-100', schema: { type: 'string' } }];
+      expect(await lost(good({ parameters }))).toEqual({});
+    });
+
     it('takes the note of a depth cut for no description, and what stands before it for one', async () => {
       const filter = (description?: string) => ({ type: 'object', description, properties: { a: { type: 'object', properties: { b: TEXT } } } });
       const issuesOf = async (schema: object) => {
@@ -288,6 +406,36 @@ describe('generator.score()', () => {
       };
       expect(await issuesOf(filter())).toEqual(['untyped-inputs', 'undescribed-inputs']);
       expect(await issuesOf(filter('Which orders.'))).toEqual(['untyped-inputs']);
+    });
+
+    it('charges at least one point', async () => {
+      const properties = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`p${i}`, i === 0 ? {} : TEXT]));
+      expect(await lost(body({ type: 'object', properties }))).toMatchObject({ 'untyped-inputs': 1, 'undescribed-inputs': 1 });
+    });
+
+    it('takes an ID in a path for described when the path says of what', async () => {
+      const at = (path: string, name: string) => {
+        const parameters = [{ name, in: 'path', required: true, schema: { type: 'string' } }];
+        return lost(good({ parameters, requestBody: undefined }), { path });
+      };
+      const named = [
+        ...[['/shops/{shop_id}', 'shop_id'], ['/shops/{shopId}/orders', 'shopId'], ['/v1/tax-policies/{tax_policy_uuid}', 'tax_policy_uuid']],
+        ...[['/dns_zones/{zone_id}', 'zone_id'], ['/modules/{module_name}', 'module_name'], ['/shop/{shop-key}/', 'shop-key']],
+        ...[['/shops/{tax_shop_id}', 'tax_shop_id'], ['/shop-events/{my_shop_event_id}', 'my_shop_event_id'], ['/tax/shops/{taxShopId}', 'taxShopId']],
+        ...[['/shops/{shop_id}.json', 'shop_id'], ["/shops('{shop_id}')/orders", 'shop_id'], ['/shops/{shop_id}:close', 'shop_id']],
+        ...[['/people/{person_id}', 'person_id'], ['/children/{childId}', 'childId'], ['/indices/{index_name}', 'index_name']],
+        ...[['/quizzes/{quiz_id}', 'quiz_id'], ['/shelves/{shelf_id}', 'shelf_id'], ['/matrices/{matrix_id}', 'matrix_id'], ['/vertices/{vertex_id}', 'vertex_id']],
+      ];
+      for (const [path, name] of named) expect([path, await at(path, name)]).toEqual([path, {}]);
+      // `id` alone does not say of what, nor `shop` what of it
+      const unnamed = [
+        ...[['/shops/{id}', 'id'], ['/shops/{shop}', 'shop'], ['/{shop_id}', 'shop_id'], ['/orders/{shop_id}', 'shop_id'], ['/shops/{shop_state}', 'shop_state']],
+        ...[['/shop-events/{shop_id}', 'shop_id'], ['/tax-shops/{pet_shop_id}', 'pet_shop_id'], ['/shops/v1:{shop_id}', 'shop_id'], ['/{id}', 'id']],
+      ];
+      for (const [path, name] of unnamed) expect([path, await at(path, name)]).toEqual([path, { 'undescribed-inputs': 12 }]);
+      // Nor is it about a query parameter of the same name
+      const both = ['path', 'query'].map((where) => ({ name: 'shop_id', in: where, required: true, schema: { type: 'string' } }));
+      expect(await lost(good({ parameters: both, requestBody: undefined }), { path: '/shops/{shop_id}' })).toEqual({ 'undescribed-inputs': 6 });
     });
 
     it('finds the description of an input in what its schema combines', async () => {
@@ -310,10 +458,36 @@ describe('generator.score()', () => {
       const bank = { type: 'object', properties: { kind: TEXT, number: TEXT, iban: { type: 'string' } } };
       const tool = await toolScore(body({ description: 'How to pay.', oneOf: [card, bank] }));
       expect(tool.issues.map(({ message }) => message)).toEqual([
-        // `shop`, and four names in the two alternatives
-        '2 of 5 input(s) have no description, or one that only repeats the name: body.number, body.iban.',
+        // `shop`, and four names in the two alternatives, of which one describes `number`
         '1 of 5 input(s) do not say what they take: body.extra.',
+        '1 of 5 input(s) have no description, or one that only repeats the name: body.iban.',
       ]);
+    });
+
+    it('takes a property for described and typed when one part of the body does so and another narrows it', async () => {
+      const payment = { type: 'object', properties: { kind: TEXT } };
+      const at = async (schema: object) => (await toolScore(body(schema))).issues.map(({ message }) => message);
+      for (const narrowed of [{ enum: ['card'] }, { example: 'card' }, { type: 'null' }, {}]) {
+        const card = { allOf: [payment, { type: 'object', properties: { kind: narrowed } }] };
+        expect(await at(card)).toEqual([]);
+        expect(await at({ oneOf: [card, payment] })).toEqual([]);
+        expect(await at({ ...payment, oneOf: [{ properties: { kind: narrowed } }] })).toEqual([]);
+      }
+      const nameless = { type: 'object', properties: { kind: {} } };
+      expect(await at({ oneOf: [nameless, nameless] })).toEqual([
+        '1 of 2 input(s) do not say what they take: body.kind.',
+        '1 of 2 input(s) have no description, or one that only repeats the name: body.kind.',
+      ]);
+    });
+
+    it('takes the note of maxProperties for no description', async () => {
+      const filter = { type: 'object', properties: { a: TEXT, b: TEXT, c: TEXT } };
+      const at = (schema: object, maxProperties: number) =>
+        lost(good({ requestBody: undefined, parameters: [{ name: 'filter', in: 'query', schema }] }), { options: { maxProperties } });
+      for (const most of [1, 2, 3]) {
+        expect(await at(filter, most)).toEqual({ 'undescribed-inputs': 12 });
+        expect(await at({ ...filter, description: 'Which orders.' }, most)).toEqual({});
+      }
     });
 
     it('says when a parameter is declared on the path, where its fix belongs', async () => {
@@ -325,6 +499,17 @@ describe('generator.score()', () => {
         '2 of 2 input(s) have no description, or one that only repeats the name: id (declared on the path), note.',
         'The agent has to fill in a credential itself: api_key (declared on the path).',
       ]);
+    });
+
+    it('says so too of the properties of a whole query', async () => {
+      const content = { 'application/x-www-form-urlencoded': { schema: { type: 'object', properties: { state: { type: 'string' } } } } };
+      const parameters = [{ name: 'q', in: 'querystring', description: 'What to return.', content }];
+      const at = async (onPath: object, changes: object) => {
+        const { tools } = await scoreOf(documentOf({ '/orders': { ...onPath, get: goodRead(changes) } }, { openapi: '3.2.0' }));
+        return tools[0].issues.map(({ message }) => message.replace(/^.*: /, ''));
+      };
+      expect(await at({}, { parameters })).toEqual(['q.state.']);
+      expect(await at({ parameters }, { parameters: undefined })).toEqual(['q.state (declared on the path).']);
     });
 
     it('cuts a long name', async () => {
@@ -350,9 +535,11 @@ describe('generator.score()', () => {
       ['a list of texts', { type: 'array', items: { type: 'string' } }],
       ['a map to numbers', { type: 'object', additionalProperties: { type: 'number' } }],
       ['an object that is always empty', { type: 'object', additionalProperties: false }],
+      ['always null', { type: 'null' }],
     ])('takes a property of the body that is %s', async (_, schema) => {
       const properties = { item: TEXT, options: { ...schema, description: 'The options.' } };
-      expect(await lost(body({ type: 'object', properties }))).toEqual({});
+      const { tools } = await scoreOf(documentOf({ '/orders': { post: body({ type: 'object', properties }) } }, { openapi: '3.1.0' }));
+      expect(tools[0].issues).toEqual([]);
     });
 
     it('sees a parameter without a schema, though its tool has an input for it', async () => {
@@ -367,23 +554,24 @@ describe('generator.score()', () => {
       expect(await lost(good({ parameters: [{ name: 'shop', in: 'query', description: 'The shop.', content }] }))).toEqual({});
     });
 
-    const parameter = (name: string, where: string, description?: string) =>
-      good({ parameters: [{ name, in: where, description, schema: { type: 'string' } }] });
+    const parameter = (name: string, where: string, description?: string, changes: object = {}) =>
+      good({ parameters: [{ name, in: where, description, schema: { type: 'string' } }], ...changes });
 
     it.each([
       ['api_key', 'header', undefined],
-      ['xi-api-key', 'header', 'Your key.'],
+      ['shop-api-key', 'header', 'Your key.'],
       ['X-Auth-Token', 'header', undefined],
-      ['Ocp-Apim-Subscription-Key', 'header', undefined],
+      ['Shop-Partner-Subscription-Key', 'header', undefined],
       ['token', 'header', undefined],
       ['access_token', 'cookie', undefined],
       ['access_token', 'query', undefined],
       ['apiKey', 'query', undefined],
-      ['client_secret', 'query', 'Issued when you created your application.'],
       ['token', 'query', 'Authentication token. Requires scope: `orders:read`'],
       ['key', 'query', 'API key. Identifies your project.'],
       ['applicationKey', 'query', 'Your API key.'],
-      ['DD-APPLICATION-KEY', 'header', undefined],
+      ['SHOP-APPLICATION-KEY', 'header', undefined],
+      ['X-Token', 'header', undefined],
+      ['x_api_key', 'query', undefined],
     ])('finds that %s in the %s is a credential (%s)', async (name, where, description) => {
       // The agent should not see it, so it needs no description
       expect((await toolScore(parameter(name, where, description))).issues).toEqual([
@@ -396,11 +584,48 @@ describe('generator.score()', () => {
       ['Idempotency-Key', 'header', 'Makes a second try harmless.'],
       ['token', 'query', 'The token of the package.'],
       ['key', 'query', 'The key of the setting.'],
+      ['key', 'query', 'The author key, as in the list of authors.'],
       ['applicationKey', 'query', 'The product whose groups to search.'],
+      ['app_key', 'query', 'The app whose orders to return.'],
+      ['token_type', 'query', 'The kind of access token to return.'],
       ['workspace_api_key', 'query', 'Only what this key did.'],
       ['next_token', 'query', 'Where to go on.'],
     ])('takes %s in the %s for no credential (%s)', async (name, where, description) => {
       expect(await lost(parameter(name, where, description))).toEqual({});
+    });
+
+    it('knows how credentials are named and described', async () => {
+      const at = async (where: string, names: string[], description?: string) => {
+        const parameters = names.map((name) => ({ name, in: where, description, schema: { type: 'string' } }));
+        return (await toolScore(good({ parameters }))).issues.map(({ code, message }) => [code, message.split(': ')[1]]);
+      };
+      const keys = ['access_key', 'api_key', 'app_key', 'application_key', 'auth_key', 'subscription_key', 'x_secret_access_key', 'authorization'];
+      const tokens = ['access', 'api', 'auth', 'authentication', 'bearer', 'oauth', 'private'].map((kind) => `${kind}_token`);
+      expect(await at('cookie', keys)).toEqual([['credential-input', `${keys.join(', ')}.`]]);
+      expect(await at('cookie', tokens)).toEqual([['credential-input', `${tokens.join(', ')}.`]]);
+      const texts = ['access token', 'API key', 'api-key', 'Bearer token', 'auth token', 'OAuth token', 'OAuth2 token', 'authentication token', 'Authorization token'];
+      for (const text of texts) expect([text, await at('query', ['token'], `The ${text} to use.`)]).toEqual([text, [['credential-input', 'token.']]]);
+    });
+
+    it('takes a client_secret in the query for a credential next to a client_id only', async () => {
+      const at = (...names: string[]) =>
+        lost(good({ parameters: names.map((name) => ({ name, in: 'query', description: 'From the shop.', schema: { type: 'string' } })) }));
+      expect(await at('client_id', 'client_secret')).toEqual({ 'credential-input': 10 });
+      expect(await at('clientSecret', 'clientId')).toEqual({ 'credential-input': 10 });
+      // The secret of one thing, such as a payment, which no security scheme can hold
+      expect(await at('client_secret', 'shop')).toEqual({});
+    });
+
+    it('takes a query parameter the description of the tool names for what the call is about', async () => {
+      const at = (summary: string, name: string, where = 'query') => lost(parameter(name, where, 'The access token.', { summary }));
+      for (const name of ['token', 'access_token', 'accessToken']) {
+        expect(await at('Revoke an access token of the shop.', name)).toEqual({});
+        expect(await at('Revoke all that was given to a customer.', name)).toEqual({ 'credential-input': 10 });
+        // In a header or a cookie it still says who calls
+        expect(await at('Revoke an access token of the shop.', name, 'header')).toEqual({ 'credential-input': 10 });
+      }
+      // Nor does a tool about tokens name `token`
+      expect(await at('Lists tokenized cards of the shop.', 'token')).toEqual({ 'credential-input': 10 });
     });
 
     it('takes a token in the path or the body for what the call is about: no security scheme can be there', async () => {
@@ -427,6 +652,18 @@ describe('generator.score()', () => {
       }
     });
 
+    it('takes the note a client target puts in place of a $ref for no description', async () => {
+      const properties = { item: { $ref: './item.yaml' }, note: { description: 'What to add.', allOf: [{ $ref: './note.yaml' }] } };
+      const document = documentOf({ '/orders': { post: body({ type: 'object', properties }) } });
+      for (const target of ['claude', 'openai', 'gemini', 'strict'] as const) {
+        const { tools } = await scoreOf(document, { target }, { secureDefaults: true });
+        expect(tools[0].issues.map(({ message }) => message)).toEqual([
+          '2 of 3 input(s) do not say what they take: item, note.',
+          '1 of 3 input(s) have no description, or one that only repeats the name: item.',
+        ]);
+      }
+    });
+
     it('leaves out credentials, which are not the agent\'s to fill in', async () => {
       const document = documentOf(
         { '/orders': { post: good({ security: [{ key: [] }] }) } },
@@ -449,6 +686,10 @@ describe('generator.score()', () => {
       expect(await lost(body(nested, { example }), { options: { includeExamples: true } })).toEqual({});
       expect(await lost(body({ type: 'object', properties: { line: { ...line, example: { sku: 'a' } } } }))).toEqual({});
 
+      // One of a parameter is none of the body
+      const parameters = [{ name: 'shop', in: 'query', description: 'The shop.', schema: { type: 'string', example: 'a' } }];
+      expect(await lost({ ...body(nested), parameters })).toEqual({ 'missing-request-example': 3 });
+
       // A body that stays whole: it is its properties that can be nested, and its own example counts
       const whole = { ...nested, additionalProperties: true };
       expect(await lost(body(whole))).toEqual({ 'missing-request-example': 3 });
@@ -457,29 +698,33 @@ describe('generator.score()', () => {
       expect(await lost(body({ type: 'object', properties: { item: TEXT, nullable }, additionalProperties: true }))).toEqual({});
     });
 
-    it('says what a tool lacks when references are not read', async () => {
-      const paths = {
-        '/orders': { get: goodRead({ parameters: [{ $ref: '#/components/parameters/Shop' }] }) },
-        '/shops': { post: good({ operationId: 'createShop', requestBody: { $ref: '#/components/requestBodies/Shop' } }) },
-      };
+    it('reads the parameters, bodies and responses a document refers to, with dereference on or off', async () => {
+      const ref = (kind: string) => ({ $ref: `#/components/${kind}/Shop` });
+      const operation = good({ parameters: [], requestBody: ref('requestBodies'), responses: { '200': ref('responses'), '400': ref('responses') } });
       const components = {
-        parameters: { Shop: { name: 'shop', in: 'query', description: 'The shop.', schema: { type: 'string' } } },
-        requestBodies: { Shop: json({ type: 'object', properties: { item: TEXT } }) },
+        parameters: { Shop: { name: 'shop', in: 'query', schema: {} } },
+        requestBodies: { Shop: json({ type: 'object' }) },
+        responses: { Shop: { description: 'x' } },
       };
-      const report = await scoreOf(documentOf(paths, { components }), {}, { dereference: false });
-      expect(report.score).toBe(50);
-      for (const { issues } of report.tools) {
-        expect(issues.find(({ category }) => category === 'inputs')).toMatchObject({
-          code: 'invalid-input-schema',
-          message: expect.stringContaining('it lacks a parameter or the body, a $ref that was not read as dereference is false'),
-        });
+      const document = documentOf({ '/orders': { parameters: [ref('parameters')], post: operation } }, { components });
+      for (const dereference of [true, false]) {
+        const { tools } = await scoreOf(document, {}, { dereference });
+        expect(tools[0].issues.map(({ code, message }) => `${code}: ${message}`)).toEqual([
+          "untyped-body: The body names no field: the agent gets an input 'body' it cannot fill in.",
+          'untyped-inputs: 1 of 1 input(s) do not say what they take: shop (declared on the path).',
+          'undescribed-inputs: 1 of 1 input(s) have no description, or one that only repeats the name: shop (declared on the path).',
+          'missing-response-schema: The success response (200) does not say what it returns.',
+          'missing-error-schema: The error responses (400) do not say what they return.',
+        ]);
       }
     });
 
-    it('finds a schema that is not valid JSON Schema, which validation accepts', async () => {
-      const operation = good({ parameters: [{ name: 'limit', in: 'query', description: 'How many.', schema: { type: 'int' } }] });
-      const report = await scoreOf(documentOf({ '/orders': { post: operation } }));
+    it('finds a $ref that leads out of the schema, which no client can follow', async () => {
+      const properties = { item: { $ref: '#/components/schemas/Item' }, note: { $ref: './note.yaml' }, more: { type: 'array', description: 'More of them.', items: { $ref: './note.yaml' } } };
+      const document = documentOf({ '/orders': { post: good({ requestBody: json({ type: 'object', properties }) }) } }, { components: { schemas: { Item: TEXT } } });
+      const start = 'The input schema has a $ref to something outside it, which no client can follow:';
 
+      const report = await scoreOf(document, {}, { dereference: false });
       expect(report.valid).toBe(true);
       expect(report.tools[0].issues).toEqual([
         {
@@ -487,15 +732,47 @@ describe('generator.score()', () => {
           severity: 'error',
           category: 'inputs',
           points: 30,
-          message: expect.stringContaining('/properties/limit/type is "int", not one of'),
-          hint: expect.any(String),
+          message: `${start} #/components/schemas/Item, ./note.yaml.`,
+          hint: expect.stringContaining('dereference: true'),
         },
       ]);
       expect(report.tools[0].score).toBe(70);
       expect(report.score).toBe(50);
       expect(report.issues).toEqual([
-        expect.objectContaining({ code: 'invalid-tool-schemas', points: 20, message: expect.stringContaining('createOrder') }),
+        expect.objectContaining({ code: 'invalid-tool-schemas', points: 20, message: expect.stringContaining('1 tool(s) have a schema no client can read: createOrder.') }),
       ]);
+
+      // What stays in the document is read unless told otherwise
+      const [secure] = (await scoreOf(document, {}, { secureDefaults: true })).tools;
+      expect(secure.issues.map(({ message }) => message)).toEqual([`${start} ./note.yaml.`]);
+    });
+
+    it('takes a mistake in a schema for what it costs the tool: the keyword', async () => {
+      const operation = good({
+        parameters: [{ name: 'limit', in: 'query', description: 'How many.', schema: { type: 'int' } }],
+        requestBody: json({ type: 'object', properties: { item: { ...TEXT, minLength: '1', required: true } } }),
+      });
+      const report = await scoreOf(documentOf({ '/orders': { post: operation } }));
+      expect(report).toMatchObject({ valid: true, score: 92, issues: [] });
+      expect(report.tools[0].issues).toEqual([
+        expect.objectContaining({
+          code: 'untyped-inputs',
+          message: '1 of 2 input(s) do not say what they take: limit.',
+          hint: expect.stringContaining('a type of JSON Schema (integer, not int)'),
+        }),
+      ]);
+    });
+
+    it('leaves out an input a client target leaves out: nothing is right for it', async () => {
+      const parameters = [{ name: 'shop', in: 'query', description: 'The shop.', schema: TEXT }, { name: 'old', in: 'query', schema: false }];
+      const { tools } = await scoreOf(documentOf({ '/orders': { post: good({ parameters }) } }, { openapi: '3.1.0' }), { target: 'openai' });
+      expect(tools[0].issues).toEqual([]);
+    });
+
+    it('finds the description of a body that is one input', async () => {
+      const { content } = json({ type: 'array', items: TEXT });
+      expect(await lost(good({ requestBody: { content } }))).toEqual({ 'undescribed-inputs': 6 });
+      expect(await lost(good({ requestBody: { content, description: 'The lines of the order.' } }))).toEqual({});
     });
   });
 
@@ -504,10 +781,12 @@ describe('generator.score()', () => {
 
     it.each([
       ['no response', {}, { 'missing-success-response': 15, 'missing-error-response': 10 }],
+      ['nothing', undefined, { 'missing-success-response': 15, 'missing-error-response': 10 }],
       ['responses that are not an object', [], { 'missing-success-response': 15, 'missing-error-response': 10 }],
       ['only errors', { '400': ERROR }, { 'missing-success-response': 15 }],
       ['only a success', { '200': OK }, { 'missing-error-response': 10 }],
       ['a success without content', { '200': PLAIN, '400': ERROR }, { 'missing-response-schema': 5 }],
+      ['a success with a 3 in its code', { '203': PLAIN, '400': ERROR }, { 'missing-response-schema': 5 }],
       ['a success with an open schema', { '2XX': json({}), '400': ERROR }, { 'missing-response-schema': 5 }],
       ['a success that is some object', { '200': json({ type: 'object', nullable: true }), '400': ERROR }, { 'missing-response-schema': 5 }],
       ['a map to numbers', { '200': json({ type: 'object', additionalProperties: { type: 'number' } }), '400': ERROR }, {}],
@@ -519,11 +798,21 @@ describe('generator.score()', () => {
       ['nothing to return', { '204': PLAIN, default: ERROR }, {}],
       ['a success that says it is empty', { '200': { description: 'x', content: {} }, default: ERROR }, {}],
       ['an object that is always empty', { '200': json({ type: 'object', additionalProperties: false }), default: ERROR }, {}],
+      ['an answer that is always null', { '200': json({ type: 'null' }), default: ERROR }, {}],
       ['a redirect', { '302': PLAIN, default: ERROR }, {}],
       ['a redirect once the result is there', { '202': PLAIN, '302': PLAIN, '404': ERROR }, {}],
+      ['a redirect instead of a success that says nothing', { '200': PLAIN, '302': PLAIN, '404': ERROR }, { 'missing-response-schema': 5 }],
+      ['the same beside a 202', { '200': PLAIN, '202': PLAIN, '302': PLAIN, '404': ERROR }, { 'missing-response-schema': 5 }],
       ['only that nothing changed', { '304': PLAIN, '404': ERROR }, { 'missing-success-response': 15 }],
       ['a default response only', { default: ERROR }, {}],
       ['an image', { '200': { description: 'x', content: { 'image/png': {} } }, '4XX': ERROR }, {}],
+      ['XML without a schema', { '200': { description: 'x', content: { 'text/xml': {} } }, '400': ERROR }, { 'missing-response-schema': 5 }],
+      ['XML in UTF-8 without a schema', { '200': { description: 'x', content: { 'application/xml; charset=utf-8': {} } }, '400': ERROR }, { 'missing-response-schema': 5 }],
+      ['a format named like XML', { '200': { description: 'x', content: { 'application/xml-dtd': {} } }, '400': ERROR }, {}],
+      // Of several media types the tool shows one: JSON, if there is any
+      ['an image beside JSON without a schema', { '200': { description: 'x', content: { 'image/png': {}, ...json({}).content } }, '400': ERROR }, { 'missing-response-schema': 5 }],
+      ['described XML beside JSON without a schema', { '200': { description: 'x', content: { 'application/xml': OK.content['application/json'], 'application/json': {} } }, '400': ERROR }, { 'missing-response-schema': 5 }],
+      ['XML without a schema beside described JSON', { '200': { description: 'x', content: { 'application/xml': {}, ...OK.content } }, '400': ERROR }, {}],
       ['a key that is no status', { '200': OK, '400': ERROR, 'x-note': PLAIN }, {}],
     ])('reads %s', async (_, responses, issues) => {
       const { tools } = await scoreOf(documentOf({ '/orders': { post: good({ responses }) } }), {}, { validate: false });
@@ -551,6 +840,16 @@ describe('generator.score()', () => {
       expect(await at('post', { description: 'The order.', schema: { type: 'object' } })).toEqual({ 'missing-response-schema': 5 });
     });
 
+    it('takes no keyword for an answer that does not say which values there are', async () => {
+      const how = { $comment: 'x', deprecated: true, description: 'The order.', externalDocs: { url: 'https://shop.example' }, title: 'Order', xml: {} };
+      const many = { maxItems: 9, maxProperties: 9, minItems: 1, minProperties: 1, nullable: true, readOnly: true, uniqueItems: true, writeOnly: false };
+      const schema = { ...how, ...many, default: {}, example: {}, examples: [{}], 'x-note': 'x' };
+      expect(await lost(good({ responses: { '200': json(schema), '400': ERROR } }))).toEqual({ 'missing-response-schema': 5 });
+      for (const says of [{ pattern: 'a' }, { const: 1 }]) {
+        expect(await lost(good({ responses: { '200': json({ ...schema, ...says }), '400': ERROR } }))).toEqual({});
+      }
+    });
+
     it('names the responses it is about', async () => {
       const tool = await toolScore(good({ responses: { '200': PLAIN, '400': PLAIN, '404': PLAIN } }));
       expect(tool.issues.map(({ message }) => message)).toEqual([
@@ -568,17 +867,29 @@ describe('generator.score()', () => {
       const events = { description: 'x', content: { 'application/jsonl': { itemSchema: { type: 'object' } } } };
       const stream = documentOf({ '/orders': { post: good({ responses: { '200': events, '400': ERROR } }) } }, { openapi: '3.2.0' });
       expect((await scoreOf(stream)).tools[0].issues).toEqual([]);
-      stream.paths['/orders'].post.responses['200'] = { description: 'x', content: { 'application/json': { itemSchema: { type: 'object' } } } };
-      expect((await scoreOf(stream)).tools[0].issues).toEqual([]);
+      for (const content of [{ 'application/json': { itemSchema: { type: 'object' } } }, { 'application/json': {}, ...events.content }]) {
+        stream.paths['/orders'].post.responses['200'] = { description: 'x', content };
+        expect((await scoreOf(stream)).tools[0].issues).toEqual([]);
+      }
 
-      const elsewhere = documentOf({ '/orders': { post: good({ responses: { '200': { $ref: './ok.yaml' }, '400': ERROR } }) } });
-      expect((await scoreOf(elsewhere, {}, { secureDefaults: true })).tools[0].issues).toEqual([]);
+      const unread = { $ref: './ok.yaml' };
+      for (const response of [unread, { description: 'x', content: { 'application/json': unread } }]) {
+        const elsewhere = documentOf({ '/orders': { post: good({ responses: { '200': response, '400': response } }) } }, { openapi: '3.2.0' });
+        expect((await scoreOf(elsewhere, {}, { secureDefaults: true })).tools[0].issues).toEqual([]);
+      }
     });
 
-    it('finds an output schema that is not valid JSON Schema', async () => {
-      const tool = await toolScore(good({ responses: { '200': json({ type: 'object', required: 'id' }), '400': ERROR } }));
-      expect(tool.issues).toEqual([expect.objectContaining({ code: 'invalid-output-schema', points: 25 })]);
-      expect(tool.categories.outputs).toBe(0);
+    it('finds a $ref that leads out of the output schema, which no client can follow', async () => {
+      const document = documentOf({ '/orders': { post: good({ responses: { '200': json({ $ref: './order.yaml' }), '400': ERROR } }) } });
+      const { tools } = await scoreOf(document, {}, { secureDefaults: true });
+      expect(tools[0].issues).toEqual([
+        expect.objectContaining({
+          code: 'invalid-output-schema',
+          points: 25,
+          message: 'The output schema has a $ref to something outside it, which no client can follow: ./order.yaml.',
+        }),
+      ]);
+      expect(tools[0].categories.outputs).toBe(0);
     });
 
     it('judges what a depth cut leaves of a response', async () => {
@@ -601,48 +912,88 @@ describe('generator.score()', () => {
       }
     });
 
-    it.each([
-      ['post', 'missing-response-schema', {}],
-      ['get', 'unpaginated-list', { type: 'object', properties: { orders: { type: 'array', items: { type: 'object', properties: { id: TEXT } } } } }],
-    ])('reads only so much of the responses of a %s, and gives the rest the benefit of the doubt', async (method, code, alternative) => {
-      const components = { schemas: { Any: { anyOf: Array.from({ length: 5000 }, () => alternative) } } };
-      /** An operation with one schema in many media types */
-      const operation = (count: number) => {
-        const schema = () => ({ allOf: [{ $ref: '#/components/schemas/Any' }] });
-        const content = Object.fromEntries(Array.from({ length: count }, (_, i) => [`application/a${i}+json`, { schema: schema() }]));
-        return { [method]: goodRead({ parameters: [], responses: { '200': { description: 'x', content } } }) };
-      };
-      const BROKEN = json({ type: 'object', required: 'id' });
-      const paths = {
-        '/b': { post: good({ operationId: 'b', summary: 'Create the second thing of all.', responses: { '200': PLAIN } }) },
-        '/c': { post: good({ operationId: 'c', summary: 'Create the third thing of all.', responses: { '200': BROKEN } }) },
-      };
-      const codesWith = async (count: number) => {
-        const document = documentOf({ '/a': operation(count), ...paths }, { components });
-        const { tools } = await scoreOf(document, { maxSchemaNodes: 1e6 });
-        return tools.map(({ issues }) => issues.filter(({ category }) => category === 'outputs').map((issue) => issue.code));
-      };
-      expect(await codesWith(1)).toEqual([
-        ['missing-error-response', code],
-        ['missing-error-response', 'missing-response-schema'],
-        ['invalid-output-schema', 'missing-error-response'],
-      ]);
-
-      const started = Date.now();
-      expect(await codesWith(3000)).toEqual([[], [], ['invalid-output-schema']]);
-      // About 0.3 s. To read them all takes 7 s for a GET
-      expect(Date.now() - started).toBeLessThan(3000);
+    it('sees what an answer says wherever a client target puts it', async () => {
+      const [a, b] = ['a', 'b'].map((name) => ({ type: 'object', properties: { [name]: TEXT } }));
+      const empty = json({ type: 'object', properties: {}, additionalProperties: false });
+      // The last one is too long to read, and says something
+      const any = [{ description: 'Any value.' }, { type: 'object', description: 'Any JSON object.' }, { description: 'A lot. '.repeat(150) }].map((schema) => json(schema));
+      const PLAIN_ERROR = { default: { description: 'x', content: {} } };
+      const EMPTY_ERROR = { '400': { description: 'x', content: {} } };
+      for (const target of [undefined, 'claude', 'openai', 'gemini', 'strict'] as const) {
+        const at = (responses: object, options = {}) => lost(good({ responses }), { options: { target, ...options } });
+        for (const either of [json({ oneOf: [a, b] }), json({ anyOf: [a, b] })]) {
+          expect(await at({ '200': either, ...PLAIN_ERROR })).toEqual({});
+          expect(await at({ '204': PLAIN, '400': either })).toEqual({});
+          expect(await at({ '200': either, '400': either })).toEqual({});
+          expect(await at({ '200': either, ...PLAIN_ERROR }, { maxSchemaDepth: 1 })).toEqual({ 'missing-response-schema': 5 });
+        }
+        // Some targets leave out what the schema of an answer says of itself
+        for (const one of [empty, ...any]) {
+          for (const error of [PLAIN_ERROR, EMPTY_ERROR, { '400': one }]) expect(await at({ '200': one, ...error })).toEqual({});
+        }
+      }
     });
 
-    it('names the response whose schema is not valid', async () => {
-      const BROKEN = json({ anyOf: [OK.content['application/json'].schema, { type: 'object', properties: { id: { type: 'int' } } }] });
-      const messageOf = async (responses: object, options?: GenerateOptions) =>
-        (await toolScore(good({ responses }), { options })).issues[0].message.replace(/ is "int".*/, '');
-      const start = 'The output schema is not valid JSON Schema: ';
+    describe('of a document that takes long to read', () => {
+      const orders = { type: 'array', items: { type: 'object', properties: { id: TEXT } } };
+      const $ref = '#/components/schemas/Any';
+      const alike = (count: number, schema: object) => Array.from({ length: count }, () => schema);
+      /** As many operations, each with as many responses with a schema of their own */
+      const pathsWith = (method: string, operations: number, responses: number, schema: object) =>
+        Object.fromEntries(
+          Array.from({ length: operations }, (_, i) => {
+            // From 206 on, as 204 and 205 say that nothing is returned
+            const declared = Object.fromEntries(Array.from({ length: responses }, (_, j) => [206 + j, json({ ...schema, title: `${i} ${j}` })]));
+            return [`/shops${i}/orders`, { [method]: goodRead({ operationId: `a${i}`, parameters: [], responses: declared }) }];
+          }),
+        );
+      const codesOf = async (paths: object, schemas: object) => {
+        const { tools } = await scoreOf(documentOf(paths, { components: { schemas } }), { includeAllResponses: false }, { secureDefaults: true });
+        return tools.map(({ issues }) => issues.filter(({ category }) => category === 'outputs').map(({ code }) => code));
+      };
 
-      expect(await messageOf({ '200': OK, '400': BROKEN })).toBe(`${start}response 400, /anyOf/1/properties/id/type`);
-      expect(await messageOf({ default: BROKEN })).toBe(`${start}response default, /anyOf/1/properties/id/type`);
-      expect(await messageOf({ '2XX': BROKEN, '400': ERROR }, { includeAllResponses: false })).toBe(`${start}response 2XX, /anyOf/1/properties/id/type`);
+      it.each([
+        ['post', 'missing-response-schema', { allOf: [{ $ref }] }, {}],
+        ['get', 'unpaginated-list', { type: 'object', allOf: [{ properties: { orders } }, { $ref }] }, {}],
+        ['get', 'unpaginated-list', { type: 'object', properties: { orders, more: { $ref } } }, {}],
+        ['get', 'unpaginated-list', { type: 'object', properties: { more: { type: 'array', items: { $ref } }, orders } }, {}],
+      ])('gives the responses it does not read the benefit of the doubt: %s, %s', async (method, code, schema, alternative) => {
+        const schemas = { Any: { anyOf: alike(1500, alternative) } };
+        const others = {
+          '/x': { post: good({ operationId: 'x', responses: { '200': PLAIN } }) },
+          '/y': { post: good({ operationId: 'y', responses: { '200': json({ $ref: './y.yaml' }) } }) },
+        };
+        const few = await codesOf({ ...pathsWith(method, 2, 1, schema), ...others }, schemas);
+        expect(few.slice(0, 2)).toEqual([expect.arrayContaining([code]), expect.arrayContaining([code])]);
+        expect(few.slice(2)).toEqual([['missing-error-response', 'missing-response-schema'], ['invalid-output-schema', 'missing-error-response']]);
+
+        const many = await codesOf({ ...pathsWith(method, 15, 20, schema), ...others }, schemas);
+        expect(many[0]).toContain(code);
+        expect(many.slice(-3)).toEqual([[], [], ['invalid-output-schema']]);
+      });
+
+      it('gives the inputs it does not read the same', async () => {
+        const schemas = { Any: { anyOf: alike(5000, {}) } };
+        const parameters = [{ name: 'more', in: 'query', description: 'What to keep.', schema: { $ref } }];
+        const paths = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`/shops${i}`, { post: good({ operationId: `a${i}`, parameters }) }]));
+        const { tools } = await scoreOf(documentOf(paths, { components: { schemas } }));
+        const untyped = tools.map(({ issues }) => issues.some(({ code }) => code === 'untyped-inputs'));
+        // One after the other, until 300 for each operation and 300,000 are read
+        expect(untyped.lastIndexOf(true)).toBe(untyped.indexOf(false) - 1);
+        expect(untyped.indexOf(false)).toBe(Math.floor((300 * (100 + 1000)) / 5003));
+      });
+
+      it.each(['first', 'last'])('stops within a schema too: a list that comes %s of many', async (place) => {
+        const more = Object.fromEntries(alike(2000, { type: 'array', items: { $ref } }).map((schema, i) => [`more${i}`, schema]));
+        const schemas = {
+          Any: { anyOf: alike(5000, {}) },
+          Page: { type: 'object', properties: place === 'first' ? { orders, ...more } : { ...more, orders } },
+        };
+        const started = Date.now();
+        expect(await codesOf(pathsWith('get', 1, 90, { allOf: [{ $ref: '#/components/schemas/Page' }] }), schemas)).toEqual([[]]);
+        // About 0.2 s, and minutes when nothing ends the reading
+        expect(Date.now() - started).toBeLessThan(10_000);
+      }, 300_000);
     });
 
     it('reads schemas that hold themselves', async () => {
@@ -659,11 +1010,28 @@ describe('generator.score()', () => {
       const reads = (schema: any, parameters: any[] = []) =>
         goodRead({ parameters, responses: { '200': json(schema), '400': ERROR } });
       const query = (name: string) => ({ name, in: 'query', description: 'x', schema: { type: 'string' } });
+      const ABOUT = Object.fromEntries(
+        (
+          'first_url has_more is_last last_updated next_update prev_url previous_url shop_count shop_id total totalCount total_elements total_entries ' +
+          'total_hits total_items total_pages total_records total_results total_rows total_size code infos kind _links response_metadata ' +
+          'meta_data more object ok prev previous schemas self status success timestamp type uri url perPage offset'
+        )
+          .split(' ')
+          .map((name) => [name, {}]),
+      );
 
       it.each([
         ['the answer', list],
         ["'orders'", { type: 'object', properties: { total: { type: 'integer' }, orders: list } }],
         ["'orders'", { allOf: [{ type: 'object', properties: { total: { type: 'integer' } } }, { type: 'object', properties: { orders: list } }] }],
+        ["'orders'", { type: 'object', properties: { top: { ...list, maxItems: 5 }, orders: list } }],
+        // As JSON:API has a page
+        ["'data'", { type: 'object', properties: { included: list, data: list, links: { type: 'object', properties: { next: TEXT } } } }],
+        // What tells about the list or the call makes no thing of a page
+        ["'found'", { type: 'object', properties: { found: list, ...ABOUT } }],
+        // Nor does what else belongs to it, when the path names the list
+        ["'orders'", { type: 'object', properties: { shop: TEXT, currency: TEXT, orders: list } }],
+        ["'open-order'", { type: 'object', properties: { shop: TEXT, 'open-order': list } }],
       ])('finds that %s has no limit', async (name, schema) => {
         const tool = await toolScore(reads(schema), { method: 'get' });
         expect(tool.issues).toEqual([
@@ -675,6 +1043,14 @@ describe('generator.score()', () => {
         ]);
       });
 
+      it('looks for the list at the end of a long path', async () => {
+        const schema = { type: 'object', properties: { shop: TEXT, orders: list } };
+        const at = (path: string) => lost(reads(schema), { method: 'get', path });
+        const long = '/customers-of-the-shop'.repeat(20);
+        expect(await at(`${long}/orders`)).toEqual({ 'unpaginated-list': 5 });
+        expect(await at(`${long}/profile`)).toEqual({});
+      });
+
       it.each([
         ['a list that has a limit', { ...list, maxItems: 5 }],
         ['a list with a fixed length', { type: 'array', prefixItems: [TEXT, TEXT], items: false }],
@@ -682,8 +1058,15 @@ describe('generator.score()', () => {
         ['a list of texts in an object', { type: 'object', properties: { tags: { type: 'array', items: { type: 'string' } } } }],
         ['one thing', { type: 'object', properties: { name: TEXT } }],
         ['one thing with a list inside', { type: 'object', properties: { id: TEXT, lines: list } }],
+        ['one thing without an id', { type: 'object', properties: { plan: TEXT, has_trial: {}, invoices: list } }],
+        ['one thing that only has a total', { type: 'object', properties: { items: list, total_price: {} } }],
         ['a report of several lists', { type: 'object', properties: { added: list, removed: list } }],
         ['one thing next to what went wrong', { type: 'object', properties: { result: { type: 'object' }, errors: list, messages: list } }],
+        ['a list of objects that name nothing', { type: 'object', properties: { jobs: { type: 'array', items: { type: 'object' } } } }],
+        ['a report with a list of objects that name nothing', { type: 'object', properties: { includes: list, jobs: { type: 'array', items: { type: 'object' } } } }],
+        ['a list with a limit in a part of its schema', { type: 'array', items: list.items, allOf: [{ maxItems: 5 }] }],
+        // As one API has it in every answer, also where it returns one thing
+        ['anything the call can return', { type: 'object', properties: { result: { anyOf: [{ type: 'object' }, { type: 'array', items: { type: 'object' } }, { type: 'string' }] } } }],
       ])('takes %s', async (_, schema) => {
         expect(await lost(reads(schema), { method: 'get' })).toEqual({});
       });
@@ -692,6 +1075,10 @@ describe('generator.score()', () => {
         ...['limit', 'per_page', 'pageToken', 'maxResults', '$top', 'starting_after', 'page[size]', 'PageNumber', 'pagesize'],
         ...['nextToken', 'continuationToken', 'max-keys', 'startIndex', 'start_cursor', 'offset', 'since', 'items_per_page'],
         ...['next_record_id', 'next', 'group_next_token', 'maxPageSize', 'pagination[page]', 'pagination[pageSize]', 'paging'],
+        ...['page[after]', 'page[before]', 'pageBefore', 'take', 'range', 'n', 'length', 'continue', 'last_id', 'olderThan', 'top_k'],
+        ...['MaxResultCount', 'SkipCount', 'maxpagesize', 'sysparm_limit', 'number_of_records', 'nextLink', 'page_info', 'key-marker'],
+        // In an object, whatever its name
+        ...['filter[limit]', 'searchCriteria[pageSize]', 'options.limit', 'pageable.sort'],
       ])(
         'knows %s as an input that pages',
         async (name) => {
@@ -699,30 +1086,111 @@ describe('generator.score()', () => {
         },
       );
 
+      it('knows how paging is named in an object', async () => {
+        const names =
+          'after before continue continuation count first last length marker max n next num range rows since size skip start take top top_k top_n ' +
+          'page cur_page current_page max_page next_page start_page starting_page page_count page_current page_cursor page_index page_info page_key ' +
+          'page_length page_limit page_no page_num page_number page_offset page_size page_start page_token pagesize pagecursor pagelimit ' +
+          'pageoffset pageable paginate pagination ' +
+          'paging pagination_mode paginationtoken paginationkey per_page items_per_page perpage cursor before_cursor cursor_mark key_marker offset page_offset record_offset ' +
+          'result_offset row_offset start_offset sysparm_offset offset_token limit item_limit items_limit max_limit page_limit page_size_limit ' +
+          'query_limit record_limit records_limit result_limit results_limit row_limit rows_limit sysparm_limit starting_after ending_before ' +
+          'search_after newer_than older_than start_at start_from start_index startindex start_key start_position start_row after_id before_id ' +
+          'first_id last_id last_seen_id max_id min_id since_id until_id continuation_token continuation_key pagination_token resume_token ' +
+          'scroll_id skip_token sync_token next_cursor nextcursor next_id next_key next_link next_token next_url next_uri next_record_id group_next_token batch_size ' +
+          'chunk_size fetch_size max_count max_entries max_items max_keys max_num max_records max_results max_rows max_size max_results_count ' +
+          'nb_items num_results number_of_records record_count records_count result_count results_count skip_count';
+        const of = (name: string) => ({ ...query('filter'), schema: { type: 'object', properties: { [name]: TEXT } } });
+        const paths = Object.fromEntries(names.split(' ').map((name) => [`/${name}`, { get: { ...reads(list, [of(name)]), operationId: name, summary: `Lists by ${name}, newest first.` } }]));
+        const { tools } = await scoreOf(documentOf(paths));
+        expect(tools.filter(({ issues }) => issues.some(({ code }) => code === 'unpaginated-list')).map(({ path }) => path)).toEqual([]);
+      });
+
+      it('knows them in a header, and as a property of an object', async () => {
+        const at = (parameter: object) => lost(reads(list, [{ ...query('x'), ...parameter }]), { method: 'get' });
+        for (const name of ['X-Page', 'X-Page-Size', 'X-Limit', 'X-Per-Page', 'Range']) expect(await at({ name, in: 'header' })).toEqual({});
+        expect(await at({ name: 'X-Shop', in: 'header' })).toEqual({ 'unpaginated-list': 5 });
+
+        const filter = (properties: object) => at({ name: 'filter', schema: { type: 'object', properties: { shop: TEXT, ...properties } } });
+        expect(await filter({ limit: { type: 'integer' } })).toEqual({});
+        expect(await filter({ from: TEXT, to: TEXT })).toEqual({});
+        expect(await filter({ from: TEXT })).toEqual({ 'unpaginated-list': 5 });
+      });
+
       it.each([
         ...['account_id', 'country', 'topic', 'homepage', 'discount', 'page_id', 'token', 'token_type', 'maxPrice'],
-        ...['start_date', 'last_name', 'created_after', 'timezone_offset', 'show_files_hidden_by_limit'],
+        ...['start_date', 'last_name', 'created_after', 'timezone_offset', 'show_files_hidden_by_limit', 'filter[shop]', 'max_price', '[]'],
       ])('does not take %s for one', async (name) => {
         expect(await lost(reads(list, [query(name)]), { method: 'get' })).toEqual({ 'unpaginated-list': 5 });
       });
 
+      it('finds a list that can be null, and one that parts of the answer describe', async () => {
+        const at = async (schema: object, options: GenerateOptions = {}) => {
+          const { tools } = await scoreOf(documentOf({ '/orders': { get: reads(schema) } }, { openapi: '3.1.0' }), options);
+          return tools[0].issues.map(({ code }) => code);
+        };
+        expect(await at({ ...list, type: ['array', 'null'] })).toEqual(['unpaginated-list']);
+        expect(await at({ type: 'object', properties: { orders: { ...list, type: ['null', 'array'] } } })).toEqual(['unpaginated-list']);
+        const parts = [{ properties: { orders: list } }, { properties: { orders: { description: 'Newest first.' } } }];
+        expect(await at({ type: 'object', allOf: parts })).toEqual(['unpaginated-list']);
+        expect(await at({ type: 'object', allOf: [...parts].reverse() })).toEqual(['unpaginated-list']);
+      });
+
       it('looks past what an answer says about the call', async () => {
-        const envelope = { type: 'object', properties: { errors: list, messages: list, result: list } };
+        const envelope = { type: 'object', properties: { errors: list, included: list, messages: list, result: list } };
         const { issues } = await toolScore(reads(envelope), { method: 'get' });
         expect(issues.map(({ code, message }) => [code, message.split(',')[0]])).toEqual([
           ['unpaginated-list', "Nothing limits how many items 'result' holds"],
         ]);
+        for (const name of ['errors', 'included', 'links', 'messages', 'meta', 'warnings']) {
+          expect([name, await lost(reads({ type: 'object', properties: { ok: TEXT, [name]: list } }), { method: 'get' })]).toEqual([name, {}]);
+        }
       });
 
       it('takes a period and the ids to return for a limit', async () => {
         const inputs = (...names: string[]) =>
-          names.map((name) => ({ name: name.replace('!', ''), in: 'query', required: name.endsWith('!'), description: 'What to return.', schema: { type: 'string' } }));
+          names.map((name) => ({
+            name: name.replace(/[!*]/g, ''),
+            in: 'query',
+            required: name.endsWith('!'),
+            description: 'What to return.',
+            schema: name.includes('*') ? { type: 'array', items: { type: 'string' } } : { type: 'string' },
+          }));
         const at = (...names: string[]) => lost(reads(list, inputs(...names)), { method: 'get' });
 
-        const periods = [['from', 'to'], ['start_time', 'end_time'], ['date_from', 'date_to'], ['createdAfter', 'createdBefore'], ['min_timestamp', 'max_timestamp']];
-        for (const names of [...periods, ['ids!'], ['orderIds!'], ['id[]', 'ids[]!']]) expect(await at(...names)).toEqual({});
-        for (const names of [['from'], ['to', 'end_time'], ['date_from'], ['min_price', 'max_price'], ['ids'], ['id!']]) {
+        const periods = [
+          ...[['from', 'to'], ['start_time', 'end_time'], ['date_from', 'date_to'], ['createdAfter', 'createdBefore'], ['min_timestamp', 'max_timestamp']],
+          ...[['timeMin', 'timeMax'], ['created[gte]', 'created[lte]'], ['startdate', 'enddate'], ['dateFrom', 'dateTo'], ['oldest', 'latest']],
+          ...[['starts_after', 'starts_before'], ['call_start_after_unix', 'call_start_before_unix'], ['begin', 'end'], ['made_gt', 'made_lt']],
+          ...[['made_since', 'made_until'], ['date_min', 'date_max'], ['min_date', 'max_date'], ['time_begin', 'time_end'], ['begin_date', 'end_date']],
+          ...[['from_date', 'duration'], ['startTime', 'durationMinutes']],
+        ];
+        const things = ['code', 'id', 'ids', 'key', 'names', 'slugs', 'symbols', 'status_name', 'uuids'].map((name) => [`${name}*!`]);
+        const calendar = [
+          ...['date', 'dates', 'day', 'days', 'hours', 'month', 'order_month', 'quarter', 'week', 'year', 'period', 'periods'],
+          ...['date_range', 'timeframe', 'timespan', 'time_window'],
+        ].map((name) => [`${name}!`]);
+        for (const names of [...periods, ...things, ...calendar, ['ids!'], ['orderIds!'], ['id[]', 'ids[]!']]) expect([names, await at(...names)]).toEqual([names, {}]);
+        const halves = [['from'], ['to', 'end_time'], ['date_from'], ['starts_before'], ['call_start_before_unix'], ['total', 'fromage'], ['start_date!'], ['as_of_date!'], ['duration!']];
+        for (const names of [...halves, ['min_price', 'max_price'], ['ids'], ['id!'], ['symbols*'], ['tags*!'], ['statuses*!'], ['code_types*!'], ['month'], ['today!'], ['date_format!']]) {
           expect(await at(...names)).toEqual({ 'unpaginated-list': 5 });
+        }
+      });
+
+      it('finds a period in the path and ids in a header, but takes the date of a request for no period', async () => {
+        const at = (path: string, ...more: object[]) => {
+          const own = Array.from(path.matchAll(/\{(\w+)\}/g), ([, name]) => ({ ...query(name), in: 'path', required: true }));
+          return lost(reads(list, [...own, ...more]), { method: 'get', path });
+        };
+        for (const path of ['/calendar/{year}/{month}/events', '/days/{date}/events', '/from/{start_date}/to/{end_date}/events']) {
+          expect([path, await at(path)]).toEqual([path, {}]);
+        }
+        for (const path of ['/from/{start_date}/events', '/shops/{ids}/events', '/shops/{shop}/events']) {
+          expect([path, await at(path)]).toEqual([path, { 'unpaginated-list': 5 }]);
+        }
+        for (const where of ['header', 'cookie']) {
+          expect(await at('/events', { ...query('X-Shop-Date'), in: where, required: true })).toEqual({ 'unpaginated-list': 5 });
+          expect(await at('/events', { ...query('X-Shop-Ids'), in: where, required: true })).toEqual({});
         }
       });
 
@@ -737,6 +1205,9 @@ describe('generator.score()', () => {
           return tools[0].issues.map(({ code, message }) => `${code}: ${message}`);
         };
         const endless = 'unpaginated-list: Nothing limits how many items the answer holds, and no input pages through them.';
+        const content = { 'application/x-www-form-urlencoded': { schema: { type: 'object', required: ['ids'], properties: { ids: TEXT } } } };
+        const byIds = reads(list, [{ name: 'q', in: 'querystring', description: 'What to return.', content }]);
+        expect((await scoreOf(documentOf({ '/orders': { get: byIds } }, { openapi: '3.2.0' }))).tools[0].issues).toEqual([]);
 
         for (const method of ['get', 'query']) {
           expect(await at(method, { limit: TEXT })).toEqual([]);
@@ -754,10 +1225,16 @@ describe('generator.score()', () => {
         const inside = { type: 'object', properties: { notes: list } };
         expect(await lost(reads(list, [page]), { method: 'get', path: '/pages/{page}/notes' })).toEqual({ 'unpaginated-list': 5 });
         expect(await lost(reads(inside, [page]), { method: 'get', path: '/pages/{page}/' })).toEqual({});
+        expect(await lost(reads(list), { method: 'get', path: '/' })).toEqual({ 'unpaginated-list': 5 });
       });
 
       it('leaves writes alone', async () => {
         expect(await lost(reads(list), { method: 'post' })).toEqual({});
+      });
+
+      it('leaves a redirect alone, which lists where else to go', async () => {
+        const responses = { '300': json(list), '400': ERROR };
+        expect(await lost(goodRead({ parameters: [], responses }), { method: 'get' })).toEqual({});
       });
 
       it('takes a credential of the document for no paging', async () => {
@@ -874,6 +1351,18 @@ describe('generator.score()', () => {
       expect((await scoreOf(documentOf(paths))).score).toBe(93);
     });
 
+    it('sorts fixes that gain the same by their code', async () => {
+      const { fixes } = await scoreOf(documentOf({ '/a': { post: good({ operationId: undefined, responses: { '200': OK } }) } }));
+      expect(fixes.map(({ code, gain }) => [code, gain])).toEqual([['missing-error-response', 10], ['missing-operation-id', 10]]);
+    });
+
+    it('leaves out the title of a tool that has none, and counts no output schema where there is none', async () => {
+      const image = { description: 'x', content: { 'image/png': {} } };
+      const tool = await toolScore(good({ summary: undefined, description: 'Draw an order of the shop.', responses: { '200': image, '400': image } }));
+      expect(tool).toMatchObject({ score: 100, outputSchemaTokens: 0 });
+      expect(tool).not.toHaveProperty('title');
+    });
+
     it('gains less than the points of an issue where a category has none left', async () => {
       const key = { name: 'X-API-Key', in: 'header', schema: { type: 'string' } };
       const [open, closed] = [{ name: 'a', in: 'query', schema: {} }, { name: 'a', in: 'query', schema: { type: 'string' } }];
@@ -961,16 +1450,35 @@ describe('generator.score()', () => {
           code: 'invalid-document',
           severity: 'error',
           points: 50,
-          message: expect.stringMatching(/^The document has 1 validation error\(s\), .* The first: /),
-          hint: expect.stringContaining('validate()'),
+          message: expect.stringMatching(/^The document has 1 validation error\(s\), .* The first: .* \(at \/info\/version\)$/),
+          hint: expect.stringContaining('generateTools()'),
         },
       ]);
     });
 
+    it('says so when the document has more errors than validation lists', async () => {
+      const parameters = Array.from({ length: 1100 }, () => ({}));
+      const { issues } = await scoreOf(documentOf({ '/orders': { post: good({ parameters }) } }));
+      expect(issues[0].message).toMatch(/^The document has more than 1000 validation error\(s\), /);
+    });
+
+    it('names the place of an error behind a $ref, which validate() does not see', async () => {
+      const Id = { name: 'id', in: 'path', description: 'The order.', schema: { type: 'string' } };
+      const operation = goodRead({ parameters: [{ $ref: '#/components/parameters/Id' }] });
+      const document = documentOf({ '/orders/{id}': { get: operation } }, { components: { parameters: { Id } } });
+      const generator = await OpenAPIToolGenerator.fromJSON(document);
+      expect(await generator.validate()).toEqual({ valid: true });
+
+      const { valid, issues } = await generator.score();
+      const place = '/paths//orders/{id}/get/parameters/0/required';
+      expect([valid, issues[0].message]).toEqual([false, expect.stringContaining(`The first: Path parameter 'id' must be required (at ${place})`)]);
+      await expect(generator.generateTools()).rejects.toMatchObject({ context: { errors: [{ path: place }] } });
+    });
+
     it('puts the errors that limit the score before every other fix', async () => {
-      const broken = { name: 'limit', in: 'query', description: 'How many.', schema: { type: 'int' } };
+      const broken = { name: 'limit', in: 'query', description: 'How many.', schema: { $ref: './limit.yaml' } };
       const paths = { '/a': { post: good({ summary: undefined, parameters: [broken] }) }, '/b': { post: good({ operationId: 'b', summary: undefined }) } };
-      const report = await scoreOf(documentOf(paths, { info: { title: 'No version' } }));
+      const report = await scoreOf(documentOf(paths, { info: { title: 'No version' } }), {}, { secureDefaults: true });
       expect(report.fixes.map(({ code, tools, gain }) => [code, tools, gain])).toEqual([
         // The two tools earn 50 and 80
         ['invalid-document', 2, 15],
@@ -1016,12 +1524,14 @@ describe('generator.score()', () => {
     });
 
     it('records the diagnostics generation records, with validation on and off', async () => {
-      const document = documentOf({ '/orders': { post: good(), query: good({ operationId: 'search' }) } });
+      // Without `servers` there is something only validation notes
+      const document = documentOf({ '/orders': { post: good(), query: good({ operationId: 'search' }) } }, { servers: undefined });
       for (const validate of [true, false]) {
         const [scored, generated] = await Promise.all([1, 2].map(() => OpenAPIToolGenerator.fromJSON(document, { validate })));
         await scored.score();
         await generated.generateTools();
         expect(scored.getDiagnostics()).toEqual(generated.getDiagnostics());
+        expect(scored.getDiagnostics().map(({ code }) => code).includes('NO_SERVERS')).toBe(validate);
         expect(scored.getDiagnostics()).not.toEqual([]);
       }
     });
@@ -1047,7 +1557,7 @@ describe('generator.score()', () => {
         '/a': { get: goodRead({ operationId: 'a', summary: `Cancel the ${red} order.`, parameters: [query(`a${red}`), query(`b${red}`, TEXT, 'x'.repeat(5000))] }) },
         '/b': { get: goodRead({ operationId: 'b', summary: `The ${red}`, responses: { '200': json({ type: 'object', properties: { [`c${red}`]: list } }) } }) },
         [`/${red}`]: { $ref: './c.yaml' },
-        '/d': { post: good({ operationId: `d${red}`, requestBody: json({ type: 'object', properties: { [`d${red}`]: { type: red } } }), parameters: [{ ...query(`${red}_api_key`), in: 'cookie' }] }) },
+        '/d': { post: good({ operationId: `d${red}`, requestBody: json({ type: 'object', properties: { [`d${red}`]: { $ref: `./${red}.yaml` } } }), parameters: [{ ...query(`${red}_api_key`), in: 'cookie' }] }) },
       };
       const report = await scoreOf(documentOf(paths, { info: { title: 'x' }, [red]: 1 }), {}, { secureDefaults: true, validate: false });
       const issues = [report, ...report.tools].flatMap((one) => one.issues);
@@ -1064,24 +1574,35 @@ describe('generator.score()', () => {
       // Nothing makes a text of this object: `String()` throws
       const description = { toString: 1, valueOf: 1 };
       const parameters = [{ name: 'token', in: 'query', schema: { type: 'string', description } }];
-      expect(await lost(good({ parameters, requestBody: undefined }))).toEqual({ 'invalid-input-schema': 30, 'undescribed-inputs': 12 });
+      expect(await lost(good({ parameters, requestBody: undefined }))).toEqual({ 'undescribed-inputs': 12 });
 
       // Not a body with the properties `0`, `1` and `2`
       const text = { type: 'object', properties: 'abc' };
-      expect(await lost(good({ requestBody: json(text) }))).toEqual({ 'invalid-input-schema': 30, 'untyped-body': 20 });
-      const { issues } = await toolScore(good({ parameters: [], requestBody: json({ ...text, minProperties: 1 }) }));
+      expect(await lost(good({ requestBody: json(text) }))).toEqual({ 'untyped-body': 20 });
+      const { content } = json({ ...text, propertyNames: { maxLength: 9 } });
+      const { issues } = await toolScore(good({ parameters: [], requestBody: { content } }));
       expect(issues.map(({ code, message }) => [code, message.replace(/^.*: /, '')])).toEqual([
-        ['invalid-input-schema', '/properties/body/properties is "abc", not a map of schemas.'],
         ['undescribed-inputs', 'body.'],
       ]);
+
+      // Nor does a response say what it returns, also one the tool leaves out
+      expect(await lost(good({ responses: { '201': json(text), '400': ERROR } }))).toEqual({ 'missing-response-schema': 5 });
+      const failure = good({ responses: { ...good().responses, '400': json(text) } });
+      expect(await lost(failure, { options: { includeAllResponses: false } })).toEqual({ 'missing-error-schema': 5 });
+
+      // As the tool has it: no title and no description of a number
+      expect(await lost(good({ summary: 2024 }))).toEqual({ 'missing-description': 20 });
+      expect(await lost(good({ summary: undefined, description: 2024 }))).toEqual({ 'missing-description': 20 });
+      expect(await lost(good({ summary: 2024, description: 'Create an order for a customer.' }))).toEqual({});
     });
 
     it('takes no longer for an endless text that every property of every tool uses', async () => {
-      const endless = (unit: string) => unit.repeat(80_000 / unit.length);
-      const text = { type: 'string', title: endless('x'), description: endless(' '), pattern: endless('[a]'), $anchor: endless('x') };
-      const properties = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`p${i}`, { $ref: '#/components/schemas/Text' }]));
+      const endless = (unit: string) => unit.repeat(160_000 / unit.length);
+      const Text = { title: endless('x'), description: endless('any '), $anchor: endless('x') };
+      const Any = { description: endless('valid ') };
+      const properties = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`p${i}`, { $ref: `#/components/schemas/${i % 2 ? 'Text' : 'Any'}` }]));
       const components = {
-        schemas: { Text: text, Body: { type: 'object', properties } },
+        schemas: { Text, Any, Body: { type: 'object', properties } },
         parameters: {
           Next: { name: endless('next_a_'), in: 'query', schema: { type: 'string' } },
           Token: { name: 'token', in: 'query', description: endless('auth '), schema: { type: 'string' } },
@@ -1099,9 +1620,94 @@ describe('generator.score()', () => {
       const report = await generator.score();
       expect(report.toolCount).toBe(length);
       expect(report.tokens).toBeGreaterThan(1e8);
-      // About 0.05 s. Read at each use, the texts take 15 s
-      expect(Date.now() - started).toBeLessThan(5000);
+      // About 0.1 s. Read whole, the texts take 20 s, and minutes at each use
+      expect(Date.now() - started).toBeLessThan(10_000);
+
+      // No pattern of the score's own reads a whole text, however fast it is
+      const patternsOfLongTexts = async (call: () => Promise<unknown>): Promise<string[]> => {
+        const exec = jest.spyOn(RegExp.prototype, 'exec');
+        try {
+          await call();
+          const { calls, contexts } = exec.mock;
+          return calls.flatMap(([read], i) => (String(read).length > 1000 ? [String(contexts[i])] : []));
+        } finally {
+          exec.mockRestore();
+        }
+      };
+      const ofGeneration = await patternsOfLongTexts(() => generator.generateTools());
+      expect(new Set(await patternsOfLongTexts(() => generator.score()))).toEqual(new Set(ofGeneration));
     }, 120_000);
+
+    describe('of a small document made to be slow', () => {
+      const S = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+      const listOf = (count: number, item: unknown) => Array.from({ length: count }, () => item);
+      const mapOf = (count: number, entry: (i: number) => [string, unknown]) => Object.fromEntries(Array.from({ length: count }, (_, i) => entry(i)));
+      /** The operations of `paths` times as many methods, which share a parameter with `wide` times as many uses of a schema */
+      const shared = (paths: number, one: object, wide: number, more: { name?: string; operation?: object; also?: object[]; root?: object } = {}) => {
+        const parameters = [{ name: more.name ?? 'q', in: 'query', schema: { anyOf: [...(more.also ?? []), S('All')] } }];
+        const additionalOperations = mapOf(paths, (i) => [`A${i}`, more.operation ?? {}]);
+        const schemas = { One: one, Some: { anyOf: listOf(wide, S('One')) }, All: { anyOf: listOf(wide, S('Some')) } };
+        const components = { schemas, pathItems: { Path: { parameters, additionalOperations } } };
+        return documentOf(mapOf(paths, (i) => [`/p${i}`, { $ref: '#/components/pathItems/Path' }]), { openapi: '3.2.0', components, ...more.root });
+      };
+      const letters = Array.from({ length: 980 }, (_, i) => String.fromCodePoint(0x4e00 + i)).join('');
+      const nested = (depth: number) => JSON.parse(`${'{"%":'.repeat(depth)}{}${'}'.repeat(depth)}`);
+      const codes = Array.from({ length: 300 }, (_, i) => String(i < 94 ? 206 + i : 306 + i));
+
+      it.each<[string, () => object, LoadOptions]>([
+        ['a $ref to a host of many letters', () => shared(1, { $ref: `https://${letters}/` }, 70), { secureDefaults: true }],
+        [
+          'a pointer of many segments that are no escapes',
+          () => shared(4, { $ref: `o:x#/x${'/%'.repeat(480)}` }, 70, { also: [{ $id: 'o:x', x: nested(481) }] }),
+          { secureDefaults: true },
+        ],
+        [
+          'a long media type in every response',
+          () => {
+            const response = { description: 'x', content: { [`application/${'\u0130'.repeat(10_000)}+json`]: {} } };
+            const root = { 'x-all': mapOf(300, (i) => [codes[i], { $ref: '#/x-one' }]), 'x-one': response };
+            return shared(20, TEXT, 1, { operation: { responses: { $ref: '#/x-all' } }, root });
+          },
+          {},
+        ],
+      ])('reads %s once', async (_, document, load) => {
+        const generator = await OpenAPIToolGenerator.fromJSON(document(), load);
+        const { length } = await generator.generateTools();
+        const started = Date.now();
+        expect((await generator.score()).toolCount).toBe(length);
+        // At most 2 s with coverage, and minutes when each use is read
+        expect(Date.now() - started).toBeLessThan(20_000);
+      }, 300_000);
+
+      it('reads a description that repeats the name once', async () => {
+        const text = '\u0130.'.repeat(100);
+        const parameters = [{ name: text, in: 'query', schema: { anyOf: listOf(1000, S('One')) } }];
+        const document = documentOf({ '/orders': { get: goodRead({ parameters }) } }, { components: { schemas: { One: { description: text } } } });
+        const generator = await OpenAPIToolGenerator.fromJSON(document);
+        // Counted, as time tells little here: 1,000 uses take only a few times as long as one
+        const read = jest.spyOn(String.prototype, 'toLowerCase');
+        try {
+          const { tools } = await generator.score();
+          expect(tools[0].issues.map(({ code }) => code)).toContain('undescribed-inputs');
+          const uses = read.mock.contexts.filter((one) => String(one).startsWith(text.slice(0, 10)));
+          expect(uses.length).toBeGreaterThan(0);
+          expect(uses.length).toBeLessThan(10);
+        } finally {
+          read.mockRestore();
+        }
+      });
+    });
+
+    it('keeps its messages short, whatever the names in them look like when they are escaped', async () => {
+      const invisible = '\u200b'.repeat(101);
+      const parameters = Array.from({ length: 10 }, (_, i) => ({ name: `${invisible}${i}`, in: 'query', schema: {} }));
+      const { issues } = await toolScore(goodRead({ parameters, summary: `Removes a ${invisible.repeat(10)}` }), { method: 'get' });
+      expect(issues.map(({ code, message }) => [code, message.length < 1500])).toEqual([
+        ['untyped-inputs', true],
+        ['undescribed-inputs', true],
+        ['unsafe-get', true],
+      ]);
+    });
   });
 
   describe('Swagger 2.0', () => {

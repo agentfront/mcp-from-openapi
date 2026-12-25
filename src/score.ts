@@ -1,13 +1,14 @@
 import { isSpecObject, jsonPointer, ownProperty, wireMethod, type OperationEntry } from 'openapi-spec';
 import type { GenerateOptions, McpOpenAPITool, ParameterMapper, ValidationErrorDetail } from './types';
-import { isReferenceObject } from './types';
+import { isReferenceObject, MAX_DIAGNOSTICS } from './types';
 import { extractExtensionSettings } from './annotations';
-import { listNames, schemaHasExample, type LintSeverity } from './lint';
+import { listNames, paginationParameters, returnsList, schemaHasExample, UNLIMITED, type LintSeverity, type Reads } from './lint';
 import { classifyBodyMediaType } from './media-type';
-import { analyzeParameters, isJsonMediaType, type ParameterSlot } from './parameter-resolver';
-import { readStatusKey } from './response-builder';
+import { once } from './once';
+import { outsideReferences, referenceTexts, type ReferenceTexts } from './outside-references';
+import { analyzeParameters, isJsonMediaType, textOf, type ParameterSlot } from './parameter-resolver';
+import { readStatusKey, responseMediaType } from './response-builder';
 import { TRUNCATION_NOTE } from './schema-builder';
-import { findSchemaProblems, patternCheck, type PatternCheck } from './schema-problem';
 import { estimateJsonTokens } from './token-report';
 import { messageText, operationPointer } from './validator';
 
@@ -48,12 +49,16 @@ const FREE_OUTPUT_TOKENS = 10000;
 const LONGEST_NAME = 100;
 
 /**
- * How much of its responses a report reads for each operation, on average:
- * their media types, and the parts of their schemas. A real one has some
- * dozens. A document can use one huge response in every operation, which costs
- * generation nothing and would take minutes to read each time.
+ * How much a report reads for each operation, on average: the responses, and
+ * the properties and parts of schemas that say no type at once. Real APIs have
+ * up to 120. A document can wrap one huge schema in another for every
+ * operation, which costs generation nothing and would take minutes to read
+ * each time. Up to this limit, reading takes about as long as making the tools.
  */
-const READS_PER_OPERATION = 1000;
+const READS_PER_OPERATION = 300;
+
+/** The description of a schema of more characters is not read: one that long says something */
+const LONGEST_READ = 1000;
 
 /** Tool count and total tokens past which agents choose worse (the defaults of `analyzeToolSet`) */
 const MANY_TOOLS = 40;
@@ -118,7 +123,7 @@ export interface ScoreFix {
 export interface ScoreReport {
   /** `SCORE_RUBRIC_VERSION` of the rules used */
   rubricVersion: number;
-  /** 0 to 100: the mean of `tools`; at most 50 when the document or the schema of a tool is invalid */
+  /** 0 to 100: the mean of `tools`; at most 50 when the document is invalid, or no client can read the schema of a tool */
   score: number;
   grade: ScoreGrade;
   /** Whether the document passes validation */
@@ -166,25 +171,36 @@ interface UnreadPath {
 /** An operation the options select: the tool it made, or why it made none. Internal. */
 export type GeneratedOperation = ToolOperation | SkippedOperation | UnreadPath;
 
-/** What is left to read of the responses of the document */
-interface Reads {
-  left: number;
-}
-
-/** What all operations of one report share */
+/**
+ * What all operations of one report share. Its functions read each text and
+ * each part of the document once: a document can use one in all operations,
+ * which costs generation nothing.
+ */
 interface Run {
   options: GenerateOptions;
   /** By its specification, a response without a schema returns nothing */
   isSwagger2: boolean;
   /** Whether a client target closed the objects of the tools: one that names no property then takes only `{}` */
   closesObjects: boolean;
-  /** The names of the tools with each description, by `keyOf` it */
-  toolsByDescription: ReadonlyMap<string, string[]>;
-  isPattern: PatternCheck;
+  /** For each tool, the names of all that have its description */
+  sameDescription: ReadonlyMap<McpOpenAPITool, string[]>;
+  /** What is left to read of the document and its tools (`READS_PER_OPERATION`) */
   reads: Reads;
-  /** `isOpen` and `endlessList` for a schema of the document: many responses can share one, so each is read once */
-  isOpen: (schema: unknown) => boolean;
-  endlessList: (schema: unknown) => string | undefined;
+  answerOf: (content: unknown) => Answer;
+  endlessList: (schema: unknown) => EndlessList | undefined;
+  /**
+   * `isOpen` for a schema of the document, as if it were one of a tool: a
+   * client target can have closed its objects, and left out what its
+   * description says
+   */
+  isOpenInTool: (schema: unknown) => boolean;
+  placeOf: (path: string) => Place;
+  /** For the start of a text (`startOf`) */
+  lettersOf: (text: string) => string;
+  namesOf: (key: string) => string[];
+  /** `pattern.exec(name)` */
+  match: (pattern: RegExp, name: string) => RegExpExecArray | null;
+  referenceTexts: ReferenceTexts;
 }
 
 interface Check {
@@ -193,16 +209,28 @@ interface Check {
   hint: string;
 }
 
+/** Where the description of a tool comes from */
+const SHOWN_TEXT = 'the summary, unless x-mcp or descriptionStrategy picks another text';
+
+/** Why a tool can show less of a schema than the document has */
+const CUT_OFF = '(a low maxSchemaDepth or dereference: false cuts them off)';
+
+const UNREAD_REFERENCE_HINT =
+  'Generate with dereference: true. For a $ref to another file or URL, let the generator read it (refResolution), ' +
+  'or move that schema into the document.';
+
 /**
  * Every check; its points and message are given where it is made. A code
- * `lint()` has too means the same there. Internal: exported for the test that
- * holds `docs/score.md` to it.
+ * `lint()` has too names the same gap there, and is given here only where it
+ * costs an agent something. Internal: exported for the test that holds
+ * `docs/score.md` to it.
  */
 export const CHECKS = {
   // About the whole document
   'invalid-document': {
     severity: 'error',
-    hint: 'Fix every error validate() lists: until then the score is at most 50.',
+    // Not `validate()`: it reads a document with only `#` references as it is, and misses what is wrong behind one
+    hint: 'Fix every error generateTools() throws, in its context.errors: until then the score is at most 50.',
   },
   'invalid-tool-schemas': {
     severity: 'error',
@@ -229,41 +257,48 @@ export const CHECKS = {
   'vague-description': {
     severity: 'info',
     category: 'discovery',
-    hint: "Say in the summary when to use the tool, or generate with descriptionStrategy 'combined' if the spec's description does.",
+    hint:
+      `Say when to use the tool in the text it shows: ${SHOWN_TEXT}. ` +
+      "descriptionStrategy 'combined' shows the spec's description too.",
   },
   'shared-description': {
     severity: 'info',
     category: 'discovery',
-    hint: 'Say in each summary what sets the tool apart from the others.',
+    hint: `Say what sets the tool apart from the others in the text it shows: ${SHOWN_TEXT}.`,
   },
   'missing-operation-id': {
     severity: 'warning',
     category: 'discovery',
     hint: 'Add a short operationId that says what the operation does: it becomes the name of the tool.',
   },
+  'hashed-name': {
+    severity: 'warning',
+    category: 'discovery',
+    hint: 'Write the operationId, or the name x-mcp sets, with letters (A to Z) or digits: the name of a tool has no other letters.',
+  },
   'duplicate-name': {
     severity: 'warning',
     category: 'discovery',
     hint:
-      'Give each operation an operationId that differs from the others in its letters or digits, ' +
+      'Give each operation an operationId that differs from the others in its letters (A to Z) or digits, ' +
       'or its own name where x-mcp or a toolNameGenerator sets it.',
   },
   'cut-name': {
     severity: 'info',
     category: 'discovery',
-    hint: 'Shorten the operationId (64 characters fit by default), or raise maxToolNameLength.',
+    hint: 'Shorten what the message names (64 characters fit by default), or raise maxToolNameLength.',
   },
   'unsafe-get': {
     severity: 'warning',
     category: 'discovery',
     hint:
       'If it does, declare it as POST, or set readOnlyHint to false in the annotations of x-mcp. ' +
-      'If not, say in the summary what it returns.',
+      `If not, start the text the tool shows with what it returns: ${SHOWN_TEXT}.`,
   },
   'invalid-input-schema': {
     severity: 'error',
     category: 'inputs',
-    hint: 'Correct the schema of the parameter or body property the message names.',
+    hint: UNREAD_REFERENCE_HINT,
   },
   'credential-input': {
     severity: 'warning',
@@ -274,32 +309,36 @@ export const CHECKS = {
     severity: 'warning',
     category: 'inputs',
     hint:
-      'List the properties of the body in its schema (a low maxSchemaDepth cuts them off), or give its ' +
-      'additionalProperties a type if it is a map. Remove requestBody if the operation takes none.',
+      `List the properties of the body in its schema ${CUT_OFF}, or say what its ` +
+      'additionalProperties take if it is a map. Where any value is right, say "any value" in the description of ' +
+      'the requestBody. Remove requestBody if the operation takes none.',
   },
   'untyped-inputs': {
     severity: 'warning',
     category: 'inputs',
     hint:
-      'Give each parameter and body property a type, a list its items, and an object its properties, ' +
-      'or the type of its additionalProperties when it is a map.',
+      'Give each parameter and body property a type of JSON Schema (integer, not int), a list its items, an ' +
+      `object its properties, and a map what its additionalProperties take ${CUT_OFF}. ` +
+      'Mark a property readOnly when everything in it is. Where any value is right, say "any value" in the description.',
   },
   'undescribed-inputs': {
     severity: 'info',
     category: 'inputs',
     hint:
-      'Describe each parameter and each property of the body; for a body that is a list, a text or a file, its schema. ' +
-      'OpenAPI 3.0 ignores a description next to a $ref.',
+      'Describe each parameter and each property of the body; a body that is a list, a text or a file, in its ' +
+      'requestBody. A description next to a $ref is not read: put the $ref in an allOf.',
   },
   'missing-request-example': {
     severity: 'info',
     category: 'inputs',
-    hint: 'Add an example to a property of the body, or to its media type and generate with includeExamples.',
+    hint:
+      'Add an example to the schema of the body, or to its media type and generate with includeExamples. ' +
+      'stripExamples removes both.',
   },
   'invalid-output-schema': {
     severity: 'error',
     category: 'outputs',
-    hint: 'Correct the schema of the response the message names.',
+    hint: UNREAD_REFERENCE_HINT,
   },
   'missing-success-response': {
     severity: 'warning',
@@ -310,8 +349,9 @@ export const CHECKS = {
     severity: 'warning',
     category: 'outputs',
     hint:
-      'Give the response a schema that lists its properties (a low maxSchemaDepth cuts them off). ' +
-      'If it returns nothing, declare 204 or an empty content.',
+      `Give the response a schema that lists its properties ${CUT_OFF}, in the media type the tool shows: ` +
+      'application/json, if it has that. A file needs only its media type (application/pdf), and in Swagger 2.0 ' +
+      'also schema: { type: file }. If it returns nothing, declare 204.',
   },
   'missing-error-response': {
     severity: 'warning',
@@ -321,7 +361,8 @@ export const CHECKS = {
   'missing-error-schema': {
     severity: 'info',
     category: 'outputs',
-    hint: 'Write one error schema that lists its properties, and use it in every error response.',
+    hint:
+      `Write one error schema that lists its properties ${CUT_OFF}, and use it in every error response.`,
   },
   'unpaginated-list': {
     severity: 'warning',
@@ -354,8 +395,8 @@ const share = (most: number, some: number, all: number): number => Math.max(1, M
 const growing = (most: number, tokens: number, free: number): number =>
   Math.min(most, Math.ceil((most * Math.log2(tokens / free)) / 3));
 
-/** Keywords that say nothing about which values a schema takes */
-const ANNOTATION_KEYWORDS = new Set([
+/** Keywords that do not say which values a schema takes, or only how many */
+const SILENT_KEYWORDS = new Set([
   '$comment',
   'default',
   'deprecated',
@@ -363,9 +404,14 @@ const ANNOTATION_KEYWORDS = new Set([
   'example',
   'examples',
   'externalDocs',
+  'maxItems',
+  'maxProperties',
+  'minItems',
+  'minProperties',
   'nullable',
   'readOnly',
   'title',
+  'uniqueItems',
   'writeOnly',
   'xml',
 ]);
@@ -381,11 +427,29 @@ const BODYLESS_METHODS = new Set(['get', 'head', 'delete', 'options', 'trace']);
 const startOf = (text: string): string => text.slice(0, 200);
 
 /**
- * A text as the key of a map: of a long one its length and its two ends.
- * Engines tell texts past 16,383 characters apart only by comparing them.
+ * A text of a tool, to cut a part from. Generation joins some (a summary and
+ * a description, a description and a note), and V8 keeps the parts until the
+ * text is read, then all of it: cut from this copy, it does not stay in every
+ * tool.
  */
-const keyOf = (text: string): string =>
-  text.length > 2000 ? `${text.length} ${text.slice(0, 1000)}${text.slice(-1000)}` : text;
+const copyOf = (text: string): string => ` ${text}`;
+const startOfShown = (text: string, length = 200): string => copyOf(text).slice(1, length + 1);
+
+/** The length of a short text. A character of Chinese, Japanese or Korean says at least as much as two letters. */
+const lengthOf = (text: string): number =>
+  text.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu, 'xx').length;
+
+/**
+ * The description of a tool as the key of a map: of a long one its length and
+ * its two ends. Engines tell texts past 16,383 characters apart only by
+ * comparing them.
+ */
+function keyOf(text: string): string {
+  if (text.length <= 2000) return text;
+  const copy = copyOf(text);
+  // Not a template, which would keep the copy
+  return [text.length, copy.slice(1, 1001), copy.slice(-1000)].join(' ');
+}
 
 /** `pageToken`, `page[token]` and `Page-Token` as `page_token` */
 const snakeCase = (name: string): string =>
@@ -395,63 +459,124 @@ const snakeCase = (name: string): string =>
     .replace(/^_|_$/g, '')
     .toLowerCase();
 
+/** The names an input or a property goes by, in snake case: its own without `x_`, and its last part (`filter[limit]`) */
+const namesOf = (key: string): string[] =>
+  [key, key.split(/[[\].]+/).filter(Boolean).at(-1) ?? ''].map((name) => snakeCase(name).replace(/^x_/, ''));
+
+/** Plurals that differ from their singular in more than the ending */
+const SINGULARS = new Map([
+  ['children', 'child'],
+  ['indices', 'index'],
+  ['matrices', 'matrix'],
+  ['people', 'person'],
+  ['quizzes', 'quiz'],
+  ['shelves', 'shelf'],
+  ['vertices', 'vertex'],
+]);
+
+/** The words of a name without their endings: `service` and `services`, `policy` and `policies` are the same */
+const stemsOf = (name: string): string[] =>
+  snakeCase(name).split('_').map((word) => (SINGULARS.get(word) ?? word).replace(/[eisy]+$/, ''));
+
 /** The name of an input that pages through a list or limits it. `token` alone is no page, nor is `page_id` or `start_date`. */
 const PAGING_NAME = new RegExp(
   `^(?:${[
-    'after|before|count|first|last|marker|max|next|rows|since|size|skip|start|top',
-    '(?:max_)?page(?:_?(?:count|cursor|index|key|limit|no|num|number|offset|size|start|token))?|pag(?:ing|ination)(?:_\\w+)?',
-    '(?:\\w+_)?per_?page|(?:current|next|start|starting)_page(?:_token)?',
-    '(?:\\w+_)?cursor(?:_\\w+)?',
-    '(?:(?:page|record|result|row|start)_)?offset',
-    '(?:(?:items?|max|page|query|records?|results?|rows?)_)?limit',
-    'starting_after|ending_before|start_(?:at|from|index|key|position|row)',
-    '(?:max|min|since)_id',
-    '(?:continuation|pagination|resume|scroll|skip|sync)_?(?:id|key|marker|token)',
-    '(?:\\w+_)?next_?(?:\\w+_)?(?:id|key|marker|token)',
-    '(?:batch|chunk|fetch|max|num|records?|results?)_?(?:count|entries|items|keys|num|records|results|rows|size)',
+    'after|before|continu(?:e|ation)|count|first|last|length|max|n|next|num|range|rows|since|size|skip|start|take|top(?:_[kn])?',
+    '(?:(?:cur|current|max|next|start|starting)_?)?page(?:_?(?:count|current|cursor|index|info|key|length|limit|no|num|number|offset|size|start|token))*',
+    'pag(?:eable|inate|ination|ing)\\w*|(?:\\w+_)?per_?page|(?:\\w+_)?cursor(?:_\\w+)?|(?:\\w+_)?marker',
+    '(?:(?:record|result|row|start|sysparm)_)?offset(?:_token)?',
+    '(?:(?:items?|max|query|records?|results?|rows?|sysparm)_)?limit',
+    'starting_after|ending_before|search_after|(?:newer|older)_than|start_?(?:at|from|index|key|position|row)',
+    '(?:after|before|first|last|last_seen|max|min|since|until)_id',
+    '(?:continuation|resume|scroll|skip|sync)_?(?:id|key|token)',
+    '(?:\\w+_)?next_?(?:\\w+_)?(?:cursor|id|key|link|token|ur[il])',
+    '(?:batch|chunk|fetch|max|max_results?|nb|num|number_of|records?|results?|skip)_?(?:count|entries|items|keys|num|records|results|rows|size)',
   ].join('|')})$`,
 );
 
-/** The edges of a period, which limits a list too: `from` and `to`, `start_time` and `end_time`, `created_after` and `created_before` */
-const PERIOD_NAMES = [
-  /^(?:(?:after|begin|from|since|start)(?:_|$)|min_(?:date|time))|_(?:after|begin|from|since|start)$/,
-  /^(?:(?:before|end|to|until)(?:_|$)|max_(?:date|time))|_(?:before|end|to|until)$/,
-];
+/**
+ * The last word of a name that can be an edge of a period, which limits a list
+ * too: `from` and `to`, `start_time` and `end_time` or `duration`,
+ * `created_after` and `created_before`. Least and most are edges only of a
+ * date or a time.
+ */
+const PERIOD_EDGE = new RegExp(
+  `^(?:\\w+_)?(?:date|time)?(?:${[
+    '(after|begin|from|gte?|oldest|since|starts?|min_?(?:date|time)\\w*|(?:date|time)_min)',
+    '(before|duration|ends?|latest|lte?|to|until|max_?(?:date|time)\\w*|(?:date|time)_max)',
+  ].join('|')})(?:date|time)?(?:_|$)`,
+);
 
-/** What a parameter that says who calls is named. In a header a prefix can come first: `xi-api-key`. */
+/** What names one thing: `id`, `symbol`. A list of them names things, and one of `tags` or `statuses` is a filter. */
+const NAMES_THINGS = /(?:^|_)(?:code|id|key|name|slug|symbol|uuid)s?$/;
+
+/** The name of a period, which limits a list when a call has to say it. A date alone is a day, but not one like `as_of_date`. */
+const PERIOD_NAME = /(?:^|_)(?:period|(?:date|time)_?(?:frame|range|span|window)|(?<!as_of_)date|day|hour|month|quarter|week|year)s?$/;
+
+/** What an answer says about a list in it or about the call, besides what `PAGING_NAME` has: `total`, `has_more` */
+const ABOUT_A_LIST = new RegExp(
+  `^(?:${[
+    '(?:first|has|is|last|next|prev|previous)_\\w+|\\w+_(?:count|id)|total(?:_(?:elements|entries|hits|items|pages|records|results|rows|size))?',
+    'code|infos|kind|_?links|\\w*meta_?data|more|object|ok|prev|previous|schemas|self|status|success|timestamp|type|ur[il]',
+  ].join('|')})$`,
+);
+
+/** What a parameter that says who calls is named. In a header a prefix can come first: `shop-api-key`. */
 const CREDENTIAL_NAME = new RegExp(
   `^(\\w+_)?(?:${[
     '(?:access|api|app|application|auth|subscription)_?key',
     '(?:access|api|auth|authentication|bearer|oauth|private)_?token',
-    'authorization|client_secret|secret_access_key',
+    'authorization|client_secret',
   ].join('|')})$`,
 );
 
 /** What a query parameter is named that can say who calls or what the call is about: its description tells */
 const AMBIGUOUS_NAME = /^(?:app_?key|application_?key|key|token)$/;
-const CREDENTIAL_TEXT = /\b(?:access|api|bearer|o?auth\w*)[ -]?(?:key|token)\b/i;
+const CREDENTIAL_TEXT = /\b(?:access|api|bearer|auth|oauth2?|authentication|authorization)[ -]?(?:key|token)\b/i;
 
-/** Properties of an answer that tell about the call, not what it returns */
-const REPORT_NAMES = new Set(['errors', 'links', 'messages', 'meta', 'warnings']);
-
-/** How a description starts when the operation changes something: `Revokes a token.` */
-const CHANGES_SOMETHING = new RegExp(
-  `^(?:${[
-    'activate|add|approve|archive|assign|block|cancel|change|clear|close|create|deactivate|delete|deny|disable|dismiss',
-    'enable|import|insert|install|invite|join|lock|merge|modify|move|mute|open|pause|post|publish|purge|push|register',
-    'reject|remove|rename|replace|reset|restart|restore|resume|revoke|rotate|save|schedule|send|set|share|start|stop',
-    'submit|suspend|sync|terminate|transfer|trigger|uninstall|unlock|update|upload',
-  ].join('|')})(?:e?s)?\\s+(?:a|all|an|any|existing|multiple|new|one|the|this|your)\\b`,
+/** A description that says any value is right. No type is missing then. */
+const TAKES_ANYTHING = new RegExp(
+  [
+    '\\b(?:arbitrary|free[- ]?form|keys? and values?|(?:key|name)[-\u2013/:]values?|(?:key|name) values? pairs?)\\b',
+    // `Any JSON value`, `with any keys`, `any key you like`. Not `if any data is wrong`, `any of the values` or `any properties not sent stay`
+    "(?<!(?:\\b(?:if|not|without)|n't) (?:\\w+ )?)\\b(?:anything|any (?!of )(?:\\w+ ){0,2}(?:data|JSON|object|type|values?|" +
+      '(?:keys?|propert(?:y|ies))(?=(?! \\w)| (?:you (?:choose|like|need|want|wish)|(?:are|is|can be) (?:accepted|allowed|used))\\b))|' +
+      'with any (?:\\w+ )?(?:keys|properties))\\b' +
+      '(?! (?:(?:is|are|will be) (?:ignored|invalid|missing|not|refused|rejected|wrong)|answers?|causes?|fails?|not|omitted|returns?)\\b)',
+    // `Has to be a valid, non-empty JSON value`, `A valid JSON object.` Not `The order, as valid JSON` or `Valid JSON of the order`
+    '\\b(?:accepts?|be|contains?|is|takes?) (?:an? )?\\[?valid\\W{1,3}(?:\\S+\\s+){0,2}\\[?JSON\\b',
+    '^(?:an? )?valid JSON(?: \\w+)?\\b(?! \\w)',
+  ].join('|'),
   'i',
 );
 
-/** What a client target adds to a description: it describes nothing */
-const TARGET_NOTES = new RegExp(
+/** Any format, and XML: as with JSON, only a schema says what is in it */
+const ANY_OR_XML = /^(?:\*|(?:application|text)\/xml(?:;|$))/;
+
+/** Properties of an answer that are not what it returns: they tell about the call, or hold related objects (JSON:API's `included`) */
+const REPORT_NAMES = new Set(['errors', 'included', 'links', 'messages', 'meta', 'warnings']);
+
+/** How a description starts when the operation changes something: `Revokes a token.`, not `Posts a user has liked.` */
+const CHANGES_SOMETHING = new RegExp(
+  `^(?:${[
+    'activate|add|approve|archive|assign|block|cancel|change|clear|close|create|deactivate|delete|den(?:y|ies)|destroy',
+    'disable|dismiss|enable|import|insert|install|invite|join|lock|merge|modif(?:y|ies)|move|mute|pause|post|publish',
+    'purge|push|register|reject',
+    'remove|rename|replace|reset|restart|restore|resume|revoke|rotate|save|schedule|send|set|share|start|stop',
+    'suspend|sync|terminate|transfer|trigger|uninstall|unlock|update|upload',
+  ].join('|')})(?:e?s)?\\s+(?:a|all|an|any|existing|multiple|new|one|the|this|your)\\b(?!\\s+\\w+\\s+(?:can|had|has|have|is|was)\\b)`,
+  'i',
+);
+
+/** What `maxProperties` or a client target adds to a description: it describes nothing */
+const ADDED_NOTES = new RegExp(
   [
+    '\\[\\d+ additional propert(?:y|ies) omitted: exceeds maxProperties\\]',
     'May be null\\.',
     'Alternative types accepted: [\\w, ]+\\.',
-    '\\d+ alternative schema variant\\(s\\) omitted for client compatibility:(?: (?:type \\w+|variant \\d+)[;.])*',
+    '\\b\\d+ alternative schema variant\\(s\\) omitted for client compatibility:(?: (?:type \\w+|variant \\d+)[;.])*',
     '\\(format: [^)]*\\)',
+    '\\[(?:Circular|External|Unresolvable) \\$ref .*',
   ].join('|'),
   'g',
 );
@@ -459,10 +584,13 @@ const TARGET_NOTES = new RegExp(
 /** Types that say nothing without the properties of the object or the items of the list */
 const CONTAINER_TYPES = new Set<unknown>([undefined, 'array', 'null', 'object']);
 
-const hasType = (schema: unknown, type: string): boolean => [ownProperty(schema, 'type')].flat().includes(type);
+/** The types of a schema. JSON Schema has seven: a longer list is a mistake, and can be endless. */
+function typesOf(schema: unknown): unknown[] {
+  const type = ownProperty(schema, 'type');
+  return Array.isArray(type) ? type.slice(0, 10) : [type];
+}
 
-/** For the schemas of a tool, which generation has bounded */
-const UNLIMITED: Reads = { left: Infinity };
+const hasType = (schema: unknown, type: string): boolean => typesOf(schema).includes(type);
 
 /** The schemas a schema combines, and its own */
 function* combined(root: unknown, reads = UNLIMITED): Iterable<unknown> {
@@ -479,7 +607,7 @@ function* combined(root: unknown, reads = UNLIMITED): Iterable<unknown> {
   }
 }
 
-/** The properties a schema names, each with its schema in every alternative that has it */
+/** The properties a schema names, each with its schema in every part that has it */
 function propertiesOf(root: unknown, reads = UNLIMITED): Map<string, unknown[]> {
   const properties = new Map<string, unknown[]>();
   for (const schema of combined(root, reads)) {
@@ -498,52 +626,85 @@ function propertiesOf(root: unknown, reads = UNLIMITED): Map<string, unknown[]> 
 
 const isDetailed = (schema: unknown, reads = UNLIMITED): boolean => propertiesOf(schema, reads).size > 0;
 
+/** Whether the description of a schema says that any value is right. Not when a depth cut took out what it is about. */
+function takesAnything(schema: unknown, match: Run['match']): boolean {
+  const description = ownProperty(schema, 'description');
+  if (typeof description !== 'string') return false;
+  if (description.length > LONGEST_READ) return true;
+  const text = startOfShown(description, LONGEST_READ);
+  return match(TAKES_ANYTHING, text) !== null && !text.includes(TRUNCATION_NOTE);
+}
+
 /**
  * Whether a schema does not say what it takes: any value, an object without
  * named properties, or a list or a combination of such. An object that is
- * closed takes only `{}`, and says so unless `ignoresClosed`.
+ * closed takes only `{}`, and says so unless `ignoresClosed`. Without `match`,
+ * no description counts.
  */
-function isOpen(root: unknown, ignoresClosed = false, reads = UNLIMITED): boolean {
+function isOpen(root: unknown, ignoresClosed: boolean, { match, reads }: Pick<Run, 'reads'> & Partial<Pick<Run, 'match'>>): boolean {
+  // Alone it says all there is to say; in a combination, nothing about the other schemas
+  if (ownProperty(root, 'type') === 'null') return false;
   const schemas = new Set([root]);
   // Grows while it is read
   for (const schema of schemas) {
     if (!isSpecObject(schema)) continue;
-    const { type, properties, required = [], additionalProperties, items, allOf, anyOf, oneOf, ...rest } = schema;
+    if (!typesOf(schema).every((name) => CONTAINER_TYPES.has(name))) return false;
+    // In `x-variants` a client target keeps the alternatives of an answer
+    const { type: _, properties, required = [], additionalProperties, items, allOf, anyOf, oneOf, 'x-variants': variants, ...rest } = schema;
     const names = [isSpecObject(properties) ? Object.keys(properties) : [], required].flat(2);
     const keywords = Object.keys(rest);
-    const parts = [additionalProperties, items, allOf, anyOf, oneOf].flat();
+    const parts = [additionalProperties, items, allOf, anyOf, oneOf, variants].flat().filter((part) => part !== undefined);
     reads.left -= names.length + keywords.length + parts.length;
     const isClosed = additionalProperties === false && !ignoresClosed;
-    const constrains = keywords.some((key) => !ANNOTATION_KEYWORDS.has(key) && !key.startsWith('x-'));
-    const isContainer = [type].flat().every((name) => CONTAINER_TYPES.has(name));
-    if (names.length > 0 || isClosed || constrains || !isContainer || reads.left < 0) return false;
+    const constrains = keywords.some((key) => !SILENT_KEYWORDS.has(key) && !key.startsWith('x-'));
+    if (names.length > 0 || isClosed || constrains || reads.left < 0) return false;
+    if (match !== undefined && takesAnything(schema, match)) return false;
     for (const part of parts) schemas.add(part);
   }
   return true;
 }
 
-/** Whether the description of an input, or of a schema it combines, says more than its name does */
-function isDescribed(root: unknown, name: string): boolean {
-  const letters = (value: string): string => startOf(value).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+/** The letters and digits of a description or a name, without the notes the library adds */
+const lettersOf = (text: string): string =>
+  text.replace(TRUNCATION_NOTE, '').replace(ADDED_NOTES, '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+/** Whether the description of an input, or of a schema it combines, says more than its name does. A `$ref` can lead to one. */
+function isDescribed(root: unknown, name: string, run: Run): boolean {
   for (const schema of combined(root)) {
+    if (isReferenceObject(schema)) return true;
     const description = ownProperty(schema, 'description');
     if (typeof description !== 'string') continue;
-    const text = startOf(description).replace(TRUNCATION_NOTE, '').replace(TARGET_NOTES, '');
-    if (/\p{L}/u.test(text) && letters(text) !== letters(name)) return true;
+    if (description.length > LONGEST_READ) return true;
+    const letters = run.lettersOf(startOfShown(description));
+    if (letters !== '' && letters !== run.lettersOf(startOf(name))) return true;
   }
   return false;
 }
 
-/** Whether a parameter says who calls, which is not the agent's to know. No security scheme can be in a path or a body. */
-function isCredential({ type, key }: ParameterMapper, schema: unknown): boolean {
+/**
+ * Whether a parameter says who calls, which is not the agent's to know. No
+ * security scheme can be in a path or a body, and one in a query that the text
+ * of the tool names (`Revoke an access token`) is what the call is about.
+ */
+function isCredential(
+  { type, key }: ParameterMapper,
+  schema: unknown,
+  { text, asksFor }: { text: string; asksFor: (name: string) => boolean },
+  run: Run,
+): boolean {
   if (type === 'path' || type === 'body') return false;
-  const name = snakeCase(key).replace(/^x_/, '');
-  if (type === 'query' && AMBIGUOUS_NAME.test(name)) {
+  const [name] = run.namesOf(startOf(key));
+  const match = run.match(CREDENTIAL_NAME, name);
+  if (type !== 'query') return name === 'token' || match !== null;
+
+  if (text.includes(`_${name}_`)) return false;
+  if (run.match(AMBIGUOUS_NAME, name)) {
     const description = ownProperty(schema, 'description');
-    return typeof description === 'string' && CREDENTIAL_TEXT.test(startOf(description));
+    return typeof description === 'string' && run.match(CREDENTIAL_TEXT, startOfShown(description)) !== null;
   }
-  const match = CREDENTIAL_NAME.exec(name);
-  return name === 'token' || (match !== null && (type !== 'query' || match[1] === undefined));
+  if (match === null || match[1] !== undefined) return false;
+  // An app has both. Alone it is the secret of one thing, such as a payment
+  return name !== 'client_secret' || asksFor('client_id');
 }
 
 /** Whether a body is a text or a file, as its media type says: its schema needs no type. A `*` says nothing. */
@@ -553,18 +714,15 @@ function isRaw({ wholeBody, serialization }: ParameterMapper, schema: unknown): 
   return ['binary', 'text'].includes(String(classifyBodyMediaType(mediaType)));
 }
 
-/** A parameter that is still a `$ref`, with `dereference: false`: its input has no name in the request */
-const isUnread = ({ key }: Partial<ParameterMapper>): boolean => key === undefined;
-
 /** What an agent fills in: a parameter, or a property of the body */
 interface Input {
   /** As a message names it */
   label: string;
-  /** Its own name in the request, in snake case */
-  name: string;
+  /** Its own name in the request */
+  key: string;
   type: ParameterMapper['type'];
   required: boolean;
-  /** More than one when alternatives of the body have the property */
+  /** More than one when several schemas the body combines have the property */
   schemas: unknown[];
   isTyped: boolean;
   isDescribed: boolean;
@@ -578,7 +736,12 @@ interface ToolInputs {
   emptyBody?: ParameterMapper;
 }
 
-function readInputs({ tool, pathItem, entry }: ToolOperation, { closesObjects }: Run): ToolInputs {
+function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): ToolInputs {
+  const isTyped = (schema: unknown): boolean => !isOpen(schema, run.closesObjects, run);
+  const about = {
+    text: `_${snakeCase(startOfShown(tool.description))}_`,
+    asksFor: once((name: string) => tool.mapper.some(({ key }) => run.namesOf(startOf(key))[0] === name)),
+  };
   const list = (owner: unknown): unknown[] => [ownProperty(owner, 'parameters')].flat();
   const declared = new Map<string, ParameterSlot>();
   for (const slot of analyzeParameters(list(pathItem), list(entry.operation)).effective) {
@@ -592,90 +755,99 @@ function readInputs({ tool, pathItem, entry }: ToolOperation, { closesObjects }:
     const { inputKey, key: name, type, required = false } = mapping;
     const schema = ownProperty(tool.inputSchema.properties, inputKey);
     // `includeSecurityInInput` makes an input of a security scheme, and a client target can leave out one that takes no value
-    if (mapping.security !== undefined || schema === undefined || isUnread(mapping)) continue;
+    if (mapping.security !== undefined || schema === undefined) continue;
 
-    const slot = declared.get(`${type} ${name}`);
-    const label = slot?.level === 'path' ? `${inputKey} (declared on the path)` : inputKey;
+    const slot = declared.get(`${mapping.wholeQuery ? 'querystring' : type} ${name}`);
+    const origin = slot?.level === 'path' ? ' (declared on the path)' : '';
+    const label = `${inputKey}${origin}`;
     const needsNoType = isRaw(mapping, schema);
-    if (isCredential(mapping, schema)) {
+    if (isCredential(mapping, schema, about, run)) {
       credentials.push(label);
-    } else if (mapping.wholeBody && !needsNoType && isOpen(schema, true)) {
+    } else if (mapping.wholeBody && !needsNoType && isOpen(schema, true, run)) {
       emptyBody = mapping;
     } else if ((mapping.wholeBody || mapping.wholeQuery) && isDetailed(schema)) {
       // A body that stays whole, with alternatives for example, is filled in property by property too
       const needed = new Set([ownProperty(schema, 'required')].flat());
       for (const [property, schemas] of propertiesOf(schema)) {
         inputs.push({
-          label: `${inputKey}.${property}`,
-          name: snakeCase(property),
+          label: `${inputKey}.${property}${origin}`,
+          key: property,
           type,
           required: needed.has(property),
           schemas,
-          isTyped: !schemas.some((one) => isOpen(one, closesObjects)),
-          isDescribed: schemas.every((one) => isDescribed(one, property)),
+          // One part can type and describe what another only narrows
+          isTyped: schemas.some(isTyped),
+          isDescribed: schemas.some((one) => isDescribed(one, property, run)),
         });
       }
     } else {
       // A parameter without a schema is invalid, and made a plain string input
-      const isBare = slot !== undefined && ['$ref', 'schema', 'content'].every((key) => ownProperty(slot.parameter, key) === undefined);
+      const isBare = slot !== undefined && ['schema', 'content'].every((key) => ownProperty(slot.parameter, key) === undefined);
       inputs.push({
         label,
-        name: snakeCase(name),
+        key: name,
         type,
         required,
         schemas: [schema],
-        isTyped: needsNoType || (!isBare && !isOpen(schema, closesObjects)),
-        isDescribed: isDescribed(schema, name),
+        isTyped: needsNoType || (!isBare && isTyped(schema)),
+        isDescribed: isDescribed(schema, name, run) || (type === 'path' && saysWhose(name, path)),
       });
     }
   }
   return { inputs, credentials, emptyBody };
 }
 
-function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { options, toolsByDescription }: Run): ScoreIssue[] {
+/** Why no client can use a schema with these `$ref`s */
+const leadsOut = (references: string[]): string =>
+  `has a $ref to something outside it, which no client can follow: ${listNames(references, LONGEST_NAME)}.`;
+
+function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { options, sameDescription }: Run): ScoreIssue[] {
   const { operation } = entry;
   const issues: ScoreIssue[] = [];
   const overrides = extractExtensionSettings(operation);
 
-  const length = tool.description.length;
-  const own = overrides.description ?? (operation.summary?.trim() || operation.description?.trim());
+  const own = overrides.description ?? (textOf(operation.summary)?.trim() || textOf(operation.description)?.trim());
   if (!own || own === `${wireMethod(entry.method)} ${path}`) {
     const message = 'Nothing says what the operation does: the agent reads only its method and path.';
     issues.push(issue('missing-description', 20, message));
   } else {
-    if (length < SHORT_DESCRIPTION) {
-      const message = `The description has only ${length} characters: '${messageText(tool.description)}'.`;
+    if (tool.description.length < SHORT_DESCRIPTION && lengthOf(tool.description) < SHORT_DESCRIPTION) {
+      const message = `The description has only ${tool.description.length} characters: '${messageText(tool.description)}'.`;
       issues.push(issue('vague-description', 5, message));
     }
     // Names one: listing the others for each tool would be quadratic
-    const sameDescription = toolsByDescription.get(keyOf(tool.description))!;
-    const other = sameDescription.find((name) => name !== tool.name);
+    const names = sameDescription.get(tool)!;
+    const other = names.find((name) => name !== tool.name);
     if (other !== undefined) {
-      const message = `${sameDescription.length - 1} other tool(s) have the same description, such as '${other}'.`;
+      const message = `${names.length - 1} other tool(s) have the same description, such as '${other}'.`;
       issues.push(issue('shared-description', 5, message));
     }
   }
 
-  const id = overrides.name || operation.operationId;
+  const id = overrides.name || textOf(operation.operationId);
   if (takenName !== undefined) {
     const message = `Another tool already has the name '${takenName}', so this one ends in a hash.`;
     issues.push(issue('duplicate-name', 8, message));
   } else if (options.namingStrategy?.toolNameGenerator === undefined) {
+    const source = overrides.name ? 'name in x-mcp' : 'operationId';
     if (!id) {
       const message = 'The operation has no operationId: the tool is named after its method and path.';
       issues.push(issue('missing-operation-id', 10, message));
-    } else if (id.length > tool.name.length && /(?:^|_)[\da-f]{8}$/.test(tool.name) && !id.includes(tool.name.slice(-8))) {
-      const message = `The operationId has ${id.length} characters, so the name is cut and ends in a hash.`;
+    } else if (!/[A-Za-z\d.-]/.test(id)) {
+      const message = `The ${source} has no character the name of a tool can have, so the name is a hash.`;
+      issues.push(issue('hashed-name', 10, message));
+    } else if (/(?:^|_)[\da-f]{8}$/.test(tool.name) && !id.includes(tool.name.slice(-8))) {
+      const message = `The ${source} has ${id.length} characters, so the name is cut and ends in a hash.`;
       issues.push(issue('cut-name', 3, message));
     }
   }
 
   // An author who sets the annotation has answered the question
   const isInferred = overrides.annotations?.readOnlyHint === undefined;
-  if (tool.annotations?.readOnlyHint && isInferred && CHANGES_SOMETHING.test(startOf(tool.description))) {
+  if (tool.annotations?.readOnlyHint && isInferred && CHANGES_SOMETHING.test(startOfShown(tool.description))) {
     const message =
       `The tool says it is read-only, as its method is ${wireMethod(entry.method)}, so a client can run it without asking. ` +
-      `Its description says it changes something: '${messageText(tool.description)}'.`;
+      `Its description says it changes something: '${messageText(startOfShown(tool.description, 201), 200)}'.`;
     issues.push(issue('unsafe-get', 10, message));
   }
   return issues;
@@ -683,12 +855,9 @@ function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { opti
 
 function inputIssues({ tool, entry }: ToolOperation, { inputs, credentials, emptyBody }: ToolInputs, run: Run): ScoreIssue[] {
   const issues: ScoreIssue[] = [];
-  const problems = findSchemaProblems(tool.inputSchema, run.isPattern);
-  if (tool.mapper.some(isUnread) || isReferenceObject(entry.operation.requestBody)) {
-    problems.push('it lacks a parameter or the body, a $ref that was not read as dereference is false');
-  }
-  if (problems.length > 0) {
-    issues.push(issue('invalid-input-schema', 30, `The input schema is not valid JSON Schema: ${listNames(problems)}.`));
+  const outside = outsideReferences(tool.inputSchema, run.referenceTexts);
+  if (outside.length > 0) {
+    issues.push(issue('invalid-input-schema', 30, `The input schema ${leadsOut(outside)}`));
   }
 
   if (credentials.length > 0) {
@@ -729,29 +898,30 @@ function inputIssues({ tool, entry }: ToolOperation, { inputs, credentials, empt
   return issues;
 }
 
-/** What a response declares for each of its media types; nothing for a reference that was not read */
-function contentOf(response: unknown, { reads }: Run): Array<[mediaType: string, media: unknown]> {
-  const content = ownProperty(response, 'content');
-  const entries = isSpecObject(content) ? Object.entries(content) : [];
-  reads.left -= entries.length;
-  return entries;
+/** What the `content` of a response says */
+interface Answer {
+  /** An empty one says that nothing is returned */
+  isEmpty: boolean;
+  /** Whether it says what is returned: with a schema, the schema of a stream's items, or a format that needs none (`image/png`) */
+  isDescribed: boolean;
+  /** The one of the media type the tool shows */
+  schema?: unknown;
 }
 
-/**
- * Whether a response says what it returns: a schema, the schema of a stream's
- * items, or a format that needs none (`image/png`). A reference that was not
- * read gets the benefit of the doubt.
- */
-function saysWhatItReturns(response: unknown, run: Run): boolean {
-  return (
-    isReferenceObject(response) ||
-    contentOf(response, run).some(
-      ([mediaType, media]) =>
-        !run.isOpen(ownProperty(media, 'schema')) ||
-        ownProperty(media, 'itemSchema') !== undefined ||
-        !(isJsonMediaType(mediaType) || mediaType.startsWith('*')),
-    )
-  );
+/** A reference that was not read says nothing about the answer, so it gets the benefit of the doubt */
+const UNREAD_ANSWER: Answer = { isEmpty: false, isDescribed: true };
+
+function readAnswer(content: unknown, run: Pick<Run, 'match' | 'reads'>): Answer {
+  if (!isSpecObject(content)) return { isEmpty: false, isDescribed: false };
+  const mediaType = responseMediaType(content);
+  if (mediaType === undefined) return { isEmpty: true, isDescribed: false };
+
+  // As OpenAPI 3.2 allows
+  if (isReferenceObject(content[mediaType])) return UNREAD_ANSWER;
+  const schema = ownProperty(content[mediaType], 'schema');
+  const needsSchema = isJsonMediaType(mediaType) || ANY_OR_XML.test(mediaType);
+  const isStream = Object.values(content).some((media) => ownProperty(media, 'itemSchema') !== undefined);
+  return { isEmpty: false, isDescribed: !needsSchema || isStream || !isOpen(schema, false, run), schema };
 }
 
 /** What the tool shows of each response, by its status: of several, a client target keeps the schemas in `x-variants` */
@@ -760,34 +930,97 @@ function shownResponses(outputSchema: unknown): Map<unknown, unknown> {
   return new Map(schemas.map((schema) => [ownProperty(schema, 'x-status-code'), schema]));
 }
 
-/** What in an answer is a list without a limit: all of it, or a property that lists objects */
-function endlessList(schema: unknown, reads: Reads): string | undefined {
+/** A list without a limit in an answer */
+interface EndlessList {
+  /** The property that holds it, or none when the answer is the list */
+  name?: string;
+  /** What the path has to name for the call to be for this list: something else than what is about a list stands beside it */
+  stem?: string;
+}
+
+/**
+ * The list without a limit an answer is, or has in a property that lists
+ * objects. Only where `lint()` sees one too (`returnsList`: exactly one such
+ * property, and no `id` beside it), and, as it costs points here, only when
+ * the objects of the property name their own properties: some APIs describe
+ * the result of every call as an object, a list or a text.
+ */
+function endlessList(schema: unknown, { reads, namesOf, match }: Pick<Run, 'reads' | 'namesOf' | 'match'>): EndlessList | undefined {
   // `items: false` closes a tuple
   const isEndless = (value: unknown): boolean =>
     hasType(value, 'array') && ownProperty(value, 'maxItems') === undefined && ownProperty(value, 'items') !== false;
-  if (isEndless(schema)) return 'the answer';
-  const properties = propertiesOf(schema, reads);
   const listsObjects = (value: unknown): boolean => isEndless(value) && isDetailed(ownProperty(value, 'items'), reads);
-  const lists = [...properties].filter(([name, schemas]) => !REPORT_NAMES.has(name) && schemas.some(listsObjects));
-  // An order has an id and lists its lines: one thing, not a page of them. Nor is one with several lists
-  return properties.has('id') || lists.length !== 1 ? undefined : `'${messageText(lists[0][0], LONGEST_NAME)}'`;
+  let list: EndlessList = {};
+  if (!isEndless(schema)) {
+    const properties = [...propertiesOf(schema, reads)].filter(([name]) => !REPORT_NAMES.has(name));
+    const found = properties.find(([, schemas]) => schemas.some(listsObjects));
+    if (found === undefined) return undefined;
+    const isPage = properties.every((property) => {
+      const [name] = namesOf(startOf(property[0]));
+      return property === found || match(ABOUT_A_LIST, name) || match(PAGING_NAME, name);
+    });
+    list = { name: found[0], ...(!isPage && { stem: stemsOf(found[0]).at(-1) }) };
+  }
+  return returnsList(schema, reads) ? list : undefined;
 }
 
-/** A problem of the output schema with the response to correct */
-function inResponse(outputSchema: unknown, problem: string): string {
-  const statusOf = (schema: unknown): unknown => ownProperty(schema, 'x-status-code');
-  const only = statusOf(outputSchema);
-  if (only !== undefined) return `response ${only || 'default'}, ${problem}`;
-  // The union of several, each with its status: `/anyOf/1/properties/id/type is ...`
-  const responses = [ownProperty(outputSchema, 'anyOf')].flat();
-  return problem.replace(/^\/anyOf\/(\d+)(?=\/)/, (_, index) => `response ${statusOf(responses[index])}, `);
+/** What a path says about the calls to it */
+interface Place {
+  /** `/orders/{id}` returns one order: a list inside it is not one to page through */
+  isOne: boolean;
+  /** The words of the path, by `stemsOf` it */
+  stems: string[];
+}
+
+const lastSegment = (path: string): string => path.split('/').filter(Boolean).at(-1) ?? '';
+
+const readPlace = (path: string): Place => ({
+  isOne: lastSegment(path).includes('{'),
+  // The end of a long path says what the call is for
+  stems: path.slice(-LONGEST_READ).split('/').filter(Boolean).flatMap(stemsOf),
+});
+
+/** Whether the name of a parameter in a path says all there is: `site_id` in `/sites/{site_id}` */
+function saysWhose(name: string, path: string): boolean {
+  if (!NAMES_THINGS.test(snakeCase(name))) return false;
+  const thing = stemsOf(name).slice(0, -1);
+  const index = path.indexOf(`{${name}}`);
+  // In `/shops/{shop_id}.json` and `/shops('{shop_id}')` too
+  const before = stemsOf(lastSegment(path.slice(Math.max(0, index - LONGEST_NAME), index)));
+  // As many words as both have: `guild_event_id` in `/events/{guild_event_id}` says more than the path
+  const words = Math.min(thing.length, before.length);
+  return words > 0 && thing.slice(-words).join() === before.slice(-words).join();
+}
+
+/** Whether the inputs of a call limit the list it returns: by a page, a period, or what they name */
+function limitsList(inputs: Input[], { namesOf, match }: Run): boolean {
+  // A path parameter (`/pages/{page}/notes`) names a thing, not a part of the list
+  const asked = inputs.filter(({ type }) => type !== 'path');
+  const parameters = asked.map(({ key, schemas: [schema] }) => ({ name: startOf(key), schema }));
+  if (paginationParameters(parameters).length > 0) return true;
+
+  // An object pages by its properties
+  const names = asked
+    .flatMap(({ key, schemas }) => [key, ...schemas.flatMap((schema) => [...propertiesOf(schema).keys()])])
+    .flatMap((key) => namesOf(startOf(key)));
+  if (names.some((name) => match(PAGING_NAME, name))) return true;
+
+  // A path can name a period too: `/calendar/{year}/{month}/events`
+  const own = inputs.map((input) => ({ ...input, name: namesOf(startOf(input.key))[0] }));
+  const edges = [...names, ...own.map(({ name }) => name)].map((name) => match(PERIOD_EDGE, name) ?? []);
+  if (edges.some(([, first]) => first !== undefined) && edges.some(([, , last]) => last !== undefined)) return true;
+  return own.some(({ name, type, required, schemas }) => {
+    if (!required) return false;
+    // A date in a header is that of the request
+    if (type !== 'header' && type !== 'cookie' && PERIOD_NAME.test(name) && !match(PERIOD_EDGE, name)) return true;
+    const isList = /(?:^|_)ids$/.test(name) || schemas.some((schema) => hasType(schema, 'array'));
+    return type !== 'path' && isList && NAMES_THINGS.test(name);
+  });
 }
 
 function outputIssues(operation: ToolOperation, inputs: Input[], run: Run): ScoreIssue[] {
-  const { outputSchema } = operation.tool;
-  const problems = findSchemaProblems(outputSchema, run.isPattern).map((problem) => inResponse(outputSchema, problem));
-  const message = `The output schema is not valid JSON Schema: ${listNames(problems)}.`;
-  const invalid = problems.length === 0 ? [] : [issue('invalid-output-schema', 25, message)];
+  const outside = outsideReferences(operation.tool.outputSchema, run.referenceTexts);
+  const invalid = outside.length === 0 ? [] : [issue('invalid-output-schema', 25, `The output schema ${leadsOut(outside)}`)];
 
   const found = run.reads.left > 0 ? responseIssues(operation, inputs, run) : [];
   // Responses that were not read to the end get the benefit of the doubt
@@ -804,30 +1037,33 @@ function responseIssues({ tool, path, entry }: ToolOperation, inputs: Input[], r
   const inClass = (...classes: string[]) => responses.filter(([key]) => classes.includes(String(readStatusKey(key))[0]));
   const keysOf = (some: typeof responses): string => listNames(some.map(([key]) => key));
   const byDefault = responses.filter(([key]) => key === 'default');
-  // A 304 is no answer of its own. `default` stands for success only when none is declared, and always for errors
-  const declaredSuccesses = inClass('2', '3').filter(([key]) => key !== '304');
+  // A 304 is no answer of its own, and any other redirect only where no 2xx is, or a 202 says that the answer comes later
+  const answers = inClass('2');
+  const redirects = answers.every(([key]) => key === '202') ? inClass('3').filter(([key]) => key !== '304') : [];
+  const declaredSuccesses = [...answers, ...redirects];
+  // `default` stands for success only when none is declared, and always for errors
   const successes = declaredSuccesses.length > 0 ? declaredSuccesses : byDefault;
   const errors = [...inClass('4', '5'), ...byDefault];
   const isHead = entry.method === 'head';
   const isRead = entry.method === 'get' || entry.method === 'query';
 
-  // An empty `content` says that nothing is returned
-  const isDeclaredEmpty = ([, response]: [string, unknown]): boolean =>
-    isSpecObject(ownProperty(response, 'content')) && contentOf(response, run).length === 0;
-  // So does none in Swagger 2.0, but a read that returns nothing is an omission. The answer to a HEAD request has no body, nor has a 204, a 205 or a redirect
-  const isEmpty = (success: [string, unknown]): boolean =>
+  const answerOf = (response: unknown): Answer =>
+    isReferenceObject(response) ? UNREAD_ANSWER : run.answerOf(ownProperty(response, 'content'));
+
+  // The answer to a HEAD request has no body, nor has a 204, a 205 or a redirect. In Swagger 2.0 one without a schema has none, but a read that returns nothing is an omission
+  const isEmpty = ([key, response]: [string, unknown]): boolean =>
     isHead ||
-    /^(?:20[45]|3)/.test(success[0]) ||
-    isDeclaredEmpty(success) ||
-    (run.isSwagger2 && !isRead && ownProperty(success[1], 'content') === undefined);
+    /^(?:20[45]|3)/.test(key) ||
+    answerOf(response).isEmpty ||
+    (run.isSwagger2 && !isRead && ownProperty(response, 'content') === undefined);
 
   const shown = shownResponses(tool.outputSchema);
   const isShown = ([key, response]: [string, unknown]): boolean => {
-    if (!saysWhatItReturns(response, run)) return false;
+    const { isDescribed, schema } = answerOf(response);
+    if (!isDescribed) return false;
     // Unless a depth cut left nothing of its schema. The tool gives `default` as 0
-    const schema = shown.get(readStatusKey(key) ?? 0);
-    const isCutAway = schema !== undefined && isOpen(schema, run.closesObjects);
-    return !isCutAway || contentOf(response, run).every(([, media]) => run.isOpen(ownProperty(media, 'schema')));
+    const left = shown.get(readStatusKey(key) ?? 0);
+    return left === undefined || !isOpen(left, run.closesObjects, run) || run.isOpenInTool(schema);
   };
 
   if (successes.length === 0) {
@@ -842,25 +1078,22 @@ function responseIssues({ tool, path, entry }: ToolOperation, inputs: Input[], r
   if (errors.length === 0) {
     const message = 'No error response is declared: the agent cannot know how a call fails.';
     issues.push(issue('missing-error-response', 10, message));
-  } else if (!isHead && !errors.some((error) => isDeclaredEmpty(error) || isShown(error))) {
+  } else if (!isHead && !errors.some((error) => answerOf(error[1]).isEmpty || isShown(error))) {
     const message = `The error responses (${keysOf(errors)}) do not say what they return.`;
     issues.push(issue('missing-error-schema', 5, message));
   }
 
-  // `GET /orders/{id}` returns one order: a list inside it is not one to page through
-  const readsOne = path.split('/').filter(Boolean).at(-1)?.includes('{');
-  // A path parameter (`/pages/{page}/notes`) names a thing, not a part of the list
-  const asked = inputs.filter(({ type }) => type !== 'path');
-  const isLimited =
-    // The ids to return limit it too
-    asked.some(({ name, required }) => PAGING_NAME.test(name) || (required && /(?:^|_)ids$/.test(name))) ||
-    PERIOD_NAMES.every((edge) => asked.some(({ name }) => edge.test(name)));
-  if (isRead && !readsOne && !isLimited) {
-    // Each schema once: many responses and media types can share one
-    const schemas = new Set(successes.flatMap(([, response]) => contentOf(response, run).map(([, media]) => ownProperty(media, 'schema'))));
-    const list = [...schemas].map(run.endlessList).find(Boolean);
-    if (list !== undefined) {
-      const message = `Nothing limits how many items ${list} holds, and no input pages through them.`;
+  const { isOne, stems } = run.placeOf(path);
+  if (isRead && !isOne) {
+    // As for `lint()`, a redirect returns none: a 300 lists where else to go
+    const lists = successes
+      .filter((success) => !redirects.includes(success))
+      .map(([, response]) => run.endlessList(answerOf(response).schema));
+    // `/subscription` with `{ plan, invoices }` returns one thing: the call is for a list that stands alone, or that the path names
+    const list = lists.find((one) => one !== undefined && (one.stem === undefined || stems.includes(one.stem)));
+    if (list !== undefined && !limitsList(inputs, run)) {
+      const holder = list.name === undefined ? 'the answer' : `'${messageText(list.name, LONGEST_NAME)}'`;
+      const message = `Nothing limits how many items ${holder} holds, and no input pages through them.`;
       issues.push(issue('unpaginated-list', 5, message));
     }
   }
@@ -887,15 +1120,6 @@ function sizeIssues({ description }: McpOpenAPITool, inputs: Input[], tokens: nu
     issues.push(issue('heavy-output-schema', growing(5, outputSchemaTokens, FREE_OUTPUT_TOKENS), message));
   }
   return issues;
-}
-
-/** `read` that reads each schema once */
-function once<T>(read: (schema: unknown) => T): (schema: unknown) => T {
-  const known = new Map<unknown, T>();
-  return (schema) => {
-    if (!known.has(schema)) known.set(schema, read(schema));
-    return known.get(schema) as T;
-  };
 }
 
 /** The points each category keeps after its issues; none goes below zero */
@@ -997,36 +1221,43 @@ export function scoreOperations(
   options: GenerateOptions,
   isSwagger2: boolean,
 ): ScoreReport {
-  const toolsByDescription = new Map<string, string[]>();
+  const namesWith = once((_description: string): string[] => []);
+  const sameDescription = new Map<McpOpenAPITool, string[]>();
   for (const { tool } of operations) {
     if (tool === undefined) continue;
-    const key = keyOf(tool.description);
-    const names = toolsByDescription.get(key);
-    if (names) names.push(tool.name);
-    else toolsByDescription.set(key, [tool.name]);
+    const names = namesWith(keyOf(tool.description));
+    names.push(tool.name);
+    sameDescription.set(tool, names);
   }
 
   // As if there were 1,000 more, so that a small document can have a large response
   const reads = { left: READS_PER_OPERATION * (operations.length + 1000) };
+  const closesObjects = options.target === 'openai';
+  const matchesOf = once((pattern: RegExp) => once((name: string) => pattern.exec(name)));
+  const names = { namesOf: once(namesOf), match: (pattern: RegExp, name: string) => matchesOf(pattern)(name) };
   const run: Run = {
     options,
     isSwagger2,
-    closesObjects: options.target === 'openai',
-    toolsByDescription,
-    isPattern: patternCheck(),
+    closesObjects,
+    sameDescription,
     reads,
-    isOpen: once((schema) => isOpen(schema, false, reads)),
-    endlessList: once((schema) => endlessList(schema, reads)),
+    answerOf: once((content) => readAnswer(content, { reads, ...names })),
+    endlessList: once((schema) => endlessList(schema, { reads, ...names })),
+    isOpenInTool: once((schema) => isOpen(schema, closesObjects, { reads })),
+    placeOf: once(readPlace),
+    lettersOf: once(lettersOf),
+    ...names,
+    referenceTexts: referenceTexts(),
   };
   const tools = operations.map((operation) => scoreOperation(operation, run));
   const sum = (value: (tool: ToolScore) => number): number => tools.reduce((total, tool) => total + value(tool), 0);
   const mean = (value: (tool: ToolScore) => number): number => sum(value) / Math.max(1, tools.length);
-  const namesOf = (some: ToolScore[]): string[] => some.flatMap(({ name }) => name ?? []);
+  const toolNames = (some: ToolScore[]): string[] => some.flatMap(({ name }) => name ?? []);
 
-  const invalid = namesOf(tools.filter((tool) => tool.issues.some(({ code }) => code.startsWith('invalid-'))));
+  const invalid = toolNames(tools.filter((tool) => tool.issues.some(({ code }) => code.startsWith('invalid-'))));
   const earned = Math.round(mean((tool) => tool.score));
   const score = errors.length > 0 || invalid.length > 0 ? Math.min(earned, UNUSABLE_MAX_SCORE) : earned;
-  const toolCount = namesOf(tools).length;
+  const toolCount = toolNames(tools).length;
   const tokens = sum((tool) => tool.tokens);
 
   const issues: ScoreIssue[] = [];
@@ -1036,15 +1267,17 @@ export function scoreOperations(
     fixes.push({ code: error.code, tools: affected, gain: error.points, hint: error.hint });
   };
   if (errors.length > 0) {
-    const first = messageText(errors[0].message, 300);
+    // Every error of the validator has a path
+    const [{ message: first, path }] = errors;
+    const count = errors.length > MAX_DIAGNOSTICS ? `more than ${MAX_DIAGNOSTICS}` : errors.length;
     const message =
-      `The document has ${errors.length} validation error(s), and generateTools() refuses it by default. ` +
-      `The first: ${first}`;
+      `The document has ${count} validation error(s), and generateTools() refuses it by default. ` +
+      `The first: ${messageText(first, 300)} (at ${messageText(path!, 300)})`;
     addError(issue('invalid-document', earned - score, message), tools.length);
   }
   if (invalid.length > 0) {
     const message =
-      `${invalid.length} tool(s) have a schema that is not valid JSON Schema: ${listNames(invalid)}. ` +
+      `${invalid.length} tool(s) have a schema no client can read: ${listNames(invalid)}. ` +
       'One can be enough for a client, or the API of a model, to refuse all tools.';
     addError(issue('invalid-tool-schemas', earned - score, message), invalid.length);
   }

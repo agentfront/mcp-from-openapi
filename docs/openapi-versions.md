@@ -102,7 +102,7 @@ Swagger 2.0 (the OpenAPI Specification 2.0, declared with `swagger: "2.0"`) is r
 1. Overlays apply to the 2.0 document as written.
 2. `$ref`s are resolved: local ones, and references to other files or URLs under the same `refResolution` rules as for any version. This is why a 2.0 document needs `dereference: true` (the default).
 3. The dereferenced document is validated with the 2.0 rules (skipped with `validate: false`).
-4. `upgradeSwagger2` converts it to OpenAPI 3.0.3, once, at the first `generateTools()`, `generateTool()` or `lint()`.
+4. `upgradeSwagger2` converts it to OpenAPI 3.0.3, once, at the first `generateTools()`, `generateTool()`, `lint()` or `score()`.
 5. Tools are generated from the conversion.
 
 What the conversion could not carry over exactly is recorded in `getDiagnostics()` with the `SWAGGER_*` codes (see [Diagnostics](#diagnostics)). Split documents work: a parameter, response or definition in another file is inline by the time it is converted, and is converted in the context of each operation that uses it.
@@ -147,7 +147,7 @@ tool.outputSchema.items.properties.name; // { type: ['string', 'null'] }
 
 1. **As loaded** (after overlays): `swagger: "2.0"`, `$ref`s in place.
 2. **Dereferenced, still 2.0**: after `validate()` on a document that references other documents (a `$ref` that does not start with `#`). A document with only `#` references is not dereferenced by `validate()`, so it stays in state 1.
-3. **Converted**: after the first `generateTools()`, `generateTool()` or `lint()`, the OpenAPI 3.0.3 document the tools are generated from.
+3. **Converted**: after the first `generateTools()`, `generateTool()`, `lint()` or `score()`, the OpenAPI 3.0.3 document the tools are generated from.
 
 `getSpecVersion()` reports the declared Swagger 2.0 in every state. `validate()` always validates the 2.0 document, never the conversion, so its paths point into the document you wrote.
 
@@ -157,7 +157,7 @@ The converter reads a dereferenced document, so a 2.0 document loaded with `dere
 
 | Method | What it does |
 | --- | --- |
-| `generateTools()`, `generateTool()`, `lint()` | Throw a `ParseError` whose message is the finding's and whose `context.errors` is `[{ message, path: '/swagger', code: 'DEREFERENCE_REQUIRED' }]` |
+| `generateTools()`, `generateTool()`, `lint()`, `score()` | Throw a `ParseError` whose message is the finding's and whose `context.errors` is `[{ message, path: '/swagger', code: 'DEREFERENCE_REQUIRED' }]` |
 | `validate()` | Does not throw: `{ valid: false, errors: [that one error] }` |
 | `getSpecVersion()`, `getDiagnostics()` | Unchanged: the declared version is read as always, and `DEREFERENCE_REQUIRED` is never a `getDiagnostics()` entry |
 
@@ -194,7 +194,7 @@ A 2.0 document states `consumes`, `produces` and path-level parameters once, and
 | Limit | Value | What happens past it |
 | --- | --- | --- |
 | Distinct media types kept from one `consumes` or `produces` list (`MAX_MEDIA_TYPES_PER_LIST`) | 32 | The first 32, in order and without duplicates, are kept and the rest ignored: one `SWAGGER_MEDIA_TYPE_LIMIT` warning for the document says how many lists were cut and how many media types were dropped |
-| Entries the conversion creates in the maps it builds (`MAX_CONVERSION_ENTRIES`): media types of request bodies and responses, form `encoding` entries, response headers and form body properties | 1,000,000 | The conversion is abandoned. `generateTools()`, `generateTool()` and `lint()` throw a `ParseError` whose `context` is `{ code: 'SWAGGER_CONVERSION_TOO_LARGE', maxEntries: 1000000 }` (the same error on every later call), and `getDiagnostics()` has the `SWAGGER_CONVERSION_TOO_LARGE` warning. The standalone `lintDocument` does not throw: it returns one `swagger-conversion-too-large` error finding with `path` `''`. `upgradeSwagger2` returns `tooLarge: true` and a document with no paths |
+| Entries the conversion creates in the maps it builds (`MAX_CONVERSION_ENTRIES`): media types of request bodies and responses, form `encoding` entries, response headers and form body properties | 1,000,000 | The conversion is abandoned. `generateTools()`, `generateTool()`, `lint()` and `score()` throw a `ParseError` whose `context` is `{ code: 'SWAGGER_CONVERSION_TOO_LARGE', maxEntries: 1000000 }` (the same error on every later call), and `getDiagnostics()` has the `SWAGGER_CONVERSION_TOO_LARGE` warning. The standalone `lintDocument` does not throw: it returns one `swagger-conversion-too-large` error finding with `path` `''`. `upgradeSwagger2` returns `tooLarge: true` and a document with no paths |
 
 ```typescript
 const media = Array.from({ length: 40 }, (_, index) => `application/vnd.example.v${index}+json`);
@@ -638,7 +638,7 @@ The list grows as the generator works:
 
 1. **On load**: each overlay action (`LoadOptions.overlays`) whose target matched nothing, a problem with the declared version (a 3.x minor newer than 3.2, both `openapi` and `swagger`, a version that cannot be processed), why `$self` is ignored when the document has one that is, and a retrieval URI that is too long to be used. The declared version itself is not a diagnostic: `getSpecVersion()` reports it.
 2. **At the first generation with `validate: true`**: the validator's warnings.
-3. **Swagger 2.0 only, at the first generation or `lint()`, after validation**: what the conversion to OpenAPI 3.0 could not carry over exactly (the `SWAGGER_*` codes, and `FEATURE_NEWER_THAN_DECLARED_VERSION` for a `trace`, `query` or `additionalOperations` field). It runs with `validate: false` too. Their `path` points into the 2.0 document.
+3. **Swagger 2.0 only, at the first generation, `lint()` or `score()`, after validation**: what the conversion to OpenAPI 3.0 could not carry over exactly (the `SWAGGER_*` codes, and `FEATURE_NEWER_THAN_DECLARED_VERSION` for a `trace`, `query` or `additionalOperations` field). It runs with `validate: false` too. Their `path` points into the 2.0 document.
 4. **While generating**: everything the generator skips or ignores. `generateTools()` walks every path; `generateTool()` records the findings of the path item and operation it builds. For a Swagger 2.0 document a finding about a parameter names the parameter's index in the 2.0 document (see [Which diagnostic points where](#which-diagnostic-points-where)).
 
 With `validate: false` the second stage never happens. `generator.validate()` returns its own `ValidationResult` and does not add to the list.
@@ -686,7 +686,7 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `SWAGGER_FILE_OUTSIDE_FORM_DATA` | `type: file` outside an `in: formData` parameter or a response schema (a query parameter, a header, an Items Object); converted to a binary string anyway | Conversion |
 | `SWAGGER_UNSUPPORTED_SECURITY_SCHEME` | A security definition of an unknown `type`, or an `oauth2` whose `flow` is not `implicit`, `password`, `application` or `accessCode`; the scheme is not converted, so a requirement that names it is dropped with `UNRESOLVED_SECURITY_SCHEME`, and an operation left with no requirement is skipped (`UNSATISFIABLE_SECURITY`), whether or not other schemes exist (see [Security](./security.md#requirements-that-name-an-undefined-scheme)) | Conversion |
 | `SWAGGER_MEDIA_TYPE_LIMIT` | A `consumes` or `produces` list holds more than `MAX_MEDIA_TYPES_PER_LIST` (32) distinct media types; the first 32 of each are kept. One diagnostic for the document, which says how many lists and media types; `path` is the first list cut | Conversion |
-| `SWAGGER_CONVERSION_TOO_LARGE` | The conversion would create more than `MAX_CONVERSION_ENTRIES` (1,000,000) entries and is abandoned: `generateTools()`, `generateTool()` and `lint()` throw a `ParseError` (see [Limits](#limits)). `path` is the root (`''`) | Conversion |
+| `SWAGGER_CONVERSION_TOO_LARGE` | The conversion would create more than `MAX_CONVERSION_ENTRIES` (1,000,000) entries and is abandoned: `generateTools()`, `generateTool()`, `lint()` and `score()` throw a `ParseError` (see [Limits](#limits)). `path` is the root (`''`) | Conversion |
 | `UNRESOLVED_SECURITY_SCHEME` | A Security Requirement object names a scheme that `components.securitySchemes` does not define, and that (in a 3.2 or newer document) is not a URI naming a scheme of this document: a scheme in another document is not read. One diagnostic per missing scheme; the whole object is dropped | Generation |
 | `INVALID_SECURITY_REQUIREMENT` | A Security Requirement is not an object; it is dropped. Also an operation's `security` that is not a list (`false`, `{}`, `"x"`): the document's requirements apply, as for an operation without `security` | Generation |
 | `UNSATISFIABLE_SECURITY` | Every Security Requirement of an operation was dropped, so no way to authenticate is known; the operation makes no tool | Generation |
@@ -713,7 +713,7 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `SCHEMA_DEPTH_REDUCED` | A tool's input, output or stream item schema exceeds `maxSchemaNodes` at `maxSchemaDepth`, so it is cut at the deepest depth where it fits; the message names the schema and the depth. The tool is still made (see [maxSchemaNodes](./configuration.md#maxschemanodes)) | Generation |
 | `EXAMPLES_OMITTED` | Examples of a tool's input, output or stream item schema are left out: one must not show a `readOnly` (input) or `writeOnly` (output) value, and the examples and their schemas repeat or contain each other so much that finding these values takes more steps than `maxSchemaNodes` allows. The tool is still made (see [includeExamples](./configuration.md#includeexamples)) | Generation |
 | `UNREADABLE_REFERENCE` | **A validation error only, never a `getDiagnostics()` entry.** `generator.validate()` returns it, instead of throwing, for a `$ref` it cannot read (refused by a `refResolution` rule, missing, not JSON or YAML, a pointer that leads nowhere, ...). `message` is the `ParseError` message of generation without its prefix; `path` is the JSON Pointer of the `$ref` when it is in the document itself | `validate()` result |
-| `DEREFERENCE_REQUIRED` | **A validation error only, never a `getDiagnostics()` entry.** A Swagger 2.0 document loaded with `dereference: false`, which the conversion cannot read. `generator.validate()` returns it; generation and `lint()` throw a `ParseError` that carries it in `context.errors`. `path` is `/swagger` | `validate()` result, `ParseError` |
+| `DEREFERENCE_REQUIRED` | **A validation error only, never a `getDiagnostics()` entry.** A Swagger 2.0 document loaded with `dereference: false`, which the conversion cannot read. `generator.validate()` returns it; generation, `lint()` and `score()` throw a `ParseError` that carries it in `context.errors`. `path` is `/swagger` | `validate()` result, `ParseError` |
 | `DIAGNOSTICS_TRUNCATED` | The list reached `MAX_DIAGNOSTICS`; findings after it were not recorded, and the message counts the warnings and the infos left out (see [Limits and escaping](#limits-and-escaping)). Or the schemas hold more than 100 mistakes: the message counts those not listed | Last entry; for the schemas, after the 100 `INVALID_SCHEMA` entries |
 
 The table lists every code of `DIAGNOSTIC_CODES`: the spec layer's own (`SPEC_DIAGNOSTIC_CODES`: the declared version, the Path Item walk, the Swagger 2.0 conversion) and the generator's. Three things to know when reading it:

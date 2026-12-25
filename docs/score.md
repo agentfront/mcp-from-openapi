@@ -12,22 +12,22 @@ report.score; // 87
 report.grade; // 'B'
 report.categories; // { discovery: 96, inputs: 85, outputs: 71, size: 100 }
 report.toolCount; // 19
-report.tokens; // 2343
+report.tokens; // 2337
 report.fixes[0];
 // { code: 'missing-error-schema', tools: 19, gain: 5,
-//   hint: 'Write one error schema that lists its properties, and use it in every error response.' }
+//   hint: 'Write one error schema that lists its properties (a low maxSchemaDepth or dereference: false cuts them off), and use it in every error response.' }
 ```
 
 It runs wherever the library does, in Node, a browser or a worker, and calls no model and no API: the same document and options always give the same report. The only requests are those of generation, which reads a `$ref` to another document; [`secureDefaults: true`](./ssrf-prevention.md) turns them off. To try it on a spec of your own, run [the example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score): `node examples/score/example.mjs ./openapi.yaml`.
 
 ## What It Asks
 
-| Category    | Points | Question                                                                                       |
-| ----------- | ------ | ---------------------------------------------------------------------------------------------- |
-| `discovery` | 30     | Can an agent find the tool? Its name, its description, and whether another tool has the same    |
-| `inputs`    | 30     | Can it fill in the inputs? Valid schemas, types, descriptions, a body that says what to send    |
-| `outputs`   | 25     | Can it understand the answer? Schemas for the success and for the errors, lists with a limit    |
-| `size`      | 15     | Can it afford the tool? The tokens it takes in every conversation                              |
+| Category    | Points | Question                                                                                      |
+| ----------- | ------ | --------------------------------------------------------------------------------------------- |
+| `discovery` | 30     | Can an agent find the tool? Its name, its description, and whether another tool has the same  |
+| `inputs`    | 30     | Can it fill in the inputs? Types, descriptions, a body that says what to send, no credentials |
+| `outputs`   | 25     | Can it understand the answer? Schemas for the success and for the errors, lists with a limit  |
+| `size`      | 15     | Can it afford the tool? The tokens it takes in every conversation                             |
 
 A tool starts with 100 points and each issue takes some from its category, which never goes below zero. The score of the document is the mean of its tools. An operation that makes no tool counts as 0, and so does a path whose `$ref` was not read, as one operation: nothing says which ones it has.
 
@@ -39,8 +39,10 @@ Grades: A from 90, B from 80, C from 70, D from 60, F below.
 
 Two issues can keep an agent from getting any tool at all, so a document with one of them scores at most 50:
 
-- `invalid-document`: validation finds an error, so `generateTools()` refuses the document by default. `score()` never does.
-- `invalid-tool-schemas`: the schema of a tool is not valid JSON Schema (`type: int`, `required: true` on a property). `validate()` does not look into schemas and accepts these, but one is enough to lose every tool. The client of the official MCP SDK v1 lists no tool at all when one has an output schema it cannot compile. With SDK v2, `registerTool` throws, for an input schema too.
+- `invalid-document`: validation finds an error, so `generateTools()` refuses the document by default. `score()` never does. The message names the first error and its place, and the `ParseError` of `generateTools()` has them all in `context.errors` (the first 1,000).
+- `invalid-tool-schemas`: the schema of a tool has a `$ref` to something outside it, which no client can follow. The generator leaves one there with [`dereference: false`](./configuration.md#without-dereferencing), or when it leads to a file or URL it was not allowed to read (`secureDefaults: true`). One is enough to lose every tool: the client of the official MCP SDK v1 lists no tool at all when one has an output schema it cannot compile. With SDK v2 the server does not get that far, as `fromJsonSchema` throws, for an input schema too.
+
+A mistake in a schema costs less. The generator [leaves the keyword out](./openapi-versions.md#a-mistake-in-a-schema-costs-its-keyword-not-the-tools), so the tools keep working, and `type: int` only makes an input that does not say what it takes (`untyped-inputs`). `validate()` lists these mistakes as `INVALID_SCHEMA` warnings.
 
 ## Judged as the Agent Sees It
 
@@ -53,9 +55,12 @@ await generator.score({ descriptionStrategy: 'combined', maxSchemaDepth: 4, incl
 What the document says but a tool does not show counts as missing. By default that is:
 
 - the `description` of an operation that has a `summary` (`descriptionStrategy: 'combined'` shows both);
-- an `example` of a whole request body or parameter (`includeExamples: true` shows it);
-- a `description` next to a `$ref` in OpenAPI 3.0, which that version ignores;
-- everything in a schema below `maxSchemaDepth`.
+- an `example` of a parameter or of a media type (`includeExamples: true` shows it), but not one in a schema;
+- a `description` next to a `$ref` (the `$ref` in an `allOf` keeps it);
+- everything in a schema below `maxSchemaDepth`;
+- every media type of a response but one: `application/json`, if it has that.
+
+A response counts as the document declares it, also where the output schema has no place for it: a `default` beside others, or all but one with `includeAllResponses: false`. Only a depth cut that leaves nothing of its schema counts.
 
 ## The Report
 
@@ -66,7 +71,7 @@ const pet = report.tools.find((tool) => tool.name === 'deletePet');
 //   pointer: '/paths/~1pet~1{petId}/delete',   <- where to fix it
 //   score: 75, grade: 'C',
 //   categories: { discovery: 83, inputs: 67, outputs: 60, size: 100 },
-//   tokens: 85,               <- name, description and input schema: what a model reads
+//   tokens: 79,               <- name, description and input schema: what a model reads
 //   outputSchemaTokens: 52,   <- for a server that sends the output schema too
 //   issues: [
 //     { code: 'credential-input', severity: 'warning', category: 'inputs', points: 10,
@@ -131,8 +136,9 @@ after.score; // 85
 | `missing-description`  | `warning` | 20     | The operation has no summary and no description |
 | `missing-operation-id` | `warning` | 10     | It has no `operationId`, so the tool is named after its method and path |
 | `unsafe-get`           | `warning` | 10     | The tool says it is read-only, as its method is GET, HEAD, OPTIONS, TRACE or QUERY, but its description starts with what it changes: "Cancel an order". A client can then run it without asking |
+| `hashed-name`          | `warning` | 10     | The `operationId` has no character a name can have (`注文`), so the name is a hash |
 | `duplicate-name`       | `warning` | 8      | Another tool took the name (a repeated `operationId`, for one), so this one ends in a hash |
-| `vague-description`    | `info`    | 5      | The description of the tool has fewer than 20 characters |
+| `vague-description`    | `info`    | 5      | The description of the tool has fewer than 20 characters; a Chinese, Japanese or Korean one counts as two |
 | `shared-description`   | `info`    | 5      | Another tool has the same description |
 | `cut-name`             | `info`    | 3      | The `operationId` is too long for a name, which is cut and ends in a hash |
 
@@ -142,33 +148,35 @@ A name, a description or a `readOnlyHint` set by an [`x-mcp` extension](./annota
 
 | Code                      | Severity  | Points   | When |
 | ------------------------- | --------- | -------- | ---- |
-| `invalid-input-schema`    | `error`   | 30       | The input schema is not valid JSON Schema 2020-12, holds a `$ref` to something outside it, or lacks an input because of `dereference: false` |
-| `untyped-body`            | `warning` | 20 or 5  | The body names no field (`{ type: object }`). 5 when its schema has `additionalProperties: false` and so takes only `{}`, or when it is optional on GET, HEAD, DELETE, OPTIONS or TRACE |
+| `invalid-input-schema`    | `error`   | 30       | The input schema has a `$ref` to something outside it |
+| `untyped-body`            | `warning` | 20 or 5  | The body names no field (`{ type: object }`). 5 when it takes only `{}` (`additionalProperties: false`; an optional one is no input and costs nothing), or when it is optional on GET, HEAD, DELETE, OPTIONS or TRACE |
 | `untyped-inputs`          | `warning` | up to 15 | An input does not say what it takes. By share: 5 for one input of three |
 | `undescribed-inputs`      | `info`    | up to 12 | An input has no description, or one that only repeats its name. By share |
 | `credential-input`        | `warning` | 10       | The agent has to fill in an API key or a token, as a parameter instead of a security scheme |
 | `missing-request-example` | `info`    | 3        | The body has nested objects and the tool shows no example of it |
 
-An input is a parameter, or a property of the body: its first level, not what is nested below. It **does not say what it takes** when it has no type, is an object without properties, or is a list without `items`. A map whose `additionalProperties` have a type does, as does an `enum` or a `pattern` without a type. A body that is a file or a text needs no type, as its media type says what it is (`application/octet-stream`, `text/plain`).
+An input is a parameter, or a property of the body: its first level, not what is nested below. It **does not say what it takes** when it has no type, or one JSON Schema does not know (`int`), is an object without properties, or is a list without `items`. A map does when its `additionalProperties` do, as does an `enum` or a `pattern` without a type. A body that is a file or a text needs no type, as its media type says what it is (`application/octet-stream`, `text/plain`). Where any value is right, its description or that of the part without a type can say so: `any value`, `arbitrary`, `free-form`, `key-value pairs`, `must be valid JSON`. The tool has to show those words: the description of a parameter or of a `requestBody` takes the place of its schema's, and an object or a list that `maxSchemaDepth` cut off counts as one that does not say what it takes.
 
-Its **description** can also be the one of a component it refers to, or of a part of its `allOf`, `anyOf` or `oneOf`.
+Its **description** can also be the one of a component it refers to, or of a part of its `allOf`, `anyOf` or `oneOf`. When several schemas of a body have a property, one that says its type and one that describes it are enough: another can just narrow it (`enum: [card]`). For a body that is one input, such as a list or a file, it is the one of the `requestBody`, else of its schema. An id in the path needs none when its name says whose it is: `site_id` in `/sites/{site_id}`, but not `id`.
 
-**Credentials** are recognised by name (`api_key`, `X-API-Key`, `access_token`) in a query, a header or a cookie. A query parameter named `token`, `key`, `app_key` or `application_key` counts only when its description says that it is one. What a security scheme covers is no input at all, unless you ask for it with `includeSecurityInInput`, and is never judged.
+**Credentials** are recognised by name (`api_key`, `X-API-Key`, `access_token`) in a query, a header or a cookie. A query parameter named `token`, `key`, `app_key` or `application_key` counts only when its description says that it is one, `client_secret` only next to a `client_id`, and none in a query does when the description of the tool names it: `access_token` is what "Revoke an access token" is about. Of both descriptions the first 200 characters count. What a security scheme covers is no input at all, unless you ask for it with `includeSecurityInInput`, and is never judged.
 
 ### Outputs
 
 | Code                       | Severity  | Points  | When |
 | -------------------------- | --------- | ------- | ---- |
-| `invalid-output-schema`    | `error`   | 25      | The output schema is not valid JSON Schema (2020-12, or the older dialect its `$schema` names), holds a `$ref` to something outside it, or has a `$schema` that version 2 of the official SDK refuses, such as draft-04 |
+| `invalid-output-schema`    | `error`   | 25      | The output schema has a `$ref` to something outside it |
 | `missing-success-response` | `warning` | 15      | No 2xx, 3xx or `default` response. A 304 alone is none, as it is no answer of its own |
 | `missing-response-schema`  | `warning` | 12 or 5 | No success response says what it returns. 12 for GET and QUERY, where the answer is all the call is for |
 | `missing-error-response`   | `warning` | 10      | No 4xx, 5xx or `default` response |
 | `missing-error-schema`     | `info`    | 5       | No error response says what it returns |
 | `unpaginated-list`         | `warning` | 5       | A GET or QUERY returns a list without a limit |
 
-A response **says what it returns** with a schema that names properties or a type, the `itemSchema` of a stream, or a media type that needs no schema (`image/png`). A success that returns nothing says so with 204, 205, a redirect or an empty `content: {}`, an error with `content: {}`. HEAD never needs a schema. In Swagger 2.0 a response without a `schema` returns nothing by definition, which is accepted for the success of anything but a GET.
+A response **says what it returns** with a schema that names properties or a type (or says that any value is right, as an input can), the `itemSchema` of a stream, or a media type that needs no schema (`image/png`; JSON and XML need one). A success that returns nothing says so with 204, 205 or an empty `content: {}`, an error with `content: {}`. A redirect is the success only where no 2xx is declared, or a 202 says that the answer comes later. HEAD never needs a schema. In Swagger 2.0 a response without a `schema` returns nothing by definition. That is accepted for the success of anything but a GET, and not for an error, where a schema is nearly always just missing.
 
-**A list without a limit** is an array, or an object whose one list of objects is what the call is for (`{ data: [...], next: ... }`), without `maxItems`. It has a limit when an input pages through it (`limit`, `page[size]`, `pageToken`, `cursor`, `offset`, ...), when two set a period (`from` and `to`, `created_after` and `created_before`), or when one names the things to return (a required `ids`). An object with an `id` is one thing, and so is what a path returns that ends in a parameter (`/orders/{id}`).
+**A list without a limit** is an array, or an object whose one list of objects is what the call is for, without `maxItems`. The call is for a list the path names (`/orders` with `orders`), or that stands alone or only beside what tells about it (`{ data, next, total }`). So `/subscription` with `{ plan, invoices }` returns one thing, as does an object with an `id` or with several such lists, and a path that ends in a parameter (`/orders/{id}`).
+
+It has a limit when an input pages through it (`limit`, `page[size]`, `pageToken`, `cursor`, `X-Per-Page`, ...), also as a property of an object (`filter: { limit }`), when two set a period (`from` and `to`, `created_after` and `created_before`, `start` and `duration`), or when a required one names a period (`date`, `month`, `date_range`, but not `start_date` alone, `as_of_date` or a date in a header) or the things to return (`ids`, or a list of `symbols`). A period can be in the path too: `/calendar/{year}/{month}/events`. [`lint()`](./curation.md#lint) has the same finding and gives it more often, as it takes no points: it does not ask what the call is for, knows no period and no ids, and also counts a list of objects that name no property.
 
 ### Size
 
@@ -187,20 +195,24 @@ A response **says what it returns** with a schema that names properties or a typ
 | `no-operations`        | `error`   | 100        | The document has no operation, or the options select none |
 | `large-tool-set`       | `warning` | 0          | More than 40 tools or 10,000 tokens |
 
-A parameter can be declared on the path instead of the operation, which is what `pointer` names. A message that lists inputs then says so: `id (declared on the path)`. The message of an `invalid-input-schema` names the place in the schema of the tool.
+A parameter can be declared on the path instead of the operation, which is what `pointer` names. A message that lists inputs then says so: `id (declared on the path)`. The message of an `invalid-input-schema` or an `invalid-output-schema` names each `$ref` as the document writes it.
 
 ### What Is Not Read
 
-`score()` stays close to the time `generateTools()` takes, also for a document made to be slow. So a few things are taken for right, unread, and cost nothing:
+`score()` makes the tools, then reads them: for the largest real APIs that takes 1.1 to 1.4 times as long as `generateTools()` alone. So that a document made to be slow does not take minutes, a few things are taken for right, unread, and cost nothing:
 
-- a `pattern`, `$ref`, `$id` or `$anchor` of more than 1,000 characters, and patterns past 100,000 characters together;
-- the responses, once the document has gone past 1,000 of their media types and parts of schemas for each operation, plus 1,000,000. The largest real APIs we know reach 2% of that.
+- a `$ref`, `$id` or `$anchor` of more than 1,000 characters (255 for a URI or a `#name` that is not ASCII);
+- the description of a schema, when it has more than 1,000 characters: one that long says something;
+- the start of a path, before its last 1,000 characters;
+- what an input takes and what a response returns, once the document has gone past 300 responses, properties and parts of schemas for each operation, plus 300,000. The largest real APIs we know reach 14% of that.
+
+And `shared-description` compares descriptions of more than 2,000 characters by their length, their first 1,000 and their last 1,000.
 
 ## `score()`, `lint()` or `validate()`?
 
-- `validate()` says whether the document follows the OpenAPI specification.
+- `validate()` says whether the document follows the OpenAPI specification, and names the mistakes in its schemas.
 - [`lint()`](./curation.md#lint) lists what to improve in the document, whatever you generate from it.
-- `score()` judges the tools, adds what neither looks at (invalid schemas, error responses, bodies that say nothing, credentials, what the options leave out), and says what each issue costs.
+- `score()` judges the tools, adds what neither looks at (error responses, bodies that say nothing, credentials, what the options leave out), and says what each issue costs.
 
 `score()` throws only what `lint()` throws, for a document it cannot read (a Swagger 2.0 document needs `dereference: true`), and the `SchemaError` of [`maxTotalSchemaNodes`](./configuration.md). It is not a test with a real agent: it cannot tell a wrong description from a right one, or a good name from a bad one.
 

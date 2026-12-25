@@ -35,10 +35,9 @@ describe('estimateJsonTokens', () => {
     expect(estimateJsonTokens('\n'.repeat(98))).toBe(25);
   });
 
-  it('counts a value nested deeper than JSON.stringify can write', () => {
+  it('counts a value nested 100,000 levels deep', () => {
     let value: unknown = 'the end';
     for (let i = 0; i < 100_000; i++) value = [value];
-    expect(() => JSON.stringify(value)).toThrow(RangeError);
     expect(estimateJsonTokens(value)).toBe(Math.ceil((200_000 + 9) / 4));
   });
 });
