@@ -40,8 +40,9 @@ import {
   wireMethod,
   type SpecDiagnostic,
 } from 'openapi-spec';
-import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens } from './base-uri';
+import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens, referenceFollower } from './base-uri';
 import { assertBoundedExpansion } from './json-copy';
+import { operationOrigins, valueComparer } from './operation-origins';
 import { parseYamlText } from './yaml-document';
 import type {
   GenerateOptions,
@@ -554,7 +555,7 @@ function operationLayout(document: object) {
 }
 
 /** Whether `value` is a `$ref` object (a string `$ref`, as dereferencing reads it). */
-function isReference(value: unknown): boolean {
+function isReference(value: unknown): value is { $ref: string } {
   return typeof ownProperty(value, '$ref') === 'string';
 }
 
@@ -604,28 +605,25 @@ async function documentToIndex(
   return generator.getDocument();
 }
 
-/** Where a path item that is a `$ref` leads: to another path of its document, or nowhere, and why */
-interface PathReference {
-  path?: string;
-  problem?: string;
-}
-
 /**
- * The path items of a source that are written as a `$ref`, by path. Read from
- * the document as loaded, so it is the same before and after `generator`
- * dereferences.
+ * What the references in the `paths` of a source say, read from the document
+ * as loaded: once `generator` has dereferenced, `getDocument()` has none.
  */
-function pathReferences(generator: OpenAPIToolGenerator): Map<string, PathReference> {
-  const paths = Object.entries(generator['document'].paths ?? {});
-  const pathOf = new Map<unknown, string>(paths.map(([pathStr, pathItem]) => [pathItem, pathStr]));
-  const references = new Map<string, PathReference>();
-  for (const [pathStr, pathItem] of paths) {
-    if (!isReference(pathItem)) continue;
-    const target = generator['localReference'](pathItem);
-    if ('value' in target) references.set(pathStr, { path: pathOf.get(target.value) });
-    else references.set(pathStr, target === OTHER_DOCUMENT_REFERENCE ? {} : target);
-  }
-  return references;
+function writtenPaths(generator: OpenAPIToolGenerator) {
+  const root = generator['document'];
+  /** What `value` names when it is a reference, or why it names nothing */
+  const read = (value: unknown) => (isReference(value) ? generator['localReference'](value) : { value });
+  const container = read(root.paths);
+  const paths = 'value' in container ? container.value : undefined;
+  return {
+    /** The operation of another path that the one at `keys` in the path item of a path repeats */
+    originOf: operationOrigins(root, paths, referenceFollower(generator['documentBase'], true)),
+    /** Why the path item of a path is a reference that leads to none, when this document tells */
+    problemOf(pathStr: string): string | undefined {
+      const target = read(ownProperty(paths, pathStr));
+      return 'problem' in target && target !== OTHER_DOCUMENT_REFERENCE ? target.problem : undefined;
+    },
+  };
 }
 
 async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): Promise<SourceContext> {
@@ -664,20 +662,25 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
   for (const [name, generator] of generators) {
     const document = await documentToIndex(doc, name, generator);
     const layout = operationLayout(document);
-    const references = pathReferences(generator);
+    const { originOf, problemOf } = writtenPaths(generator);
+    const isSame = valueComparer();
     for (const [pathStr, pathItem] of Object.entries(document.paths ?? {})) {
       const { operations } = listOperations(pathItem, { layout });
-      const { path: target, problem } = references.get(pathStr) ?? {};
+      const problem = problemOf(pathStr);
       if (isReference(pathItem) || (problem !== undefined && operations.length === 0)) {
         const reason = problem ?? (generator['options'].dereference ? undefined : 'dereference is false');
         unresolvedPaths.push({ source: name, path: pathStr, reason });
       }
-      // A path that refers to another one repeats its operations: an operationId names the one written there
-      const written = target === undefined ? undefined : ownProperty(document.paths, target);
-      for (const { method, operation } of operations) {
+      for (const { method, operation, source } of operations) {
         const operationId = ownProperty(operation, 'operationId');
         if (typeof operationId !== 'string') continue;
-        if (ownProperty(getOperation(written, method, { layout })?.operation, 'operationId') === operationId) continue;
+        // An operationId names the operation of the path that has it, not of one that repeats it through a reference.
+        // Compared as they are now: the owner of a generator can change the document it returns
+        const origin = originOf(pathStr, source === 'fixed' ? [method] : ['additionalOperations', method]);
+        if (origin !== undefined) {
+          const repeated = getOperation(ownProperty(document.paths, origin.path), origin.method, { layout })?.operation;
+          if (isSame(repeated, operation)) continue;
+        }
         const hits = operationIndex.get(operationId) ?? [];
         hits.push({ source: name, path: pathStr, method });
         operationIndex.set(operationId, hits);

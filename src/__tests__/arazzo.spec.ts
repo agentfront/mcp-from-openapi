@@ -2496,6 +2496,187 @@ describe('fromArazzo over a source whose path items are references within it', (
     });
   });
 
+  describe('where one path repeats an operation of another', () => {
+    const cart = '#/paths/~1carts~1{orderId}';
+    const purge = operation('readOrder');
+    /** The operation is the one of `CART`; `ORDER` has it through references */
+    const repeats: Array<[string, any]> = [
+      [
+        'in paths that are a reference',
+        {
+          paths: { $ref: '#/x-paths' },
+          'x-paths': { [ORDER]: { $ref: '#/x-paths/~1carts~1{orderId}' }, [CART]: item },
+        },
+      ],
+      ['through its operation', { paths: { [ORDER]: { get: { $ref: `${cart}/get` } }, [CART]: item } }],
+      [
+        'through its operation, of another method',
+        { paths: { [ORDER]: { get: { $ref: `${cart}/post` } }, [CART]: { post: item.get } } },
+      ],
+      [
+        'through a component',
+        { paths: { [ORDER]: component('Order'), [CART]: item }, components: { pathItems: { Order: { $ref: cart } } } },
+      ],
+      [
+        'through the operation of a component',
+        {
+          paths: { [ORDER]: component('Order'), [CART]: item },
+          components: { pathItems: { Order: { get: { $ref: `${cart}/get` } } } },
+        },
+      ],
+      [
+        'that has it from a component',
+        { paths: { [ORDER]: { $ref: cart }, [CART]: component('Order') }, components: { pathItems: { Order: item } } },
+      ],
+      [
+        'whose operation is one of a component',
+        {
+          paths: {
+            [ORDER]: { get: { $ref: `${cart}/get` } },
+            [CART]: { get: { $ref: '#/components/pathItems/Order/get' } },
+          },
+          components: { pathItems: { Order: item } },
+        },
+      ],
+      [
+        'and the operation leads back to its path',
+        {
+          paths: {
+            [ORDER]: { $ref: cart },
+            [CART]: { get: { ...item.get, callbacks: { done: { '{$url}': { $ref: cart } } } } },
+          },
+        },
+      ],
+      [
+        'through an additional operation',
+        {
+          paths: {
+            [ORDER]: { additionalOperations: { PURGE: { $ref: `${cart}/additionalOperations/PURGE` } } },
+            [CART]: { additionalOperations: { PURGE: purge } },
+          },
+        },
+      ],
+      [
+        'through its additional operations',
+        {
+          paths: {
+            [ORDER]: { additionalOperations: { $ref: `${cart}/additionalOperations` } },
+            [CART]: { additionalOperations: { PURGE: purge } },
+          },
+        },
+      ],
+    ];
+    /** With a reference to another document, a second reader resolves the references */
+    const besideAFile = (parts: any): any => {
+      const paths = 'x-paths' in parts ? 'x-paths' : 'paths';
+      return { ...parts, [paths]: { ...parts[paths], '/file': { $ref: './file.json' } } };
+    };
+
+    describe.each(givenAs)('given as %s', (given, sourceOf) => {
+      it.each(repeats)('%s: an operationId names the one it has', async (what, parts) => {
+        const sources = [await sourceOf(documentOf('3.2.0', parts))];
+        if (given !== 'a document')
+          sources.push(await sourceOf(documentOf('3.2.0', besideAFile(parts)), { secureDefaults: true }));
+        for (const source of sources) {
+          for (const operationId of ['readOrder', '$sourceDescriptions.shop.readOrder']) {
+            expect((await stepOf({ operationId }, source)).path).toBe(CART);
+          }
+          const key = what.includes('additional') ? 'additionalOperations/PURGE' : 'get';
+          expect((await stepOf(byPath(`${POINTER}/${key}`), source)).path).toBe(ORDER);
+        }
+      });
+
+      it('refuses the operationId when a third path has the operation of the component too', async () => {
+        const parts = {
+          paths: {
+            [ORDER]: { $ref: cart },
+            [CART]: component('Order'),
+            '/all/{orderId}': { get: { $ref: '#/components/pathItems/Order/get' } },
+          },
+          components: { pathItems: { Order: item } },
+        };
+        await expectArazzoError(
+          stepOf({ operationId: 'readOrder' }, await sourceOf(documentOf('3.1.1', parts))),
+          /duplicated inside source "shop" \("GET \/carts\/\{orderId\}", "GET \/all\/\{orderId\}"\)/,
+        );
+      });
+    });
+
+    it.each(givenAs)('in a Swagger 2.0 document (%s)', async (_given, sourceOf) => {
+      const schema = {
+        type: 'object',
+        properties: { id: { type: 'string' }, parent: { $ref: '#/definitions/Order' } },
+      };
+      const parameters = [
+        { name: 'orderId', in: 'path', required: true, type: 'string' },
+        { name: 'order', in: 'body', schema: { $ref: '#/definitions/Order' } },
+      ];
+      const source = await sourceOf({
+        swagger: '2.0',
+        info: { title: 'Shop', version: '1.0.0' },
+        consumes: ['application/json'],
+        definitions: { Order: schema },
+        paths: { [ORDER]: { $ref: cart }, [CART]: { post: { ...item.get, parameters } } },
+      });
+      expect((await stepOf({ operationId: 'readOrder' }, source)).path).toBe(CART);
+      expect((await stepOf(byPath(`${POINTER}/post`), source)).path).toBe(ORDER);
+    });
+
+    it('named by its place in `paths`, which is a reference, as a reader of several documents resolves it', async () => {
+      const parts = { paths: { $ref: '#/x-paths' }, 'x-paths': { [ORDER]: { $ref: cart }, [CART]: item } };
+      const source = await OpenAPIToolGenerator.fromJSON(documentOf('3.1.1', besideAFile(parts)), {
+        secureDefaults: true,
+      });
+      expect((await stepOf({ operationId: 'readOrder' }, source)).path).toBe(CART);
+      expect((await stepOf(byPath(`${POINTER}/get`), source)).path).toBe(ORDER);
+    });
+
+    it('goes by the document its owner changed since', async () => {
+      const changed = async (change: (get: any, paths: any) => void) => {
+        const generator = await OpenAPIToolGenerator.fromJSON(
+          documentOf('3.1.1', { paths: { [ORDER]: { $ref: cart }, [CART]: item } }),
+        );
+        await generator.generateTools();
+        const paths: any = generator.getDocument().paths;
+        change(paths[CART].get, paths);
+        return generator;
+      };
+      const both = /duplicated inside source "shop" \("GET \/orders\/\{orderId\}", "GET \/carts\/\{orderId\}"\)/;
+      const find = { operationId: 'readOrder' };
+
+      await expectArazzoError(stepOf(find, await changed((get) => (get.parameters[0].description = 'Another'))), both);
+      const other = { get: { ...operation('readOrder'), deprecated: true } };
+      await expectArazzoError(stepOf(find, await changed((_get, paths) => (paths[CART] = other))), both);
+      // Replaced by an operation that is the same
+      expect(
+        (await stepOf(find, await changed((_get, paths) => (paths[CART] = { get: operation('readOrder') })))).path,
+      ).toBe(CART);
+      // The path that had it has it no more
+      expect((await stepOf(find, await changed((get) => (get.operationId = 'readCart')))).path).toBe(ORDER);
+      expect((await stepOf(find, await changed((_get, paths) => delete paths[CART]))).path).toBe(ORDER);
+    });
+  });
+
+  it('says why a path of paths that are a reference has no operation', async () => {
+    const source = documentOf('3.1.1', {
+      paths: { $ref: '#/x-paths' },
+      'x-paths': { [ORDER]: { $ref: '#/x-paths/~1nope' }, [CART]: { $ref: '#/paths/~1orders~1{orderId}' } },
+    });
+    await expectArazzoError(
+      stepOf(byPath(`${POINTER}/get`), source),
+      /: it names this document, but "#\/x-paths\/~1nope" points to nothing in it$/,
+    );
+    await expectArazzoError(
+      stepOf(byPath('#/paths/~1carts~1{orderId}/get'), source),
+      /its pointer goes through another \$ref \(at "#\/paths"\), which is not followed$/,
+    );
+    // Neither is known of paths that lead nowhere
+    await expectArazzoError(
+      stepOf({ operationId: 'readOrder' }, documentOf('3.1.1', { paths: { $ref: '#/x-paths' } })),
+      /\(shop\)$/,
+    );
+  });
+
   it('dereferences a generator once, and leaves the given document as it was', async () => {
     const document = documentOf('3.1.1', written[0][1]);
     const before = structuredClone(document);
