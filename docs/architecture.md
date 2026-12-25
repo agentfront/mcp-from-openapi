@@ -64,7 +64,7 @@ User Input (URL / File / String / Object)
 - Manages the dereference lifecycle (lazy initialization)
 - Coordinates validation, parameter resolution, response building, and metadata extraction
 - Handles SSRF protection for `$ref` resolution, and keeps the document's URIs: the retrieval URI (`documentUri`, or the URL or file it was read from) that relative references are read against, and, from 3.2, the `$self` that names it
-- Makes `validate()` dereference first when the document holds a `$ref` that does not start with `#`, returning `UNREADABLE_REFERENCE` for one it cannot read
+- Makes `validate()` read the document as generation does: dereferenced first when it holds a `$ref` that does not start with `#`, returning `UNREADABLE_REFERENCE` for one it cannot read, and otherwise in a copy it does not keep
 - Converts a Swagger 2.0 document to OpenAPI 3.0 once it is dereferenced and validated (`upgradeSwagger2`), and generates from the conversion; `getDocument()` returns the converted document from then on, `getSpecVersion()` keeps the declared one, and a 2.0 document loaded with `dereference: false` is refused (`DEREFERENCE_REQUIRED`)
 - Generates tool names (from operationId or path+method)
 - Enumerates operations through the spec layer, never by indexing a path item with a method name

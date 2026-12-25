@@ -365,6 +365,54 @@ describe('with dereference: false, a reference that is no schema is read inside 
     expect(put.metadata.security).toMatchObject([{ scheme: 'key', type: 'apiKey', in: 'header', name: 'X-Key' }]);
   });
 
+  describe('a media type, which OpenAPI 3.2 lets be a reference', () => {
+    const media = (name: string) => ({ content: { 'application/json': { $ref: `#/components/mediaTypes/${name}` } } });
+    const mediaTypes = {
+      Order: { schema: item },
+      Again: { $ref: '#/components/mediaTypes/Order' },
+      Loop: { $ref: '#/components/mediaTypes/Loop' },
+    };
+    const extra = { openapi: '3.2.0', components: { ...components, mediaTypes } };
+    const using = (name: string) => ({
+      parameters: [id, { name: 'filter', in: 'query', ...media(name) }],
+      post: {
+        operationId: 'addOrder',
+        requestBody: { required: true, ...media(name) },
+        responses: { 200: { description: 'OK', ...media(name) } },
+      },
+    });
+
+    it.each(['Order', 'Again'])('is read in a body, a response and a parameter (%s)', async (name) => {
+      const generator = await load(using(name), {}, extra);
+      const tools = await generator.generateTools();
+      expect(tools).toEqual(await (await load(using(name), { dereference: true }, extra)).generateTools());
+      expect(generator.getDiagnostics()).toEqual([]);
+      expect(tools[0].inputSchema.properties).toMatchObject({ sku: { type: 'string' }, filter: { type: 'object' } });
+      expect(tools[0].outputSchema).toMatchObject({ properties: { sku: { type: 'string' } } });
+    });
+
+    it('is reported, with what it costs the tool, when it cannot be read', async () => {
+      const generator = await load(using('Loop'), {}, extra);
+      const [tool] = await generator.generateTools();
+      expect(Object.keys(tool.inputSchema.properties!)).toEqual(['id', 'filter']);
+      expect(tool.outputSchema).toBeUndefined();
+      const at = '/paths/~1orders~1{id}/post';
+      expect(found(generator)).toEqual([
+        ['INVALID_PARAMETER_CONTENT', '/paths/~1orders~1{id}/parameters/1', expect.stringContaining('not resolved')],
+        [
+          'UNRESOLVED_REFERENCE',
+          `${at}/requestBody/content/application~1json`,
+          expect.stringMatching(/lead round in a circle\); the tool takes no body input$/),
+        ],
+        [
+          'UNRESOLVED_REFERENCE',
+          `${at}/responses/200/content/application~1json`,
+          expect.stringMatching(/lead round in a circle\); its schema is not read$/),
+        ],
+      ]);
+    });
+  });
+
   it('leaves the references of schemas and the loaded document as they are', async () => {
     const pathItem = {
       post: {

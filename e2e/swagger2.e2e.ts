@@ -674,12 +674,21 @@ describe('story: one API in five spellings gives one tool contract', () => {
     expect(tools.map((tool) => tool['annotations'].readOnlyHint)).toEqual([true, false, true, false, false, false, true, true, false, true]);
   });
 
-  it('records no diagnostic for any of the five forms: nothing in the two Swagger 2.0 ones is lossy', async () => {
+  it('records one diagnostic for each of the five forms, for the category that holds categories: nothing in the two Swagger 2.0 ones is lossy', async () => {
     for (const form of EQUIVALENT_FORMS) {
       // generate here, so the test does not depend on the generators another test left behind
       await generate(form, OPTION_SETS[0]);
       const generator = generators.get(form.label)!;
-      expect({ form: form.label, diagnostics: generator.getDiagnostics() }).toEqual({ form: form.label, diagnostics: [] });
+      expect({ form: form.label, diagnostics: generator.getDiagnostics() }).toEqual({
+        form: form.label,
+        diagnostics: [
+          expect.objectContaining({
+            severity: 'info',
+            code: 'RECURSIVE_SCHEMA',
+            message: expect.stringContaining('/properties/children/items'),
+          }),
+        ],
+      });
     }
   });
 

@@ -286,7 +286,12 @@ const failureOf = async (run: () => Promise<unknown>): Promise<unknown> => {
   throw new Error('expected a failure, but nothing failed');
 };
 
-const codes = (generator: OpenAPIToolGenerator): string[] => generator.getDiagnostics().map(({ code }) => code);
+/** The codes recorded, without that of a pet, which has an owner, who has pets (a test of its own) */
+const codes = (generator: OpenAPIToolGenerator): string[] =>
+  generator
+    .getDiagnostics()
+    .map(({ code }) => code)
+    .filter((code) => code !== 'RECURSIVE_SCHEMA');
 
 /** The `ParseError` generation throws for a reference it cannot read, as data. */
 const parseError = async (generator: OpenAPIToolGenerator): Promise<ParseError> => {
@@ -390,6 +395,23 @@ describe('story: an API described over several files', () => {
         expectTheTools(await generator.generateTools());
         expect([...treeReads].sort()).toEqual(readByValidation);
       });
+    });
+
+    it('says of a pet and of its owner, who has pets, that each contains itself, though the circle runs through two files', async () => {
+      const generator = await OpenAPIToolGenerator.fromFile(join(TREE, ROOT_32), FILES);
+      await generator.generateTools();
+      expect(generator.getDiagnostics()).toEqual([
+        expect.objectContaining({
+          severity: 'info',
+          code: 'RECURSIVE_SCHEMA',
+          message: expect.stringContaining('/schema/properties/owner/properties/pets/items"'),
+        }),
+        expect.objectContaining({
+          severity: 'info',
+          code: 'RECURSIVE_SCHEMA',
+          message: expect.stringContaining('/schema/properties/owner"'),
+        }),
+      ]);
     });
 
     it('resolves next to the file, with the same tools as every other way of loading it', async () => {

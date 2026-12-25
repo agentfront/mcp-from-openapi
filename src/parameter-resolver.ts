@@ -27,7 +27,7 @@ import {
   withTextName,
 } from 'openapi-spec';
 import { GenerationError } from './errors';
-import { classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
+import { classifyBodyMediaType, classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
 import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
@@ -447,6 +447,7 @@ export class ParameterResolver {
           textOf(requestBody!.description),
           mediaExamples,
           mediaType.encoding,
+          ignored,
         );
       }
     }
@@ -558,7 +559,9 @@ export class ParameterResolver {
    * Body Object's own: it goes on the one `body` input. A body whose
    * properties become inputs has no input it describes; the generator writes
    * it into the tool's description (`descriptionStrategy: 'full'`).
-   * Its examples are shown without what `marks` leaves out.
+   * Its examples are shown without what `marks` leaves out. A name the body
+   * requires and no property describes is an input that accepts any value,
+   * or goes to `ignored` when the body allows no such property.
    */
   private extractBodyParameters(
     schema: SchemaOrBoolean | ReferenceObject,
@@ -566,9 +569,10 @@ export class ParameterResolver {
     parametersByName: Map<string, ParameterInfo[]>,
     required: boolean,
     contentType: string,
-    description?: string,
-    mediaExamples?: unknown[],
-    encoding?: Record<string, any>,
+    description: string | undefined,
+    mediaExamples: unknown[] | undefined,
+    encoding: Record<string, any> | undefined,
+    ignored: IgnoredParameter[],
     prefix = '',
   ): void {
     // A boolean schema is a whole body: `true` any value (`{}`), `false` none
@@ -584,6 +588,13 @@ export class ParameterResolver {
 
     if (flattened) {
       const requiredFields = flattened.required;
+      // JSON Schema lets `required` name a property nothing describes: a request has to have it, with any value
+      const anyValue = required && isForm(contentType) ? ANY_FORM_VALUE : {};
+      for (const name of requiredFields) {
+        if (Object.hasOwn(flattened.properties, name)) continue;
+        if (flattened.noOthers === undefined) setOwnProperty(flattened.properties, name, { ...anyValue });
+        else ignored.push({ name, in: 'body', reason: `the body requires it, but ${flattened.noOthers}` });
+      }
       // A required body with no required property to send is marked, so it is sent though the input gives none
       const requiredBody =
         required &&
@@ -1036,6 +1047,14 @@ const joinKeywords = (definitions: Record<string, unknown>[]): [string, unknown]
   ...new Map(definitions.flatMap((definition) => Object.entries(definition))),
 ];
 
+/** Any value a field of a form can say: it has no `null` and no empty list */
+const ANY_FORM_VALUE: JsonSchema = { type: ['string', 'number', 'boolean', 'object', 'array'], minItems: 1 };
+
+function isForm(mediaType: string): boolean {
+  const kind = classifyBodyMediaType(mediaType);
+  return kind === 'form' || kind === 'multipart';
+}
+
 /** Keywords that, unless `false`, let a body (or `allOf` member) hold properties it does not name */
 const OPENING_KEYWORDS = ['additionalProperties', 'unevaluatedProperties'] as const;
 
@@ -1065,7 +1084,10 @@ const WHOLE_BODY_KEYWORDS = [
  */
 interface FlattenedObjectBody {
   properties: Record<string, JsonSchema>;
+  /** Can name a property that is not in `properties` */
   required: Set<string>;
+  /** Why a name of `required` that is not in `properties` is no input; `undefined` when it is one */
+  noOthers?: string;
   /**
    * The `examples` lists of the schema and its `allOf` members, each value
    * one of the whole body, in the order an annotation is taken from them
@@ -1177,6 +1199,7 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
   const seenKeys = new Set<string>();
   const required = new Set<string>();
   const entered = new Set<object>();
+  let noOthers: string | undefined;
   const frames: { schema: Record<string, unknown>; members: unknown[]; next: number }[] = [];
   // False when `member` holds a constraint named properties cannot say
   const enter = (member: unknown): boolean => {
@@ -1190,6 +1213,11 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
     if (WHOLE_BODY_KEYWORDS.some((keyword) => written[keyword] !== undefined)) return false;
     // Other properties the body accepts could not be sent through a closed input
     if (OPENING_KEYWORDS.some((keyword) => written[keyword] !== undefined && written[keyword] !== false)) return false;
+    if (OPENING_KEYWORDS.some((keyword) => written[keyword] === false)) {
+      noOthers = 'describes no such property and allows no other';
+    } else if (isReferenceObject(member)) {
+      noOthers ??= 'a reference in its schema that was not read may describe it';
+    }
     frames.push({ schema: record, members: Array.isArray(record['allOf']) ? record['allOf'] : [], next: 0 });
     return true;
   };
@@ -1243,7 +1271,7 @@ function collectObjectMembers(schema: JsonSchema): FlattenedObjectBody | 'whole'
 
   const properties: Record<string, JsonSchema> = {};
   for (const key of keys) setOwnProperty(properties, key, mergeDefinitions(values.get(key)!.reverse()));
-  return { properties, required, examples };
+  return { properties, required, noOthers, examples };
 }
 
 /**
