@@ -9,6 +9,9 @@
  * - The declarations import nothing a consumer would have to install beyond
  *   the peer dependency (`zod`) and Node built-ins, reference only ES libs
  *   (never `dom`) and declare no ambient modules.
+ * - `mcp-from-openapi/request` builds the requests of the main entry, in a
+ *   bundle for the browser platform that is made without settings and runs
+ *   without Node, and its types resolve in every module resolution.
  *
  * Requires `yarn build` first — fails loudly otherwise.
  */
@@ -16,8 +19,9 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createContext, runInContext } from 'vm';
 import * as ts from 'typescript';
-import { OpenAPIToolGenerator } from '../src';
+import { OpenAPIToolGenerator, buildHttpRequest, toSdkTool } from '../src';
 
 const repoRoot = join(__dirname, '..');
 const cjsPath = join(repoRoot, 'dist', 'index.js');
@@ -131,6 +135,127 @@ const runConsumer = (scriptPath: string, entry: string): string =>
     encoding: 'utf8',
     env: { ...process.env, MCP_E2E_ENTRY: entry, MCP_E2E_SPEC: JSON.stringify(spec) },
   });
+
+/** Runs `check` in a new folder that has the built package installed */
+const withInstalledPackage = (check: (consumerDir: string) => void): void => {
+  const consumerDir = mkdtempSync(join(tmpdir(), 'mcp-e2e-request-'));
+  try {
+    mkdirSync(join(consumerDir, 'node_modules'));
+    symlinkSync(distDir, join(consumerDir, 'node_modules', 'mcp-from-openapi'), 'dir');
+    check(consumerDir);
+  } finally {
+    rmSync(consumerDir, { recursive: true, force: true });
+  }
+};
+
+/** Bundles as a user of esbuild does who sets nothing but the platform. In a process of its own: esbuild refuses Jest's realm */
+const BUNDLE_SCRIPT = `
+const { buildSync } = require('esbuild');
+const [entry, outfile] = process.argv.slice(1);
+buildSync({ entryPoints: [entry], outfile, bundle: true, platform: 'browser', format: 'iife', globalName: 'bundle', logLevel: 'error' });
+`;
+
+/** The globals of a browser or a worker this library uses; no `process`, `require` or `Buffer` */
+const webGlobals = () => ({
+  Blob,
+  FormData,
+  TextDecoder,
+  TextEncoder,
+  URL,
+  URLSearchParams,
+  crypto: globalThis.crypto,
+});
+
+describe('packaging: the request entry point', () => {
+  const load = async () => (await OpenAPIToolGenerator.fromJSON(spec)).generateTools();
+
+  it.each(['import', 'require'])(
+    'is bundled for a browser through %s without settings, and runs there',
+    async (kind) => {
+      const [tool] = await load();
+      withInstalledPackage((consumerDir) => {
+        const entry = join(consumerDir, 'entry.js');
+        const outfile = join(consumerDir, 'bundle.js');
+        writeFileSync(
+          entry,
+          kind === 'import'
+            ? `export { buildHttpRequest, toSdkTool, RequestBuildError } from 'mcp-from-openapi/request';`
+            : `module.exports = require('mcp-from-openapi/request');`,
+        );
+        execFileSync(process.execPath, ['-e', BUNDLE_SCRIPT, entry, outfile], { cwd: repoRoot, encoding: 'utf8' });
+
+        const context = createContext({ ...webGlobals(), tool: JSON.stringify(tool) });
+        runInContext(readFileSync(outfile, 'utf8'), context);
+        const run = (code: string): unknown => JSON.parse(runInContext(`JSON.stringify(${code})`, context) as string);
+        const options = { baseUrl: 'https://api.example.com' };
+
+        expect(run(`bundle.buildHttpRequest(JSON.parse(tool), { id: 'a b' }, ${JSON.stringify(options)})`)).toEqual(
+          JSON.parse(JSON.stringify(buildHttpRequest(tool, { id: 'a b' }, options))),
+        );
+        expect(run('bundle.toSdkTool(JSON.parse(tool))')).toEqual(JSON.parse(JSON.stringify(toSdkTool(tool))));
+        expect(
+          run(
+            `(() => { try { bundle.buildHttpRequest(JSON.parse(tool), {}) } catch (e) { return e instanceof bundle.RequestBuildError } })()`,
+          ),
+        ).toBe(true);
+      });
+    },
+  );
+
+  it('exports the same from require and import', () => {
+    withInstalledPackage((cwd) => {
+      const names = `Object.keys(m).filter((name) => name !== 'default' && name !== 'module.exports').sort().join()`;
+      const run = (...args: string[]) => execFileSync(process.execPath, args, { encoding: 'utf8', cwd });
+      const cjs = run('-e', `const m = require('mcp-from-openapi/request'); process.stdout.write(${names})`);
+      const esm = run(
+        '--input-type=module',
+        '-e',
+        `import * as m from 'mcp-from-openapi/request'; process.stdout.write(${names})`,
+      );
+      expect(cjs).toBe('OpenAPIToolError,RequestBuildError,buildHttpRequest,toSdkTool');
+      expect(esm).toBe(cjs);
+    });
+  });
+
+  it.each([
+    ['node10', ts.ModuleKind.CommonJS, ts.ModuleResolutionKind.Node10, 'consumer.ts'],
+    ['node16, CommonJS', ts.ModuleKind.Node16, ts.ModuleResolutionKind.Node16, 'consumer.cts'],
+    ['node16, ESM', ts.ModuleKind.Node16, ts.ModuleResolutionKind.Node16, 'consumer.mts'],
+    ['bundler', ts.ModuleKind.ESNext, ts.ModuleResolutionKind.Bundler, 'consumer.ts'],
+  ])('has types under %s', (_name, module, moduleResolution, file) => {
+    withInstalledPackage((consumerDir) => {
+      const consumer = join(consumerDir, file);
+      writeFileSync(
+        consumer,
+        [
+          `import { buildHttpRequest, toSdkTool, RequestBuildError } from 'mcp-from-openapi/request';`,
+          `import type { BuiltHttpRequest, McpOpenAPITool, RequestBuildErrorCode } from 'mcp-from-openapi/request';`,
+          `import type { McpOpenAPITool as MainTool } from 'mcp-from-openapi';`,
+          `export const send = (tool: MainTool): BuiltHttpRequest => buildHttpRequest(tool, {});`,
+          `export const name = (tool: McpOpenAPITool): string => toSdkTool(tool)[0];`,
+          `export const refused = (error: unknown): boolean => error instanceof RequestBuildError;`,
+          `export const codeOf = (error: RequestBuildError): RequestBuildErrorCode => error.code;`,
+          `// @ts-expect-error a tool is no text: the types are read, not \`any\``,
+          `buildHttpRequest('tool', {});`,
+        ].join('\n'),
+      );
+      const program = ts.createProgram([consumer], {
+        module,
+        moduleResolution,
+        target: ts.ScriptTarget.ES2022,
+        lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+        types: [],
+        strict: true,
+        skipLibCheck: true,
+        noEmit: true,
+      });
+      const problems = ts
+        .getPreEmitDiagnostics(program)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));
+      expect(problems).toEqual([]);
+    });
+  });
+});
 
 describe('packaging: built artifacts', () => {
   beforeAll(() => {

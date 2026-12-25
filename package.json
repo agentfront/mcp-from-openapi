@@ -59,11 +59,21 @@
         "types": "./dist/index.d.ts",
         "default": "./dist/esm/index.mjs"
       }
+    },
+    "./request": {
+      "require": {
+        "types": "./dist/request.d.ts",
+        "default": "./dist/request.js"
+      },
+      "import": {
+        "types": "./dist/request.d.ts",
+        "default": "./dist/esm/request.mjs"
+      }
     }
   },
   "scripts": {
-    "build:cjs": "esbuild src/index.ts --bundle --platform=node --format=cjs --outdir=dist --packages=external",
-    "build:esm": "esbuild src/index.ts --bundle --platform=node --format=esm --outdir=dist/esm --out-extension:.js=.mjs --packages=external",
+    "build:cjs": "esbuild src/index.ts src/request.ts --bundle --platform=node --format=cjs --outdir=dist --packages=external",
+    "build:esm": "esbuild src/index.ts src/request.ts --bundle --platform=node --format=esm --outdir=dist/esm --out-extension:.js=.mjs --packages=external",
     "build:types": "tsc -p tsconfig.lib.json --emitDeclarationOnly",
     "build": "yarn build:cjs && yarn build:esm && yarn build:types && cp package.json dist/ && node scripts/strip-dist-from-pkg.js dist/package.json && cp README.md LICENSE dist/",
     "test": "jest",

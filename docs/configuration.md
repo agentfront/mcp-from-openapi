@@ -83,7 +83,7 @@ The base changes which URL a relative reference becomes, never which URLs may be
 
 With `dereference: false`, nothing is fetched and the schemas of a tool keep their `$ref`s as the document has them (`{ $ref: '#/components/schemas/Order' }`), so the client has to know the components. One that leads to nothing in the document is a warning (`UNRESOLVED_REFERENCE`). `getDocument()` returns the document as it was loaded.
 
-What is no schema is still read, as a tool cannot be made without it: a parameter (of an operation or a path item), a request body, a response and a security scheme that is a reference is replaced by what it names in the document. The reference is a fragment with a JSON Pointer (`#/components/parameters/Limit`; `~1`, `~0` and percent-encoding work), or the URI of the document (its [`documentUri`](#document-uri) or `$self`) with one, and can lead to another reference. Keywords beside the `$ref` are not used, as with `dereference: true`.
+What is no schema is still read, as a tool cannot be made without it: a parameter (of an operation or a path item), a request body, a response, a media type of one of these (OpenAPI 3.2) and a security scheme that is a reference is replaced by what it names in the document. The reference is a fragment with a JSON Pointer (`#/components/parameters/Limit`; `~1`, `~0` and percent-encoding work), or the URI of the document (its [`documentUri`](#document-uri) or `$self`) with one, and can lead to another reference. Keywords beside the `$ref` are not used, as with `dereference: true`.
 
 A reference that cannot be read (it names another document, points to nothing or leads round in a circle) has the same effect as one that `dereference: true` leaves unread under `secureDefaults`:
 
@@ -91,6 +91,9 @@ A reference that cannot be read (it names another document, points to nothing or
 | --- | --- | --- |
 | Parameter, request body | The operation makes no tool | `UNRESOLVED_REFERENCE` |
 | Response | The response is ignored | `UNRESOLVED_REFERENCE` |
+| Media type of a request body | The tool takes no body input | `UNRESOLVED_REFERENCE` |
+| Media type of a response | Its schema is not read | `UNRESOLVED_REFERENCE` |
+| Media type of a parameter | The input accepts any value | `INVALID_PARAMETER_CONTENT` |
 | Security scheme | The requirement that names it is dropped; an operation left with none makes no tool | `UNRESOLVED_SECURITY_SCHEME`, `UNSATISFIABLE_SECURITY` |
 
 A path item that is a reference makes no tools (`UNRESOLVED_REFERENCE`), also when it stays in the document.

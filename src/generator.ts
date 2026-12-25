@@ -82,7 +82,13 @@ import {
   withoutBodyExamples,
 } from './parameter-resolver';
 import { hasLostExamples } from './marked-values';
-import { ResponseBuilder, isSuccessStatus, readStatusKey, type ResponseStatus } from './response-builder';
+import {
+  ResponseBuilder,
+  isSuccessStatus,
+  readStatusKey,
+  responseMediaType,
+  type ResponseStatus,
+} from './response-builder';
 import {
   SchemaBuilder,
   fitSchemaDepth,
@@ -110,9 +116,12 @@ import {
   messageText,
   operationLabel,
   operationPointer,
-  operationTextDiagnostics,
   parameterContentDiagnostics,
+  pathFragmentDiagnostics,
+  requestBodyTypeDiagnostics,
+  serverUrlDiagnostics,
   skippedOperationDiagnostics,
+  validationInfos,
   versionError,
 } from './validator';
 import { GenerationError, LoadError, OverlayError, ParseError, SchemaError, SsrfError } from './errors';
@@ -145,6 +154,8 @@ import {
   resolveDocumentBase,
   resolveSecuritySchemeUri,
   retrievalUriOf,
+  shownUrl,
+  withoutQuery,
   type DocumentBase,
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
@@ -154,6 +165,13 @@ import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
+import {
+  fieldTypeDiagnostic,
+  readOperationFields,
+  readScopes,
+  scalarText,
+  unreadableParameters,
+} from './operation-fields';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -183,14 +201,25 @@ type ToolSchemaName = 'input schema' | 'output schema' | 'stream item schema';
 /** A Security Scheme Object a requirement names, or why it names none (`code`: `UNRESOLVED_SECURITY_SCHEME` if absent) */
 type FoundSecurityScheme =
   | { name: string; scheme: Record<string, unknown> }
-  | { problem: string; code?: typeof DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  | {
+      problem: string;
+      code?:
+        | typeof DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME
+        | typeof DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT;
+    };
 
 /** `scheme` as found, or why it cannot be sent: generation sends every version's scheme types. */
 function sendableScheme(name: string, scheme: Record<string, unknown>): FoundSecurityScheme {
   const found = securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
-  return found === undefined
-    ? { name, scheme }
-    : { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  if (found !== undefined) return { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  // A falsy `scheme` is read as absent, which is `bearer`. Any other value would only be a guess at how to sign in
+  const httpScheme = ownProperty(scheme, 'scheme');
+  if (scheme['type'] !== 'http' || !httpScheme || typeof httpScheme === 'string') return { name, scheme };
+  const pointer = jsonPointer('components', 'securitySchemes', name, 'scheme');
+  return {
+    problem: `is of the type http, but its scheme (${pointer}) must be a string, found ${describeValue(httpScheme)}`,
+    code: DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT,
+  };
 }
 
 /**
@@ -501,14 +530,6 @@ function parseUrl(url: string): URL | undefined {
   }
 }
 
-/**
- * `url` with its query shown as `?...`: a spec URL can carry a token there,
- * and a relative reference never inherits it. The fragment is kept.
- */
-function withoutQuery(url: string): string {
-  return url.replace(/\?[^#]*/s, '?...');
-}
-
 /** The URL a document's own `$id` names, as `$RefParser` scopes it: absolute, or resolved against `base` */
 function idScopeOf(document: unknown, base: string | undefined): string | undefined {
   const id = ownProperty(document, '$id');
@@ -718,6 +739,9 @@ interface PreparedDocument {
   /** Where each `#` reference leads that is read by an `$anchor` or `$id`, by its `$ref` object */
   targets: ReadonlyMap<object, Place>;
 }
+
+/** The media type of a `content` map a schema is read from */
+type MediaTypeSelection = (content: Record<string, unknown>) => string | undefined;
 
 /** Waits for the next turn of the event loop, after every pending promise reaction has run. */
 const nextTurn = (): Promise<void> =>
@@ -947,10 +971,7 @@ function onlyScalarJson(schema: unknown): boolean {
   );
 }
 
-/**
- * An object with each Reference Object among its values replaced by what
- * `read` gives; any other value as it is
- */
+/** An object with each of its values replaced by what `read` gives; any other value as it is */
 function withValuesRead<T>(map: T, read: (value: unknown) => unknown): T {
   if (!isSpecObject(map)) return map;
   const values: Record<string, unknown> = {};
@@ -1368,8 +1389,11 @@ export class OpenAPIToolGenerator {
    * 2. at the first generation with validation on: the validator's warnings
    *    (`NO_OPERATION_ID`, `NO_SERVERS`, `FEATURE_NEWER_THAN_DECLARED_VERSION`,
    *    `INVALID_SCHEMA`, ...; with validation off, at the first generation or
-   *    `lint()`, `INVALID_SCHEMA` alone, since it says what a tool's schema
-   *    leaves out). Validation errors never reach it: they throw `ParseError`.
+   *    `lint()`, only those that say what a tool leaves out or a request
+   *    cannot be built from: `INVALID_SCHEMA`, and `INVALID_SERVER_URL` for
+   *    the servers of the document), and a `RECURSIVE_SCHEMA` for each schema
+   *    that contains itself, an info that `validate()` does not list.
+   *    Validation errors never reach it: they throw `ParseError`.
    *    Validation runs once per generator and is not re-run if the document
    *    returned by `getDocument()` is changed;
    * 2b. for a Swagger 2.0 document, at the first generation or `lint()`
@@ -1393,7 +1417,10 @@ export class OpenAPIToolGenerator {
    *      `components.securitySchemes` does not define, or by URI a scheme
    *      that is not one of this document's, or it is not an object) is
    *      dropped; when every requirement of an operation is dropped,
-   *      `UNSATISFIABLE_SECURITY` and the operation makes no tool;
+   *      `UNSATISFIABLE_SECURITY` and the operation makes no tool. One whose
+   *      scopes, or whose `http` scheme's `scheme`, cannot be read
+   *      (`INVALID_SECURITY_REQUIREMENT`) makes no tool, whatever other
+   *      requirements the operation has;
    *    - `UNSUPPORTED_PARAMETER_LOCATION`: an operation has a parameter in a
    *      location the generator does not map (a Swagger-style `body`, a
    *      missing `in`); the operation makes no tool;
@@ -1411,10 +1438,22 @@ export class OpenAPIToolGenerator {
    *      the tool is made, but some calls cannot be built (a JSON cookie
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
+   *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, where
+   *      the path of an operation has no place: `buildHttpRequest` refuses
+   *      it, and needs a `baseUrl` without one. `PATH_FRAGMENT_IGNORED`: a
+   *      path has a fragment, which a request never sends. Both are also
+   *      validator warnings;
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
    *      `itemSchema` (a streamed upload); the tool takes no body input;
-   *    - `INVALID_FIELD_TYPE`: an operation's `summary` or `description` is
-   *      not text, so the tool is made without it (a validator warning too).
+   *    - `INVALID_FIELD_TYPE`: a field has another type than the
+   *      specification gives it. The tool is made without it (an operation's
+   *      `operationId`, `summary`, `description` or a response, a `scheme`
+   *      of an `http` security scheme that is `0` or `false`) or with what
+   *      can be read of it (the operation's `tags`, the scopes of a Security
+   *      Requirement), and without a body input for a `requestBody` or its
+   *      `content`; for the `parameters` of an operation or a path item
+   *      it makes no tool, unless they hold nothing (`null`, `0`, `false`,
+   *      `''`, `{}`: read as absent), and for `paths` there are none.
    *
    * At most `MAX_DIAGNOSTICS` entries are kept, warnings in preference to
    * infos: once the list is full, a new warning takes the place of the most
@@ -1424,7 +1463,8 @@ export class OpenAPIToolGenerator {
    * `DIAGNOSTICS_TRUNCATED` entry then says how many warnings and infos were
    * not recorded. Every severity is `warning`, except Swagger 2.0 conversion
    * notes that change nothing a tool does (`SWAGGER_UNKNOWN_FIELD`,
-   * `SWAGGER_ASSUMED_MEDIA_TYPE`, ...), which are `info`.
+   * `SWAGGER_ASSUMED_MEDIA_TYPE`, ...) and `RECURSIVE_SCHEMA`, which a
+   * correct document can have: these are `info`.
    *
    * For a Swagger 2.0 document every entry with a `path` has `document`:
    * `'source'` when `path` points into the 2.0 document as written, which
@@ -1496,7 +1536,7 @@ export class OpenAPIToolGenerator {
 
       if (!response.ok) {
         throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${response.status} ${response.statusText}`, {
-          url,
+          url: shownUrl(url),
           status: response.status,
         });
       }
@@ -1517,7 +1557,7 @@ export class OpenAPIToolGenerator {
         throw error;
       }
       throw new LoadError(`Failed to load OpenAPI spec from URL: ${parserMessage(error)}`, {
-        url,
+        url: shownUrl(url),
         originalError: error,
       });
     }
@@ -1629,14 +1669,13 @@ export class OpenAPIToolGenerator {
     return this.upgradedDocument ?? this.dereferencedDocument ?? this.document;
   }
 
-  /** The document in its declared version: dereferenced once that has run, else as loaded. What validation reads. */
+  /** The document in its declared version, as generation reads it: dereferenced, or with `dereference: false` as loaded */
   private declaredDocument(): OpenAPIDocument {
     return this.dereferencedDocument ?? this.loadedDocument();
   }
 
-  /** The document as loaded, for validation. With `dereference: false` it knows how its references are read */
+  /** With `dereference: false`: the document as loaded, for validation, knowing how its references are read */
   private loadedDocument(): OpenAPIDocument {
-    if (this.options.dereference) return this.document;
     const document = { ...this.document };
     const follow = referenceFollower(this.documentBase, true);
     recordWrittenDocument(document, { document: this.document, follow, keepsReferences: true });
@@ -1663,9 +1702,15 @@ export class OpenAPIToolGenerator {
   /**
    * Validate the document with the rules of the version it declares.
    *
-   * A document holding a `$ref` that does not start with `#` is validated as
-   * generation reads it: with `dereference` on (the default), it is
-   * dereferenced first and the result is validated, so the two agree. A
+   * The document is validated as generation reads it: with `dereference` on
+   * (the default), it is dereferenced first and the result is validated, so
+   * the two agree on whether it is valid, and list the same errors. A mistake
+   * in a component is an error of each operation that refers to it, at the
+   * place of the reference; one in a component nothing refers to is none.
+   *
+   * A document whose references all start with `#` is dereferenced for this
+   * call alone: nothing is read, and `getDocument()` stays as loaded. (One
+   * JSON cannot copy, which generation refuses, is validated as loaded.) A
    * reference to the document's own URI is made local and needs nothing
    * read; a reference to another document is read, so `validate()` can read
    * files and make network requests, with exactly the `refResolution` gates,
@@ -1679,13 +1724,11 @@ export class OpenAPIToolGenerator {
    * `Failed to dereference OpenAPI document:` prefix), bounded and escaped,
    * and `path` the JSON Pointer of the `$ref` when it is in this document.
    * Only a document JSON cannot copy (a YAML alias that makes it contain
-   * itself, or nesting deeper than JSON supports) still throws the
-   * `ParseError`, as generation does.
+   * itself, or nesting deeper than JSON supports) with such a reference still
+   * throws the `ParseError`, as generation does.
    *
-   * Every other document (only `#` references, or `dereference: false`) is
-   * validated as loaded, after overlays, without reading anything: the
-   * result earlier releases gave. The validator follows local parameter
-   * references itself.
+   * With `dereference: false` the document is validated as loaded, after
+   * overlays, without reading anything, as generation validates it then.
    *
    * A Swagger 2.0 document is validated as written (dereferenced like any
    * other), with the 2.0 rules: `validate()` never converts it. Loaded with
@@ -1700,7 +1743,10 @@ export class OpenAPIToolGenerator {
     if (this.swagger && !this.options.dereference) {
       return { valid: false, errors: [this.dereferenceRequired()] };
     }
-    if (this.options.dereference && OpenAPIToolGenerator.hasExternalRefs(this.document)) {
+    if (!this.options.dereference) return validator.validate(this.loadedDocument());
+    const references =
+      this.dereferencedDocument === undefined ? OpenAPIToolGenerator.referencesIn(this.document) : 'none';
+    if (references === 'external') {
       try {
         await this.dereferenceOnce();
       } catch (error: unknown) {
@@ -1717,9 +1763,23 @@ export class OpenAPIToolGenerator {
           ],
         };
       }
-      return validator.validate(this.declaredDocument());
     }
-    return validator.validate(this.loadedDocument());
+    const loaded = references === 'local' ? this.withLocalReferencesRead() : this.document;
+    return validator.validate(this.dereferencedDocument ?? loaded);
+  }
+
+  /**
+   * For `validate()`: the document as generation reads it, when no `$ref`
+   * leads out of it. A copy that is not kept, since generation has to see
+   * what a caller changes in `getDocument()` until then. The document itself
+   * when JSON cannot copy it.
+   */
+  private withLocalReferencesRead(): OpenAPIDocument {
+    try {
+      return this.dereferenceLocally(this.prepare());
+    } catch {
+      return this.document;
+    }
   }
 
   /**
@@ -1947,11 +2007,20 @@ export class OpenAPIToolGenerator {
    * `$RefParser` (file/http resolvers, which pull Node builtins). A document
    * with only internal refs can be dereferenced with the runtime-agnostic
    * resolver below — so it works on V8 isolates (Cloudflare Workers) too.
+   */
+  private static hasExternalRefs(root: unknown): boolean {
+    return OpenAPIToolGenerator.referencesIn(root) === 'external';
+  }
+
+  /**
+   * Whether the document holds a `$ref` that leads out of it (`external`, see
+   * `hasExternalRefs`), or only such that start with `#` (`local`).
    *
    * Walks with its own stack (issue #50): `validate()` runs it on every
    * document, however deeply nested.
    */
-  private static hasExternalRefs(root: unknown): boolean {
+  private static referencesIn(root: unknown): 'external' | 'local' | 'none' {
+    let found: 'local' | 'none' = 'none';
     const seen = new Set<unknown>();
     const stack: unknown[] = [root];
     while (stack.length > 0) {
@@ -1963,10 +2032,13 @@ export class OpenAPIToolGenerator {
         continue;
       }
       const ref = (node as { $ref?: unknown }).$ref;
-      if (typeof ref === 'string' && !ref.startsWith('#')) return true;
+      if (typeof ref === 'string') {
+        if (!ref.startsWith('#')) return 'external';
+        found = 'local';
+      }
       for (const value of Object.values(node as Record<string, unknown>)) stack.push(value);
     }
-    return false;
+    return found;
   }
 
   /**
@@ -2202,21 +2274,25 @@ export class OpenAPIToolGenerator {
     return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets };
   }
 
+  /** The document dereferenced, when nothing outside it is needed (`prepare` found no `external` reference) */
+  private dereferenceLocally({ copy, exact, targets }: PreparedDocument): OpenAPIDocument {
+    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
+    recordWrittenDocument(document, { document: this.document, follow: referenceFollower(this.documentBase) });
+    return document;
+  }
+
   /** Dereferences the document into `dereferencedDocument`, throwing a `ParseError` on failure. */
   private async dereference(): Promise<void> {
-    const { copy, external, exact, targets } = this.prepare();
+    const prepared = this.prepare();
     // Internal-only refs (self-references included, once rewritten) →
     // dereference without `$RefParser` (no Node builtins, so this path runs on
     // V8 isolates / Cloudflare Workers, and under `secureDefaults`). External
     // refs → `$RefParser` (Node-only file/http resolvers).
-    if (!external) {
-      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
-      recordWrittenDocument(this.dereferencedDocument, {
-        document: this.document,
-        follow: referenceFollower(this.documentBase),
-      });
+    if (!prepared.external) {
+      this.dereferencedDocument = this.dereferenceLocally(prepared);
       return;
     }
+    const { copy, targets } = prepared;
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
     const limits = this.options.refResolution;
     const reads = orderedReads({
@@ -2302,7 +2378,9 @@ export class OpenAPIToolGenerator {
     } else if (!this.options.validate && !this.schemasRead) {
       // Without validation too, a schema that is not read as written is never read so without a trace
       this.schemasRead = true;
-      for (const diagnostic of schemaFindings(this.declaredDocument())) this.addDiagnostic(diagnostic);
+      const document = this.declaredDocument();
+      for (const diagnostic of schemaFindings(document)) this.addDiagnostic(diagnostic);
+      if (!this.swagger) this.checkServers(document, '');
     }
 
     if (this.swagger) this.upgradeOnce();
@@ -2338,7 +2416,8 @@ export class OpenAPIToolGenerator {
 
   /**
    * Validates the document generation reads (dereferenced when dereferencing
-   * is on) once per generator, recording its warnings as diagnostics. Every
+   * is on) once per generator, recording its warnings, and what is worth
+   * knowing of a correct document, as diagnostics. Every
    * `generateTool` call goes through `initialize()`; without this the
    * validator re-ran for each operation. A Swagger 2.0 document is validated
    * in its declared version, never its OpenAPI 3.0 conversion.
@@ -2346,6 +2425,7 @@ export class OpenAPIToolGenerator {
   private validateOnce(): Promise<ValidationResult> {
     this.validation ??= new Validator().validate(this.declaredDocument()).then((result) => {
       for (const warning of result.warnings ?? []) this.addDiagnostic(fromValidationWarning(warning));
+      for (const info of validationInfos(result)) this.addDiagnostic(info);
       return result;
     });
     return this.validation;
@@ -2366,7 +2446,9 @@ export class OpenAPIToolGenerator {
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
 
-    if (!isSpecObject(document.paths)) {
+    const paths: unknown = document.paths;
+    if (!isSpecObject(paths)) {
+      if (paths !== undefined) this.addDiagnostic(fieldTypeDiagnostic('paths must be an object', paths, '/paths'));
       return operations;
     }
 
@@ -2376,7 +2458,7 @@ export class OpenAPIToolGenerator {
     // OpenAPI 3.2, `query` and `additionalOperations` sorted by method. Stable
     // output across spec re-serializations keeps clients' prompt caches
     // effective. (object keys are unique, so the comparator never sees equal paths)
-    const sortedPaths = Object.entries(document.paths).sort(([a], [b]) => (a < b ? -1 : 1));
+    const sortedPaths = Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
 
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
@@ -2395,10 +2477,13 @@ export class OpenAPIToolGenerator {
       for (const entry of this.walkPathItem(pathStr, pathItem, true)) {
         // Fixed methods are lowercase field names (names and dedup hashes are
         // seeded with them); an additional method is its key as written
-        const { method, operation } = entry;
+        const { method } = entry;
+        const { operation } = readOperationFields(entry.operation, operationPointer(pathStr, entry));
 
         // Apply filters
-        if (!this.shouldIncludeOperation(operation, pathStr, method, options, document, pathItem as PathItemObject)) {
+        const writtenId = ownProperty(entry.operation, 'operationId');
+        const item = pathItem as PathItemObject;
+        if (!this.shouldIncludeOperation(operation, writtenId, pathStr, method, options, document, item)) {
           continue;
         }
 
@@ -2438,7 +2523,7 @@ export class OpenAPIToolGenerator {
           usedNames.add(tool.name);
           operations.push({
             path: pathStr,
-            ...this.withReferencesRead(pathItem, entry),
+            ...this.withReferencesRead(item, entry),
             tool,
             ...(tool.name !== name && { takenName: name }),
           });
@@ -2484,8 +2569,17 @@ export class OpenAPIToolGenerator {
       for (const diagnostic of skippedOperationDiagnostics(pathItem, this.operationLayout, this.specVersion, pointer)) {
         this.addDiagnostic(diagnostic);
       }
+      for (const diagnostic of pathFragmentDiagnostics(pathStr, pointer)) this.addDiagnostic(diagnostic);
+      this.checkServers(pathItem, pointer);
     }
     return listed.operations;
+  }
+
+  /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
+  private checkServers(owner: unknown, pointer: string): void {
+    for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
+      this.addDiagnostic(diagnostic);
+    }
   }
 
   /**
@@ -2504,8 +2598,9 @@ export class OpenAPIToolGenerator {
    * generator does not map (`UNSUPPORTED_PARAMETER_LOCATION`), parameters
    * breaking a querystring rule (`MULTIPLE_QUERYSTRING_PARAMETERS`,
    * `QUERYSTRING_WITH_QUERY_PARAMETERS`,
-   * `QUERYSTRING_PARAMETER_WITHOUT_CONTENT`), or no Security Requirement that
-   * can be satisfied (`UNSATISFIABLE_SECURITY`).
+   * `QUERYSTRING_PARAMETER_WITHOUT_CONTENT`), a Security Requirement that
+   * cannot be read (`INVALID_SECURITY_REQUIREMENT`), or none that can be
+   * satisfied (`UNSATISFIABLE_SECURITY`).
    */
   async generateTool(pathStr: string, method: string, options: GenerateOptions = {}): Promise<McpOpenAPITool> {
     await this.initialize();
@@ -2574,14 +2669,15 @@ export class OpenAPIToolGenerator {
     }
     const operation = this.withParametersRead(entry.operation);
     const { requestBody, responses } = operation;
+    const read = <T>(value: T): T => this.withContentRead(this.readReference(value));
     return {
       pathItem: readPathItem,
       entry: {
         ...entry,
         operation: {
           ...operation,
-          ...(requestBody !== undefined && { requestBody: this.readReference(requestBody) }),
-          ...(responses !== undefined && { responses: withValuesRead(responses, this.readReference) }),
+          ...(requestBody !== undefined && { requestBody: read(requestBody) }),
+          ...(responses !== undefined && { responses: withValuesRead(responses, read) }),
         },
       },
     };
@@ -2590,7 +2686,18 @@ export class OpenAPIToolGenerator {
   /** `holder` (a path item or an operation) with the references of its `parameters` list read */
   private withParametersRead<T extends PathItemObject | OperationObject>(holder: T): T {
     const { parameters } = holder;
-    return Array.isArray(parameters) ? { ...holder, parameters: parameters.map(this.readReference) } : holder;
+    if (!Array.isArray(parameters)) return holder;
+    return {
+      ...holder,
+      parameters: parameters.map((parameter) => this.withContentRead(this.readReference(parameter))),
+    };
+  }
+
+  /** `holder` (a parameter, a request body or a response) with the media types of its `content` read, which OpenAPI 3.2 lets be references */
+  private withContentRead<T>(holder: T): T {
+    const content = ownProperty(holder, 'content');
+    if (!isSpecObject(content) || !Object.values(content).some(isReferenceObject)) return holder;
+    return { ...holder, content: withValuesRead(content, this.readReference) };
   }
 
   /** The `UNRESOLVED_REFERENCE` warning for `reference`, at `pointer`, which generation needs resolved */
@@ -2618,7 +2725,10 @@ export class OpenAPIToolGenerator {
     return 'secureDefaults does not read external references';
   }
 
-  /** Skips an operation whose request body is an unresolved reference, and reports each unresolved response */
+  /**
+   * Skips an operation whose request body is an unresolved reference, and reports each unresolved response and media
+   * type (OpenAPI 3.2 lets one be a reference) its schemas would be read from
+   */
   private checkUnresolvedReferences(pathStr: string, entry: OperationEntry): void {
     const pointer = operationPointer(pathStr, entry);
     const { method, operation } = entry;
@@ -2629,11 +2739,27 @@ export class OpenAPIToolGenerator {
         { path: pathStr, method },
       );
     }
+    const checkMediaType = (holder: unknown, at: string, select: MediaTypeSelection, consequence: string): void => {
+      const content = ownProperty(holder, 'content');
+      const mediaType = isSpecObject(content) ? select(content) : undefined;
+      const media = mediaType === undefined ? undefined : ownProperty(content, mediaType);
+      if (!isReferenceObject(media)) return;
+      const mediaPointer = appendPointer(at, 'content', mediaType as string);
+      this.addDiagnostic(this.unresolvedReference(entry, pathStr, media, mediaPointer, consequence));
+    };
+    const ofRequest = (content: Record<string, unknown>) => requestBodyMediaType(method, content);
+    checkMediaType(
+      operation.requestBody,
+      appendPointer(pointer, 'requestBody'),
+      ofRequest,
+      'the tool takes no body input',
+    );
     for (const [status, response] of isSpecObject(operation.responses) ? Object.entries(operation.responses) : []) {
+      const at = appendPointer(pointer, 'responses', status);
       if (isReferenceObject(response)) {
-        const at = appendPointer(pointer, 'responses', status);
         this.addDiagnostic(this.unresolvedReference(entry, pathStr, response, at, 'the response is ignored'));
       }
+      checkMediaType(response, at, responseMediaType, 'its schema is not read');
     }
   }
 
@@ -3041,7 +3167,18 @@ export class OpenAPIToolGenerator {
     options: GenerateOptions,
   ): McpOpenAPITool {
     const document = this.getDocument();
-    const { pathItem, entry } = this.withReferencesRead(loadedPathItem, loadedEntry);
+    const { pathItem, entry: readEntry } = this.withReferencesRead(loadedPathItem, loadedEntry);
+    // The conversion of a Swagger 2.0 document leaves out `parameters` that are no list, so the 2.0 document is asked
+    const writtenPathItem = this.swagger ? ownProperty(this.declaredDocument().paths, pathStr) : pathItem;
+    const written = this.swagger ? ownProperty(writtenPathItem, readEntry.method) : readEntry.operation;
+    const unreadable =
+      unreadableParameters(writtenPathItem, jsonPointer('paths', pathStr)) ??
+      unreadableParameters(written, operationPointer(pathStr, readEntry));
+    if (unreadable !== undefined) {
+      throw this.skipOperation(unreadable, { path: pathStr, method: readEntry.method });
+    }
+    const fields = readOperationFields(readEntry.operation, operationPointer(pathStr, readEntry));
+    const entry = { ...readEntry, operation: fields.operation };
     // The canonical method from here on: lowercase for a fixed field, the
     // additionalOperations key as written
     const { method, operation } = entry;
@@ -3050,12 +3187,20 @@ export class OpenAPIToolGenerator {
     if (parameterCheck.skip !== undefined) {
       throw this.skipOperation(parameterCheck.skip, { path: pathStr, method });
     }
+    this.checkServers(operation, operationPointer(pathStr, entry));
+    for (const diagnostic of requestBodyTypeDiagnostics(operation, operationPointer(pathStr, entry))) {
+      this.addDiagnostic(diagnostic);
+    }
     this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);
     if (ignoredBody !== undefined) this.addDiagnostic(ignoredBody);
-    for (const diagnostic of operationTextDiagnostics(operation, operationPointer(pathStr, entry))) {
-      this.addDiagnostic(diagnostic);
+    const pathParameterList = ownProperty(pathItem, 'parameters') ?? [];
+    if (!Array.isArray(pathParameterList)) {
+      fields.diagnostics.push(
+        fieldTypeDiagnostic('parameters must be an array', pathParameterList, jsonPointer('paths', pathStr, 'parameters')),
+      );
     }
+    for (const diagnostic of fields.diagnostics) this.addDiagnostic(diagnostic);
 
     // Extract security requirements, once: both the mapper and the metadata
     // read them (an operation's own `security` list replaces the document's)
@@ -3077,6 +3222,17 @@ export class OpenAPIToolGenerator {
     if (securitySpec) {
       const securityPointer = operationSecurity ? appendPointer(operationPointer(pathStr, entry), 'security') : '/security';
       const extracted = this.extractSecurityRequirements(securitySpec, document, securityPointer);
+      // Whatever stands beside it, `{}` too: a tool without it would take the credentials that are left for all there are
+      const unreadable = extracted.unreadable.map(
+        ({ problem, path }): SpecDiagnostic => ({
+          severity: 'warning',
+          code: DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT,
+          message: `${operationLabel(method, pathStr)}: ${problem}; the operation makes no tool`,
+          path,
+        }),
+      );
+      for (const diagnostic of unreadable) this.addDiagnostic(diagnostic);
+      if (unreadable.length > 0) throw this.skipOperation(unreadable[0], { path: pathStr, method });
       if (extracted.unsatisfiable) {
         throw this.skipOperation(
           {
@@ -3176,13 +3332,9 @@ export class OpenAPIToolGenerator {
     // Filter out ReferenceObjects from parameters (an operation was found, so
     // the path item is an object)
     // The lists as checked: a number or boolean `name` read as its text
-    let pathParameters: ParameterObject[] | undefined = undefined;
-    if (pathItem.parameters) {
-      const list = Array.isArray(pathItem.parameters)
-        ? (parameterCheck.pathLevel as typeof pathItem.parameters)
-        : pathItem.parameters;
-      pathParameters = list.filter((p): p is ParameterObject => !isReferenceObject(p));
-    }
+    const pathParameters = (parameterCheck.pathLevel as Array<ParameterObject | ReferenceObject>).filter(
+      (p): p is ParameterObject => !isReferenceObject(p),
+    );
     const checkedOperation =
       Array.isArray(operation.parameters) && parameterCheck.operationLevel !== operation.parameters
         ? { ...operation, parameters: parameterCheck.operationLevel as typeof operation.parameters }
@@ -3525,10 +3677,14 @@ export class OpenAPIToolGenerator {
   }
 
   /**
-   * Check if an operation should be included
+   * Check if an operation should be included. `operation` is as
+   * `readOperationFields` reads it, `writtenId` its `operationId` as the
+   * document has it: a number or a boolean names no tool, but what takes
+   * operations out still sees it.
    */
   private shouldIncludeOperation(
     operation: OperationObject,
+    writtenId: unknown,
     path: string,
     method: string,
     options: GenerateOptions,
@@ -3578,6 +3734,12 @@ export class OpenAPIToolGenerator {
         return false;
       }
     }
+    const writtenText = scalarText(writtenId);
+    if (options.excludeOperations && writtenText !== undefined) {
+      // YAML reads `007` as 7 and `True` as true
+      const isWritten = (id: string) => String(id).toLowerCase() === writtenText || Number(id) === writtenId;
+      if (options.excludeOperations.some(isWritten)) return false;
+    }
 
     // Read-only safety switch: the method must be safe, and an extension can only take an operation out
     if (
@@ -3592,6 +3754,7 @@ export class OpenAPIToolGenerator {
     if (options.filterFn) {
       return options.filterFn({
         ...operation,
+        ...(writtenText !== undefined && { operationId: writtenText }),
         path,
         method,
       } as OperationWithContext);
@@ -3668,6 +3831,8 @@ export class OpenAPIToolGenerator {
     const servers = [operation.servers, pathItemServers, document.servers]
       .map((list) => (Array.isArray(list) ? list.filter(isSpecObject) : []))
       .find((list) => list.length > 0);
+    // A request may have a query in the host's URL, and none in a document's
+    const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {
       metadata.servers = servers.map((server) => {
         // OpenAPI 3.2 `name`, when the document gives a string
@@ -3678,10 +3843,11 @@ export class OpenAPIToolGenerator {
           description: server['description'] as string | undefined,
           // A parsed document's maps hold no `undefined` values
           variables: server['variables'] as ServerInfo['variables'],
+          ...mark,
         };
       });
     } else if (this.options.baseUrl) {
-      metadata.servers = [{ url: this.options.baseUrl }];
+      metadata.servers = [{ url: this.options.baseUrl, ...mark }];
     }
 
     // Response status codes (0 for `default`); a range (`'2XX'`) is a string, listed apart
@@ -3719,10 +3885,15 @@ export class OpenAPIToolGenerator {
    * twice in one object it counts once, with the scopes of both). An object
    * naming a scheme that is not found (a typo, another document's scheme)
    * cannot be satisfied, so the whole object is dropped, with one
-   * `UNRESOLVED_SECURITY_SCHEME` per missing scheme; an object that is not an
+   * `UNRESOLVED_SECURITY_SCHEME` per missing scheme; one that is not an
    * object is dropped with `INVALID_SECURITY_REQUIREMENT`. An empty object
    * (`{}`, no authentication) is kept. The kept objects' schemes are
    * returned, flattened as before.
+   *
+   * `unreadable` lists what cannot be read of a scheme that is defined: its
+   * scopes (`readScopes`), or the `scheme` of an `http` scheme that is not
+   * text. The caller makes no tool then: dropping the object alone would
+   * change what the credentials beside it mean.
    *
    * `unsatisfiable` is true when `security` is not empty and every object was
    * dropped, and the document defines security schemes: earlier releases
@@ -3734,13 +3905,18 @@ export class OpenAPIToolGenerator {
     security: unknown,
     document: OpenAPIDocument,
     pointer: string,
-  ): { requirements: SecurityRequirement[]; alternatives: SecurityRequirement[][]; unsatisfiable: boolean } {
+  ): {
+    requirements: SecurityRequirement[];
+    alternatives: SecurityRequirement[][];
+    unreadable: Array<{ problem: string; path: string }>;
+    unsatisfiable: boolean;
+  } {
     // Present but not a map (null, an array): defines no scheme, so every requirement naming one is unsatisfiable
     const schemes: unknown = document.components?.securitySchemes;
     if (!Array.isArray(security)) {
       // Not a list: without schemes there was never anything to read; with
       // them the tool fails, as it always has (now with a typed error)
-      if (schemes === undefined) return { requirements: [], alternatives: [], unsatisfiable: false };
+      if (schemes === undefined) return { requirements: [], alternatives: [], unreadable: [], unsatisfiable: false };
       throw new GenerationError(
         `${pointer} must be an array of Security Requirement Objects, found ${describeValue(security)}`,
         { pointer },
@@ -3748,6 +3924,7 @@ export class OpenAPIToolGenerator {
     }
 
     const alternatives: SecurityRequirement[][] = [];
+    const unreadable: Array<{ problem: string; path: string }> = [];
     security.forEach((requirement: unknown, index: number) => {
       if (!isSpecObject(requirement)) {
         this.addDiagnostic({
@@ -3762,9 +3939,23 @@ export class OpenAPIToolGenerator {
       // The component each scheme resolved to: a URI and a name can both name one
       const byComponent = new Map<string, SecurityRequirement>();
       let satisfiable = true;
-      for (const [scheme, scopes] of Object.entries(requirement)) {
+      for (const [scheme, value] of Object.entries(requirement)) {
         const found = this.findSecurityScheme(scheme, schemes);
         if ('scheme' in found) {
+          const scopes = readScopes(value);
+          const rule = `scopes of security scheme ${describeValue(scheme)} must be an array`;
+          if (scopes === undefined) {
+            unreadable.push({
+              problem: `the ${rule}, found ${describeValue(value)}`,
+              path: appendPointer(pointer, index, scheme),
+            });
+            continue;
+          }
+          // `null` is the empty list of `- key:` in YAML
+          if ((value ?? scopes) !== scopes) {
+            const reading = scopes.length > 0 ? 'it is read as one scope' : 'it is read as none';
+            this.addDiagnostic(fieldTypeDiagnostic(`The ${rule}`, value, appendPointer(pointer, index, scheme), reading));
+          }
           const seen = byComponent.get(found.name);
           if (seen === undefined && found.scheme['type'] === 'mutualTLS') {
             this.addDiagnostic({
@@ -3777,15 +3968,20 @@ export class OpenAPIToolGenerator {
             });
           }
           if (seen === undefined) {
-            const entry = this.toSecurityRequirement(found.name, scopes as string[], found.scheme);
+            const entry = this.toSecurityRequirement(found.name, scopes, found.scheme);
             byComponent.set(found.name, entry);
             resolved.push(entry);
-          } else if (Array.isArray(scopes)) {
+          } else {
             // Both are required together, so the scopes of both are
-            const merged = new Set(Array.isArray(seen.scopes) ? seen.scopes : []);
-            for (const scope of scopes as string[]) merged.add(scope);
-            seen.scopes = [...merged];
+            seen.scopes = [...new Set([...(seen.scopes as string[]), ...scopes])];
           }
+          continue;
+        }
+        if (found.code === DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT) {
+          unreadable.push({
+            problem: `a Security Requirement names scheme ${describeValue(scheme)}, which ${found.problem}`,
+            path: appendPointer(pointer, index, scheme),
+          });
           continue;
         }
         satisfiable = false;
@@ -3803,6 +3999,7 @@ export class OpenAPIToolGenerator {
     return {
       requirements: alternatives.flat(),
       alternatives,
+      unreadable,
       unsatisfiable: schemes !== undefined && security.length > 0 && alternatives.length === 0,
     };
   }
@@ -3888,7 +4085,14 @@ export class OpenAPIToolGenerator {
 
     // Add HTTP-specific metadata
     if (securityScheme.type === 'http') {
-      result.httpScheme = 'scheme' in securityScheme ? securityScheme.scheme : undefined;
+      // Of the values that are not text, `sendableScheme` lets only falsy ones through
+      const httpScheme: unknown = ownProperty(found, 'scheme') ?? undefined;
+      result.httpScheme = textOf(httpScheme);
+      if (httpScheme !== undefined && result.httpScheme === undefined) {
+        const rule = `The scheme of security scheme ${describeValue(scheme)} must be a string`;
+        const path = jsonPointer('components', 'securitySchemes', scheme, 'scheme');
+        this.addDiagnostic(fieldTypeDiagnostic(rule, httpScheme, path, 'it is read as absent, which is bearer'));
+      }
       result.bearerFormat = 'bearerFormat' in securityScheme ? securityScheme.bearerFormat : undefined;
     }
 

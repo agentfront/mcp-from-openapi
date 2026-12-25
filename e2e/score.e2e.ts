@@ -236,12 +236,12 @@ const HINTS: Record<keyof typeof CHECKS, Case[]> = {
   'invalid-document': [
     [
       does(set(POST, { parameters: [{ name: 'shop', in: 'nowhere' }] })),
-      { 'Fix every error generateTools() throws': does(drop(`${POST}.parameters`)) },
+      { 'Fix every error validate() lists': does(drop(`${POST}.parameters`)) },
     ],
-    // validate() reads no `$ref` of this one, and calls it valid
+    // The error stands in a component, which the document can fix once
     [
       does(set('$.components', { parameters: { Shop: { in: 'query' } } }), set(POST, { parameters: [{ $ref: '#/components/parameters/Shop' }] })),
-      { 'Fix every error generateTools() throws': does(set('$.components.parameters.Shop', { name: 'shop', description: 'Which shop.', schema: { type: 'string' } })) },
+      { 'Fix every error validate() lists': does(set('$.components.parameters.Shop', { name: 'shop', description: 'Which shop.', schema: { type: 'string' } })) },
     ],
   ],
   'invalid-tool-schemas': unread('$.components.schemas.Order.properties', 'total').map(([spoil, fixes]) => [

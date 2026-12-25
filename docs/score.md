@@ -39,7 +39,7 @@ Grades: A from 90, B from 80, C from 70, D from 60, F below.
 
 Two issues can keep an agent from getting any tool at all, so a document with one of them scores at most 50:
 
-- `invalid-document`: validation finds an error, so `generateTools()` refuses the document by default. `score()` never does. The message names the first error and its place, and the `ParseError` of `generateTools()` has them all in `context.errors` (the first 1,000).
+- `invalid-document`: validation finds an error, so `generateTools()` refuses the document by default. `score()` never does. The message names the first error and its place, and `validate()` lists them all (the first 1,000).
 - `invalid-tool-schemas`: the schema of a tool has a `$ref` to something outside it, which no client can follow. The generator leaves one there with [`dereference: false`](./configuration.md#without-dereferencing), or when it leads to a file or URL it was not allowed to read (`secureDefaults: true`). One is enough to lose every tool: the client of the official MCP SDK v1 lists no tool at all when one has an output schema it cannot compile. With SDK v2 the server does not get that far, as `fromJsonSchema` throws, for an input schema too.
 
 A mistake in a schema costs less. The generator [leaves the keyword out](./openapi-versions.md#a-mistake-in-a-schema-costs-its-keyword-not-the-tools), so the tools keep working, and `type: int` only makes an input that does not say what it takes (`untyped-inputs`). `validate()` lists these mistakes as `INVALID_SCHEMA` warnings.

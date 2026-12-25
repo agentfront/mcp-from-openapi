@@ -229,8 +229,7 @@ export const CHECKS = {
   // About the whole document
   'invalid-document': {
     severity: 'error',
-    // Not `validate()`: it reads a document with only `#` references as it is, and misses what is wrong behind one
-    hint: 'Fix every error generateTools() throws, in its context.errors: until then the score is at most 50.',
+    hint: 'Fix every error validate() lists: until then the score is at most 50.',
   },
   'invalid-tool-schemas': {
     severity: 'error',

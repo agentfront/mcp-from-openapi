@@ -125,6 +125,8 @@ await fetch(request.url, {
 });
 ```
 
+In a browser or a worker, import `buildHttpRequest` and `toSdkTool` from `mcp-from-openapi/request`: that entry point has no Node imports, so a bundler needs no settings.
+
 The `mapper` array stays public for anyone who needs custom request assembly — see [Request Builder](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/request-builder.md) and [Parameter Conflicts](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/parameter-conflicts.md) for its contract.
 
 ## Serving with the Official MCP SDK

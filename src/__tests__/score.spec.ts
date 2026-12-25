@@ -1451,7 +1451,7 @@ describe('generator.score()', () => {
           severity: 'error',
           points: 50,
           message: expect.stringMatching(/^The document has 1 validation error\(s\), .* The first: .* \(at \/info\/version\)$/),
-          hint: expect.stringContaining('generateTools()'),
+          hint: expect.stringContaining('validate()'),
         },
       ]);
     });
@@ -1462,15 +1462,15 @@ describe('generator.score()', () => {
       expect(issues[0].message).toMatch(/^The document has more than 1000 validation error\(s\), /);
     });
 
-    it('names the place of an error behind a $ref, which validate() does not see', async () => {
+    it('names the place of an error behind a $ref, as validate() does', async () => {
       const Id = { name: 'id', in: 'path', description: 'The order.', schema: { type: 'string' } };
       const operation = goodRead({ parameters: [{ $ref: '#/components/parameters/Id' }] });
       const document = documentOf({ '/orders/{id}': { get: operation } }, { components: { parameters: { Id } } });
       const generator = await OpenAPIToolGenerator.fromJSON(document);
-      expect(await generator.validate()).toEqual({ valid: true });
+      const place = '/paths//orders/{id}/get/parameters/0/required';
+      expect(await generator.validate()).toMatchObject({ valid: false, errors: [{ path: place }] });
 
       const { valid, issues } = await generator.score();
-      const place = '/paths//orders/{id}/get/parameters/0/required';
       expect([valid, issues[0].message]).toEqual([false, expect.stringContaining(`The first: Path parameter 'id' must be required (at ${place})`)]);
       await expect(generator.generateTools()).rejects.toMatchObject({ context: { errors: [{ path: place }] } });
     });

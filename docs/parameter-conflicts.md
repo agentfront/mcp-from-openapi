@@ -251,6 +251,8 @@ A property marked `readOnly: true` is left out of the input, and so is a `readOn
 
 An example of the whole body, written on its schema or on an `allOf` member, is split over the inputs: `example: { name: 'Ada', age: 36 }` gives `name.examples: ['Ada']` and `age.examples: [36]`. A property that has an example of its own keeps it. See [includeExamples](./configuration.md#includeexamples) for the order.
 
+A name that `required` lists and no member describes is an input too, which accepts any value (in a form any but `null` and an empty list, which a form cannot say): an API that checks its input refuses a body without it. When the body allows no other property (`additionalProperties: false`) it is not, and a `PARAMETER_IGNORED` diagnostic says so.
+
 ### Whole-body parameters
 
 Bodies that cannot be flattened into named properties become a single `body` input parameter whose mapper entry carries `wholeBody: true` — the input value **is** the entire request body (do not wrap it in `{ body: value }`):
@@ -293,7 +295,8 @@ There is no `body` input for:
 
 - a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [list below](#content-type-selection) has a schema, whatever the others have.
 - an optional body whose schema is a closed object (`type: object` with `additionalProperties: false` or `unevaluatedProperties: false`) without a property a request sends: `{}` is all it accepts, so a request without it says the same. A required one is an input, as the request has to have it, and so is one that may accept more: `null` (also by `nullable` or `x-nullable`), another type, or a property through `additionalProperties`, `patternProperties`, a union, a condition or a `$ref` that is not resolved.
-- a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`), and a key of `content` that names no media type.
+- a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`, reported as `UNRESOLVED_REFERENCE`), and a key of `content` that names no media type.
+- a `requestBody`, or a `content`, that is not an object (reported as `INVALID_FIELD_TYPE`).
 
 ### Multipart and file uploads
 

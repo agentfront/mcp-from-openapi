@@ -242,6 +242,12 @@
       "differences": [
         { "kind": "property-added-required", "leaf": "typeof SchemaBuilder.omitMarkedProperties", "exports": ["typeof SchemaBuilder"] }
       ]
+    },
+    {
+      "reason": "`RequestBuildError.code` says which kind of refusal an error is, so a program need not read the message. The library sets it on every error, and the constructor has a default for it, so an existing `new RequestBuildError(message, context)` and a subclass compile as before. Only an object that is typed `RequestBuildError` without being one has to name it.",
+      "differences": [
+        { "kind": "property-added-required", "leaf": "RequestBuildError.code", "exports": ["RequestBuildError", "typeof RequestBuildError"] }
+      ]
     }
   ]
 }

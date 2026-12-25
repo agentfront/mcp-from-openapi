@@ -429,7 +429,7 @@ if (result.warnings) {
 }
 ```
 
-When the document has a `$ref` that does not start with `#`, `validate()` dereferences it first, under the same `refResolution` rules as generation, and validates the result. So it can read files and make network requests. A reference that cannot be read does not throw: the result is `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`, where generation throws a `ParseError`. A reference to the document's own URI is made local and reads nothing. See [API Reference](./api-reference.md#instance-methods).
+`validate()` finds what generation refuses, also in a component behind a `$ref`. When the document has a `$ref` that does not start with `#`, `validate()` dereferences it first, under the same `refResolution` rules as generation, and validates the result. So it can read files and make network requests. A reference that cannot be read does not throw: the result is `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`, where generation throws a `ParseError`. A reference to the document's own URI is made local and reads nothing. See [API Reference](./api-reference.md#instance-methods).
 
 By default, validation runs automatically before the first `generateTools()` / `generateTool()` call, with the rules of the version the document declares (Swagger 2.0 and OpenAPI 3.0, 3.1 and 3.2; see [OpenAPI Versions](./openapi-versions.md)). Disable with `validate: false`:
 

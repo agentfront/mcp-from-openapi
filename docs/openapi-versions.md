@@ -146,7 +146,7 @@ tool.outputSchema.items.properties.name; // { type: ['string', 'null'] }
 `getDocument()` returns the generator's own document, and a Swagger 2.0 document has three states:
 
 1. **As loaded** (after overlays): `swagger: "2.0"`, `$ref`s in place.
-2. **Dereferenced, still 2.0**: after `validate()` on a document that references other documents (a `$ref` that does not start with `#`). A document with only `#` references is not dereferenced by `validate()`, so it stays in state 1.
+2. **Dereferenced, still 2.0**: after `validate()` on a document that references other documents (a `$ref` that does not start with `#`). With only `#` references, `validate()` reads them in a copy, so the document stays in state 1.
 3. **Converted**: after the first `generateTools()`, `generateTool()`, `lint()` or `score()`, the OpenAPI 3.0.3 document the tools are generated from.
 
 `getSpecVersion()` reports the declared Swagger 2.0 in every state. `validate()` always validates the 2.0 document, never the conversion, so its paths point into the document you wrote.
@@ -449,7 +449,7 @@ The validator does not enforce every difference between the versions. For exampl
 | Server `name` | Supported | Copied to `metadata.servers[].name` when it is a string, and kept when `baseUrl` replaces the URL. `metadata.servers[]` carries `url`, `name`, `description` and `variables` |
 | Security scheme `deprecated`, `oauth2MetadataUrl`, OAuth `deviceAuthorization` flow | Typed only | Read without error. They do not appear in `metadata.security` |
 | Tag `parent`, `kind`, `summary` | Typed only | Read without error. `includeTags` and `excludeTags` match the tag names an operation lists, not its ancestors |
-| Discriminator `defaultMapping`, XML `nodeType`, `components.mediaTypes`, `prefixEncoding` / `itemEncoding` | Typed only | Read without error. A `$ref` to a component media type dereferences like any other `$ref`; `xml` is dropped from converted schemas as before |
+| Discriminator `defaultMapping`, XML `nodeType`, `components.mediaTypes`, `prefixEncoding` / `itemEncoding` | Typed only | Read without error. A `$ref` to a component media type is read like any other `$ref`, with `dereference: false` too when it stays in the document; `xml` is dropped from converted schemas as before |
 
 Webhooks and `components.pathItems` (3.1 and later) describe requests that the API sends to the client, so they make no tools.
 
@@ -632,16 +632,16 @@ for (const diagnostic of generator.getDiagnostics()) {
 //   so it is ignored (no tool); declare OpenAPI 3.2 or later to read it
 ```
 
-Each entry is `{ severity, code, message, path?, document? }`. `path` is a JSON Pointer (RFC 6901) into the document; `document` is set only for a Swagger 2.0 document and says which of its two documents `path` points into (see [Which diagnostic points where](#which-diagnostic-points-where)). `severity` is `'warning'` for everything except three Swagger 2.0 conversion notes that change nothing a tool does, which are `'info'` (`SWAGGER_UNKNOWN_FIELD`, `SWAGGER_ASSUMED_MEDIA_TYPE`, and `SWAGGER_NOT_CONVERTED` for a global `in: formData` parameter). Validation *errors* are not diagnostics: they throw a `ParseError` (see [Error Handling](./error-handling.md)).
+Each entry is `{ severity, code, message, path?, document? }`. `path` is a JSON Pointer (RFC 6901) into the document; `document` is set only for a Swagger 2.0 document and says which of its two documents `path` points into (see [Which diagnostic points where](#which-diagnostic-points-where)). `severity` is `'warning'` for everything except what needs no change of the document, which is `'info'`: `RECURSIVE_SCHEMA`, and three Swagger 2.0 conversion notes that change nothing a tool does (`SWAGGER_UNKNOWN_FIELD`, `SWAGGER_ASSUMED_MEDIA_TYPE`, and `SWAGGER_NOT_CONVERTED` for a global `in: formData` parameter). Validation *errors* are not diagnostics: they throw a `ParseError` (see [Error Handling](./error-handling.md)).
 
 The list grows as the generator works:
 
 1. **On load**: each overlay action (`LoadOptions.overlays`) whose target matched nothing, a problem with the declared version (a 3.x minor newer than 3.2, both `openapi` and `swagger`, a version that cannot be processed), why `$self` is ignored when the document has one that is, and a retrieval URI that is too long to be used. The declared version itself is not a diagnostic: `getSpecVersion()` reports it.
-2. **At the first generation with `validate: true`**: the validator's warnings.
+2. **At the first generation with `validate: true`**: the validator's warnings, and a `RECURSIVE_SCHEMA` for each schema that contains itself.
 3. **Swagger 2.0 only, at the first generation, `lint()` or `score()`, after validation**: what the conversion to OpenAPI 3.0 could not carry over exactly (the `SWAGGER_*` codes, and `FEATURE_NEWER_THAN_DECLARED_VERSION` for a `trace`, `query` or `additionalOperations` field). It runs with `validate: false` too. Their `path` points into the 2.0 document.
 4. **While generating**: everything the generator skips or ignores. `generateTools()` walks every path; `generateTool()` records the findings of the path item and operation it builds. For a Swagger 2.0 document a finding about a parameter names the parameter's index in the 2.0 document (see [Which diagnostic points where](#which-diagnostic-points-where)).
 
-With `validate: false` the second stage never happens. `generator.validate()` returns its own `ValidationResult` and does not add to the list.
+With `validate: false` the second stage records only what is wrong with the schemas and the document's own server URLs (`INVALID_SCHEMA`, `RECURSIVE_SCHEMA`, `UNRESOLVED_REFERENCE` in a schema, `INVALID_SERVER_URL`). `generator.validate()` returns its own `ValidationResult` and does not add to the list.
 
 `DIAGNOSTIC_CODES` (exported, with the type `DiagnosticCode`) is the one registry of every code `getDiagnostics()` can carry. The values never change once released.
 
@@ -688,13 +688,13 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `SWAGGER_MEDIA_TYPE_LIMIT` | A `consumes` or `produces` list holds more than `MAX_MEDIA_TYPES_PER_LIST` (32) distinct media types; the first 32 of each are kept. One diagnostic for the document, which says how many lists and media types; `path` is the first list cut | Conversion |
 | `SWAGGER_CONVERSION_TOO_LARGE` | The conversion would create more than `MAX_CONVERSION_ENTRIES` (1,000,000) entries and is abandoned: `generateTools()`, `generateTool()`, `lint()` and `score()` throw a `ParseError` (see [Limits](#limits)). `path` is the root (`''`) | Conversion |
 | `UNRESOLVED_SECURITY_SCHEME` | A Security Requirement object names a scheme that `components.securitySchemes` does not define, and that (in a 3.2 or newer document) is not a URI naming a scheme of this document: a scheme in another document is not read. One diagnostic per missing scheme; the whole object is dropped | Generation |
-| `INVALID_SECURITY_REQUIREMENT` | A Security Requirement is not an object; it is dropped. Also an operation's `security` that is not a list (`false`, `{}`, `"x"`): the document's requirements apply, as for an operation without `security` | Generation |
+| `INVALID_SECURITY_REQUIREMENT` | A Security Requirement is not an object; it is dropped. Or one [cannot be read](#fields-of-another-type-than-the-specification-gives-them): the scopes it gives a defined scheme (`{ read: true }`), or the `scheme` of an `http` scheme it names (`['basic']`, `2024`; one that is absent, `null`, `0`, `false` or `""` is `bearer`); the operation makes no tool, whatever other requirements it has. Also an operation's `security` that is not a list (`false`, `{}`, `"x"`): the document's requirements apply, as for an operation without `security` | Generation |
 | `UNSATISFIABLE_SECURITY` | Every Security Requirement of an operation was dropped, so no way to authenticate is known; the operation makes no tool | Generation |
 | `UNSUPPORTED_SECURITY_SCHEME` | A Security Requirement names a scheme the library cannot send: a `type` that is none of `apiKey`, `http`, `oauth2`, `openIdConnect`, `mutualTLS` (exactly), or an `apiKey` whose `in` is none of `query`, `header`, `cookie` or that has no `name`. The whole object is dropped, like one naming an undefined scheme. As an `info`: a `mutualTLS` scheme, which the HTTP client applies, so the tool has no input for it | Generation |
 | `INVALID_RESPONSE_KEY` | A key of an operation's `responses` is no status code (three digits from `100` to `599`), range (`2XX`, any case) or `default` (`200 `, `0200`, `+200`, `20`); the response is ignored | Generation |
 | `TOOL_GENERATION_FAILED` | `generateTools()` could not build a tool for an operation, for a reason no other code names; the message holds the error. `generateTool()` throws it instead | Generation |
-| `UNRESOLVED_REFERENCE` | A parameter or request body is a reference that was not resolved: the operation makes no tool. With `dereference: true`, it is a reference to another document that was not read, as under `secureDefaults`; with `dereference: false`, one to another document, to nothing or round in a circle (the message says which, see [Without dereferencing](./configuration.md#without-dereferencing)). A response left as a reference is ignored and the tool is still made. A path item that is still a reference makes no tools, with this warning at the path. Also a `$ref` within the document that leads to nothing, at its own place: a schema there is read as `{}` ([more](#a-ref-to-a-name-of-a-schema)) | Generation; for a `$ref` that leads to nothing, validation and generation with `validate: false` |
-| `PARAMETER_IGNORED` | A parameter is not an input of the tool: a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type` and `Authorization`, which OpenAPI says to ignore; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`, `Forwarded`, `X-Forwarded-*`, the method-override headers, ...), a parameter sent where a credential of the operation is sent (same location and name; a header name in any case), or a path parameter the path has no template expression for (its value would never be sent; the path is the parameter's). The tool is still made | Generation |
+| `UNRESOLVED_REFERENCE` | A parameter or request body is a reference that was not resolved: the operation makes no tool. With `dereference: true`, it is a reference to another document that was not read, as under `secureDefaults`; with `dereference: false`, one to another document, to nothing or round in a circle (the message says which, see [Without dereferencing](./configuration.md#without-dereferencing)). A response left as a reference is ignored and the tool is still made; so is a media type, whose schema is then not read (of a request body: the tool takes no body input). A path item that is still a reference makes no tools, with this warning at the path. Also a `$ref` within the document that leads to nothing, at its own place: a schema there is read as `{}` ([more](#a-ref-to-a-name-of-a-schema)) | Generation; for a `$ref` that leads to nothing, validation and generation with `validate: false` |
+| `PARAMETER_IGNORED` | A parameter is not an input of the tool: a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type` and `Authorization`, which OpenAPI says to ignore; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`, `Forwarded`, `X-Forwarded-*`, the method-override headers, ...), a parameter sent where a credential of the operation is sent (same location and name; a header name in any case), or a path parameter the path has no template expression for (its value would never be sent; the path is the parameter's). Also a name the request body requires but does not describe, when it allows no other property (`additionalProperties: false`) or a reference that was not read may describe it ([more](#a-name-a-body-requires-without-describing-it-is-an-input)). The tool is still made | Generation |
 | `UNSUPPORTED_PARAMETER_LOCATION` | A parameter has an `in` the generator does not map to a request (an `in: body` in an OpenAPI 3 document, a missing `in`); the operation makes no tool. The `in: body` and `in: formData` parameters of a Swagger 2.0 document are converted first and never reach it | Generation |
 | `MULTIPLE_QUERYSTRING_PARAMETERS` | An operation has more than one `in: querystring` parameter (the path item's included); the operation makes no tool | Generation (validation: error) |
 | `QUERYSTRING_WITH_QUERY_PARAMETERS` | An operation has an `in: querystring` parameter and `in: query` parameters (the path item's included); the operation makes no tool | Generation (validation: error) |
@@ -705,8 +705,11 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `DUPLICATE_PARAMETER` | A parameter list (a path item's or an operation's) repeats a `name` and `in` (a header name in any case, an `in: querystring` parameter exactly); the last one is used and each earlier one is ignored | Validation, generation |
 | `PARAMETER_NAME_NOT_STRING` | A parameter's `name` is a number or a boolean (YAML reads an unquoted `2024` or `true` so): it is read as its text (`"2024"`), in every version | Validation, generation |
 | `INVALID_PARAMETER_NAME` | A parameter's `name` is absent, `null`, `''`, an array or an object, so it cannot be sent: the operation makes no tool. A validation error too (`MISSING_PARAMETER_NAME` for an absent, `null` or empty name) | Generation (validation: error) |
-| `INVALID_FIELD_TYPE` | An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool is made as if it were absent | Validation, generation |
+| `INVALID_FIELD_TYPE` | A field has another type than the specification gives it (`summary: 2024`, `operationId: 2024` or an empty `summary:` in YAML): the tool is made without it, or with what can be read of it; for a `requestBody`, or its `content`, that is not an object it takes no body input; for `parameters` that are not a list there is no tool, unless they are `null`, `0`, `false`, `''` or `{}`, which are read as absent ([the list](#fields-of-another-type-than-the-specification-gives-them)) | Validation, generation: `summary`, `description`, `requestBody` and its `content`. Generation alone: `tags`, `paths`, the scopes of a Security Requirement, a `scheme` of an `http` security scheme that is `0` or `false`. The other fields: generation (validation: error) |
 | `INVALID_SCHEMA` | A mistake in a schema: a keyword with a value JSON Schema does not allow (`type: int`), which is left out, or something else where a schema belongs, such as `null` for an empty `name:` in YAML, which is read as `{}` or left out where `{}` could refuse values (`not`, `if`, `contains`, ...). The message says which ([more](#a-mistake-in-a-schema-costs-its-keyword-not-the-tools)). `path` is where the document wrote it (`/components/schemas/Pet/properties/name`), once however many operations use the schema; when references to other documents were read, its first place in the dereferenced document | Validation; generation with `validate: false` |
+| `RECURSIVE_SCHEMA` | **`info`**, as the document is correct; not in the result of `validate()`. A schema contains itself, directly or through others (a category with a list of categories). A tool describes it once and accepts any value where it comes again; the message says where that is. Once for each schema a tool comes back to, at its own place, at most 100 | First generation, also with `validate: false` |
+| `INVALID_SERVER_URL` | A server URL of the document, a path item or an operation has a query or a fragment, also from the default of a variable. OpenAPI does not allow it: the path of an operation is added to the end of the URL, where it would be a part of the query or fragment. `buildHttpRequest` refuses such a URL (`INVALID_BASE_URL`): pass a `baseUrl` without one. The message does not show the URL, which can hold a password or a key | Validation; generation with `validate: false` |
+| `PATH_FRAGMENT_IGNORED` | The key of a path has a fragment (`/bucket#acl`), which some documents write to tell two operations of one path apart. The tools are made; a request never sends the fragment. The query of a key (`/feed?format=json`) is sent, so there is no diagnostic for it | Validation; generation with `validate: false` |
 | `REQUIRED_INPUT_ACCEPTS_NOTHING` | A required input of a tool (a parameter, a body property, a whole body) has a schema that accepts no value (`false`, or `{ not: {} }`), so no call can succeed. The tool is still made | Generation |
 | `UNSUPPORTED_STREAMING_REQUEST_BODY` | A request body's media type declares only `itemSchema` (a streamed upload); the tool takes no body input | Generation |
 | `REQUEST_BODY_WITHOUT_MEDIA_TYPE` | A request body's `content` lists no media type; the tool takes no body input | Generation |
@@ -714,13 +717,34 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `EXAMPLES_OMITTED` | Examples of a tool's input, output or stream item schema are left out: one must not show a `readOnly` (input) or `writeOnly` (output) value, and the examples and their schemas repeat or contain each other so much that finding these values takes more steps than `maxSchemaNodes` allows. The tool is still made (see [includeExamples](./configuration.md#includeexamples)) | Generation |
 | `UNREADABLE_REFERENCE` | **A validation error only, never a `getDiagnostics()` entry.** `generator.validate()` returns it, instead of throwing, for a `$ref` it cannot read (refused by a `refResolution` rule, missing, not JSON or YAML, a pointer that leads nowhere, ...). `message` is the `ParseError` message of generation without its prefix; `path` is the JSON Pointer of the `$ref` when it is in the document itself | `validate()` result |
 | `DEREFERENCE_REQUIRED` | **A validation error only, never a `getDiagnostics()` entry.** A Swagger 2.0 document loaded with `dereference: false`, which the conversion cannot read. `generator.validate()` returns it; generation, `lint()` and `score()` throw a `ParseError` that carries it in `context.errors`. `path` is `/swagger` | `validate()` result, `ParseError` |
-| `DIAGNOSTICS_TRUNCATED` | The list reached `MAX_DIAGNOSTICS`; findings after it were not recorded, and the message counts the warnings and the infos left out (see [Limits and escaping](#limits-and-escaping)). Or the schemas hold more than 100 mistakes: the message counts those not listed | Last entry; for the schemas, after the 100 `INVALID_SCHEMA` entries |
+| `DIAGNOSTICS_TRUNCATED` | The list reached `MAX_DIAGNOSTICS`; findings after it were not recorded, and the message counts the warnings and the infos left out (see [Limits and escaping](#limits-and-escaping)). Or the schemas hold more than 100 mistakes, or more than 100 of them contain themselves: the message counts those not listed | Last entry; for the schemas, after the 100 `INVALID_SCHEMA` or `RECURSIVE_SCHEMA` entries |
 
 The table lists every code of `DIAGNOSTIC_CODES`: the spec layer's own (`SPEC_DIAGNOSTIC_CODES`: the declared version, the Path Item walk, the Swagger 2.0 conversion) and the generator's. Three things to know when reading it:
 
-- **Two codes are validation errors only and never a `getDiagnostics()` entry:** `UNREADABLE_REFERENCE` and `DEREFERENCE_REQUIRED`, both returned by `generator.validate()` (the second also thrown by generation). `INVALID_SELF` is both an error of `validate()` and a warning recorded at load. `INVALID_FIELD_TYPE` is a warning, and a `getDiagnostics()` entry, for an operation's `summary` and `description`; for every other field it is an error of `validate()` only.
+- **Two codes are validation errors only and never a `getDiagnostics()` entry:** `UNREADABLE_REFERENCE` and `DEREFERENCE_REQUIRED`, both returned by `generator.validate()` (the second also thrown by generation). `INVALID_SELF` is both an error of `validate()` and a warning recorded at load. `INVALID_FIELD_TYPE` is a warning of `validate()` for an operation's `summary`, `description` and `requestBody` and an error for other fields; as a `getDiagnostics()` entry it is always a warning.
 - **"Validation: error"** means the validator rejects the document for that finding (see [What validation checks per version](#what-validation-checks-per-version)); the diagnostic exists when generation runs with `validate: false`. When validating, the codes marked "Validation, generation" are warnings and reach `getDiagnostics()`; with `validate: false`, generation records them itself.
 - **The other validation errors are not in the registry.** `MISSING_INFO`, `MISSING_TITLE`, `MISSING_VERSION`, `INVALID_PATH_FORMAT`, `NO_RESPONSES`, `MISSING_PATH_PARAMETER`, `INVALID_PARAMETER`, `MISSING_PARAMETER_NAME`, `MISSING_PARAMETER_IN`, `INVALID_PARAMETER_IN`, `PATH_PARAMETER_NOT_REQUIRED`, `MISSING_PARAMETER_SCHEMA`, `INVALID_SECURITY_SCHEME` and `INVALID_BASE_PATH` (Swagger 2.0) only ever appear in a `ValidationResult` or in the `context.errors` of the `ParseError` that a failed validation throws; `generator.getDiagnostics()` never carries them (see [API Reference](./api-reference.md#validator)).
+
+### Fields of another type than the specification gives them
+
+YAML reads `operationId: 2024` as a number and an empty `summary:` as `null`. Generation reads such a field as described here and records an `INVALID_FIELD_TYPE` warning with the field's place. In an OpenAPI 3.x document, a field in this table never makes a tool that asks for fewer inputs, scopes or credentials than can be read: where it cannot be read without that, there is no tool.
+
+| Field that has another type | How it is read |
+| --- | --- |
+| `operationId` | Absent: the tool is named after its method and path, `metadata.operationId` is left out, and `includeOperations` does not match the operation. What takes operations out still sees a number or a boolean: `excludeOperations` matches it as the document has it (`"2024"`, `"007"`, `"true"`), and `filterFn` receives its text (`"2024"`). `validate()` refuses the document |
+| `summary`, `description` of an operation | Absent. A warning of `validate()` too |
+| `parameters` of an operation or a path item | **The operation makes no tool.** `0`, `false`, `""` and `{}` hold nothing and are read as absent. `validate()` refuses the document, except for `0`, `false` and `""` |
+| `tags` of an operation | A text, a number or a boolean is one tag, its text (`tags: pets`). Of a text with commas (`tags: internal, beta`) the parts are tags, and the whole text. Of a map, each text it holds is a tag, and each key that is not `false`, so the tag filters and `filterFn` find `internal` in `{ internal: null }` and in `{ name: internal }`. An entry of the list that is not text is read the same way. What holds no name is left out |
+| A response of a status code or range | A response without content. `validate()` refuses the document |
+| The scopes of a Security Requirement | A text is one scope (`security: [{ login: read }]`). `true`, `0`, `false`, `""` and `{}` name no scope, so the tool asks for the credential without scopes. For anything else (`{ login: { read: true } }`) the operation makes no tool, whatever other requirements it has, `{}` included (`INVALID_SECURITY_REQUIREMENT`). A scheme the document does not define is another case: the requirement is dropped (`UNRESOLVED_SECURITY_SCHEME`) |
+| `scheme` of an `http` security scheme | `null`, `0`, `false` and `""` are read as absent, which is `bearer`. Any other value is not guessed: an operation with a requirement that names the scheme makes no tool, as for scopes that cannot be read (`INVALID_SECURITY_REQUIREMENT`) |
+| `paths` | Absent: the document makes no tools |
+
+`null` for a list (an empty `tags:` in YAML) is an empty list and gives no warning. `filterFn` and `toolNameGenerator` receive the operation read this way, and its other fields as the document has them (`deprecated: "false"` stays text); only `filterFn` gets the text of an `operationId` that is a number or a boolean, because it names no tool. `validate()` does not check `tags`, the scopes and `scheme`, so these rows hold with the default options too. `tags` written as text arrives in a filter as a list, so `op.tags?.includes("internal")` finds the tag `internal`, but not a part of `internal beta` or `internal-only`.
+
+Two fields can still make a tool that asks for less than the document says. A `requestBody`, or its `content`, that is not an object makes a tool without a body input, with the default options too; an `INVALID_FIELD_TYPE` warning says so, in `validate()` as well. And with `validate: false`, the conversion of a Swagger 2.0 document ignores an entry of `parameters` it cannot read (`parameters: [5]`, `SWAGGER_INVALID_VALUE`), so the tool is made without it. `parameters` that are not a list make no tool in a Swagger 2.0 document either.
+
+The document's own `security` is stricter: when it is not a list and the document defines security schemes, the operations that rely on it make no tools (`TOOL_GENERATION_FAILED`).
 
 ### Limits and escaping
 
@@ -878,7 +902,7 @@ A JSON body keeps `null`, and a multipart part with a `null` value is still sent
 
 ### Header and cookie values that cannot be sent
 
-A header value with a character outside tab, space, visible ASCII and U+0080 to U+00FF was built and then failed inside the HTTP client. A cookie value above U+00FF was built too. Both are a `RequestBuildError` now, where the parameter is known:
+A header value with a character outside tab, space, visible ASCII and U+0080 to U+00FF was built and then failed inside the HTTP client. It is a `RequestBuildError` now, where the parameter is known. A cookie value above U+00FF was built too, and is percent-encoded now ([Cookies](./request-builder.md#cookies-and-style-cookie)):
 
 ```typescript
 // a header parameter X-Note
@@ -888,7 +912,7 @@ buildHttpRequest(tool, { "X-Note": "€5" }).headers;
 //         cannot hold (only tab, space, visible ASCII and U+0080 to U+00FF)
 ```
 
-`style: cookie` and `content` cookies are new and held to RFC 6265 cookie-octets; a plain cookie keeps its old rules apart from the U+00FF limit. A lone surrogate is refused by every percent-encoder and form-encoder (before, `encodeURIComponent` threw a bare `URIError` and form bodies silently wrote U+FFFD). See [Header and cookie values](./request-builder.md#header-and-cookie-values).
+`style: cookie` and `content` cookies are new and held to RFC 6265 cookie-octets; a plain cookie the header can carry is sent as it always was. A lone surrogate is refused by every percent-encoder and form-encoder (before, `encodeURIComponent` threw a bare `URIError` and form bodies silently wrote U+FFFD). See [Header and cookie values](./request-builder.md#header-and-cookie-values).
 
 ### A name the input chooses may not be a credential or a sibling parameter
 
@@ -1515,6 +1539,8 @@ A message that quotes `$self`, `LoadOptions.documentUri`, or the `reference` and
 - after a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`, in any letter case) and any slashes or backslashes, **with or without `//`** (`https:user:secret@host/x` is a URL with a user), after another scheme followed by `//`, or after a leading `//`, everything in the authority up to its last `@` is replaced;
 - a path segment that starts with a special scheme and holds an `@` before the next `/`, `\`, `?` or `#` is treated the same way, because a reference such as `https:user:secret@host/x` that is read as a local path becomes `/srv/https:user:secret@host/x`, and the `resolved` text that names that path is redacted too.
 
+The errors of `fromURL` (`LoadError` and `SsrfError`, their message and `context.url`) show the URL by the same rule, and `?...` for its query. So does the error of a bad `LoadOptions.documentUri`. Everything before the last `@` is replaced in a URL that cannot be read, in one without a scheme (`user:secret@host/x`), and in one that has a port and an `@` in its path (`https://user:12/secret@host/x`, but also `http://localhost:4873/pkg@2/x.json`): there it can be a part of a password.
+
 Text a URL parser does not read as user information is left exactly as written, because it is not a credential and the message should name the file: a relative path such as `pet@v2.yaml` or `@scope/pet.yaml`, a name with a scheme-like prefix that is not special (`a:b@c.yaml`), and an opaque URI (`mailto:a@b`). A user name that is part of an ordinary directory name (`./dir/user:secret@x/pet.json`) is also left alone.
 
 ```typescript
@@ -1661,9 +1687,86 @@ Size: { $anchor: size, type: string, enum: [S, M, L] }
 
 A `$ref` that starts with `#` and leads to nothing, such as `#/components/schemas/Nope`, is still read as `{}`, in every version. It is now an `UNRESOLVED_REFERENCE` warning of `validate()` and `getDiagnostics()`, at the place of the `$ref`. The document stays valid. Where it also refers to another document, nothing changes: such a pointer fails the load, and a name such as `#nope` stays in the tool as written, now with the warning.
 
+### `validate()` finds a mistake in a component
+
+`validate()` read a document whose references all start with `#` as loaded, and what stands behind a reference was not checked. So it called a document valid that `generateTools()` refused: a path parameter in `components.parameters` without `required: true`, for example. Both read the same document now and give the same errors. Generation is unchanged: it refuses exactly what it refused before.
+
+```typescript
+// GET /orders/{id} has [{ "$ref": "#/components/parameters/Id" }], and that parameter is not `required: true`
+await generator.validate();
+```
+
+Before: `{ valid: true }`. After:
+
+```typescript
+{
+  valid: false,
+  errors: [
+    {
+      message: "Path parameter 'id' must be required: true",
+      path: '/paths//orders/{id}/get/parameters/0/required',
+      code: 'PATH_PARAMETER_NOT_REQUIRED',
+    },
+  ],
+}
+```
+
+- **One error for each use.** The path is the place of the reference, so a component that a hundred operations use gives a hundred errors, at most `MAX_DIAGNOSTICS`. One that no operation uses gives none: no tool needs it.
+- **Also the other way round.** A document that was invalid only because a reference was not followed (an operation that is a `$ref`) is valid, as generation reads it.
+- **`dereference: false` is as before.** Generation does not follow the references for validation either, so the two agree there too. `Validator` used on its own validates the document it is given.
+- **Nothing is fetched and nothing is kept.** `getDocument()` returns the document as loaded until generation runs.
+
+### A name a body requires without describing it is an input
+
+JSON Schema lets `required` name a property that `properties` does not describe. For a body whose properties are the inputs, such a name was dropped, so no call could send it, and an API that checks its input refused it. It is now a required input that accepts any value (`{}`), exactly as if `properties` had it with an empty schema. A form (`application/x-www-form-urlencoded`, `multipart/form-data`) cannot say `null` or an empty list, so there the input accepts any value but these two.
+
+| Request body schema | Before | Now |
+| --- | --- | --- |
+| `required: [a, z]`, `properties: { a }` | `a` | `a`, and `z` with any value |
+| The same in a form | `a` | `a`, and `z` with any value but `null` and `[]`, which a form cannot say |
+| The same with `additionalProperties: false` | `a` | `a`, and a `PARAMETER_IGNORED` diagnostic for `z`: the body allows no such property, so nothing it accepts can be sent |
+| `z` is `readOnly` | `a` | `a`: a request does not have it |
+
+A call that left `z` out is refused now, by the client or by `buildHttpRequest`. In an optional body `z` is an optional input, like every property of one. When a parameter is called `z` too, both are renamed ([conflicts](./parameter-conflicts.md)).
+
+### What a request sends beside the plain case
+
+`buildHttpRequest` read some things documents write only in their plain form. Everything that changes is in this table:
+
+| In the document or the input | Before | Now |
+| --- | --- | --- |
+| A query in a path key: `/feed?format=json`, input `q` | `/feed?format=json?q=a` | `/feed?format=json&q=a` |
+| A fragment in a path key: `/bucket#acl`, input `q` | `/bucket#acl?q=a` | `/bucket?q=a` |
+| A raw `%` in a path key: `/sale/100%` | `/sale/100%` | `/sale/100%25` |
+| A query in a path key beside a whole query of one value, such as JSON | `/feed?format=json?%7B%22a%22%3A1%7D` | `RequestBuildError` (`WHOLE_QUERY_CONFLICT`) |
+| An empty value, `.` or `..` before the `?` or `#` of a path key: `/files/{name}?raw=1` | `/files/..?raw=1` | `RequestBuildError` (`INVALID_PATH`), as for `/files/{name}` |
+| A server URL with a query, or a server URL or `baseUrl` with a fragment: `/v1?key=k` | `/v1?key=k/items` | `RequestBuildError`. A `baseUrl` with a query, of the request or in `LoadOptions`, is as before ([Request Builder](./request-builder.md#server-urls)) |
+| A tool made by an earlier version with a `LoadOptions.baseUrl` that has a query, and kept as JSON | Sent | `RequestBuildError` (`INVALID_BASE_URL`): make the tool again, or pass `baseUrl` to `buildHttpRequest` |
+| A name the input chooses (a property of an exploded object) that stands in the query of the path key or of a `baseUrl` | Sent | `RequestBuildError` (`RESERVED_NAME`) |
+| A server URL or `baseUrl` without a host: `https://` | - | `RequestBuildError`: a request needs a host |
+| A default of a server variable that holds `$&` | A part of the URL twice, or a refusal | The default as it is written |
+| A form body in `application/x-www-form-urlencoded; charset=utf-8` | `{"a":"x"}` | `a=x`, the header unchanged. A list or a number is refused, as without the parameters |
+| A multipart body in `multipart/form-data; boundary=x` | `{"a":"x"}` | A multipart body with a boundary of its own |
+| A text in `application/json; charset=utf-8` | `x` | `"x"`. JSON you wrote yourself is quoted a second time: pass the value ([Body media types](./request-builder.md#body-media-types)) |
+| A text in `application/*` or `application/*+json` | `x` | `"x"`, as `application/json` |
+| A body in a range (`*/*`, `application/*+json`) | `content-type: */*` | The type the value is sent in, such as `application/json`; a text in `image/*` is as before, in `application/octet-stream` |
+| A list in `application/jsonl` or `application/x-ndjson` | `[{"a":1},{"a":2}]` | One JSON text per line |
+| A `spaceDelimited` or `pipeDelimited` object | `o=a%2C1%2Cb%2C2` | `o=a%201%20b%202`, `o=a%7C1%7Cb%7C2` |
+| A list of objects in a form without an Encoding Object | `RequestBuildError` | One pair per item, its JSON text |
+| A `Blob` or bytes inside a JSON value | `{}`, or `{"0":1}` | `RequestBuildError` |
+| Bytes as the whole body, not marked binary | `{}`, or `{"0":1}` | The bytes |
+| A `Blob` or bytes in a query, path, header or cookie parameter, or in a field of a urlencoded form | Left out, `{}`, or numbers such as `0=1&1=2`; a cookie in the default style was refused | `RequestBuildError` (`UNSUPPORTED_FILE`) |
+| A cookie value with a space, `;`, `"` or a character above U+00FF | `RequestBuildError` | Percent-encoded |
+| A form as the `content` of a cookie | `c=a=1&b=x` | `c=a%3D1%26b%3Dx` |
+| `null` for a required JSON `content` parameter | `RequestBuildError` | `null` |
+| An entry of a mapper written by hand with the name of a security entry | Sent beside it, or in its place | Left out, as in a generated tool |
+| `page.size` or `page size` in an exploded query object beside a parameter `page_size`, and `user_id` beside `user.id` | Sent | `RequestBuildError`: many servers read both as one name |
+
+Every `RequestBuildError` has a `code` now. When a `{name}` in the query of a path key has no value, the message and `context.path` show that query, not the whole key. See [Request Builder](./request-builder.md#errors).
+
 ### Fields that only add
 
-`x-parameter-content-type` and `x-parameter-whole-query` on input properties, `wholeQuery` on a mapper entry, `queryString` on a built request, `metadata.servers[].name`, `metadata.responseStream` and `responseHints.streaming`, `LoadOptions.documentUri`, `rule`, `reference`, `base`, `resolved` and `path` on the `context` of a `ParseError`, `context.reason` on an `SsrfError`, `metadata.responseStatusRanges` and the type `ResponseStatusRange`, `upgradeSwagger2` with its options (`documentUri`, `maxEntries`) and result types (`document`, `diagnostics`, `parameterIndexes`, `tooLarge`), `MAX_MEDIA_TYPES_PER_LIST` and `MAX_CONVERSION_ENTRIES`, and the `OAS20` types, the `SWAGGER_*` conversion codes (and `DEREFERENCE_REQUIRED` and `INVALID_BASE_PATH`, validation errors for a Swagger 2.0 document), the `info` severity of a diagnostic and `SpecDiagnostic.document`, and the new warnings (`INVALID_PARAMETER_CONTENT`, `DUPLICATE_PARAMETER`, `PARAMETER_NAME_NOT_STRING`, `REQUIRED_INPUT_ACCEPTS_NOTHING`, `SCHEMA_DEPTH_REDUCED`, `UNSUPPORTED_STREAMING_REQUEST_BODY`, `REQUEST_BODY_WITHOUT_MEDIA_TYPE`, `COOKIE_CONTENT_NOT_SENDABLE`, `QUERYSTRING_WITH_QUERY_CREDENTIAL`, `INVALID_SELF`, `REFUSED_SELF`, `UNRESOLVABLE_SELF`, `BASE_URI_TOO_LONG`; a valid document stays valid, apart from a 3.2 document whose `$self` is not a URI reference, which `validate()` now rejects with `INVALID_SELF`). `fromArazzo` rejects a `loadOptions.documentUri` with an `ArazzoError` (see [Arazzo Workflows](./arazzo.md#sources)).
+`x-parameter-content-type` and `x-parameter-whole-query` on input properties, `wholeQuery` on a mapper entry, `queryString` on a built request, `metadata.servers[].name` and `metadata.servers[].fromBaseUrl`, `metadata.responseStream` and `responseHints.streaming`, `LoadOptions.documentUri`, `rule`, `reference`, `base`, `resolved` and `path` on the `context` of a `ParseError`, `context.reason` on an `SsrfError`, `metadata.responseStatusRanges` and the type `ResponseStatusRange`, `upgradeSwagger2` with its options (`documentUri`, `maxEntries`) and result types (`document`, `diagnostics`, `parameterIndexes`, `tooLarge`), `MAX_MEDIA_TYPES_PER_LIST` and `MAX_CONVERSION_ENTRIES`, and the `OAS20` types, the `SWAGGER_*` conversion codes (and `DEREFERENCE_REQUIRED` and `INVALID_BASE_PATH`, validation errors for a Swagger 2.0 document), the `info` severity of a diagnostic and `SpecDiagnostic.document`, and the new warnings (`INVALID_PARAMETER_CONTENT`, `DUPLICATE_PARAMETER`, `PARAMETER_NAME_NOT_STRING`, `REQUIRED_INPUT_ACCEPTS_NOTHING`, `SCHEMA_DEPTH_REDUCED`, `UNSUPPORTED_STREAMING_REQUEST_BODY`, `REQUEST_BODY_WITHOUT_MEDIA_TYPE`, `COOKIE_CONTENT_NOT_SENDABLE`, `QUERYSTRING_WITH_QUERY_CREDENTIAL`, `INVALID_SELF`, `REFUSED_SELF`, `UNRESOLVABLE_SELF`, `BASE_URI_TOO_LONG`; a valid document stays valid, apart from a 3.2 document whose `$self` is not a URI reference, which `validate()` now rejects with `INVALID_SELF`). `fromArazzo` rejects a `loadOptions.documentUri` with an `ArazzoError` (see [Arazzo Workflows](./arazzo.md#sources)).
 
 ### If you wrote your own request builder
 
@@ -1707,14 +1810,15 @@ What the library does not do yet. These exist today and apply as stated; each is
 
 **Every version**
 
+- A schema that contains itself is described once, and any value is accepted where it comes again (`RECURSIVE_SCHEMA`): a category with a list of categories describes the outer category only. A `$ref` within the tool would say it all, but not every client can follow one: the official SDK client of v1 refuses the whole tool list over a reference it cannot follow.
+- A request body without a `content` (`requestBody: { required: true }`) gives a tool without a body input, and no diagnostic says so.
 - In a response, a preferred media type that has no schema hides a sibling media type that does: with `application/json: {}` next to a `text/plain` schema, a success response accepts any value ([A success response without a schema](./response-schemas.md#a-success-response-without-a-schema)) and an error response gives no output schema.
 - A multipart part is marked as a file (`serialization.binary: true` on its mapper entry) for `format: binary` and for a schema with `contentMediaType` and no `type`, but not for the bare OpenAPI 3.1+ spelling of a binary part (`{}`, or a schema with only a `description`), nor for `type: string` with `contentMediaType` (read as an embedded string payload, not a file). With a `Blob` the request is the same under all five: each goes out as a file part with the `Blob`'s content type, because `buildHttpRequest` decides a file part from the value, so only what reads the mapper sees the difference. Write `type: string, format: binary` (the spelling the official 3.1 and 3.2 test document `media-type-examples.yaml` uses for a binary part) to have the part marked.
-- A whole request body of `application/octet-stream` with no `schema` is read as bytes ([Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema)), but one whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary: a `Uint8Array` given as `body` is sent as JSON text (`{"0":1,"1":2,"2":3}`) under `content-type: application/octet-stream`. Write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`: the builder then sends the bytes untouched (`Uint8Array`, `Blob` or string).
+- A whole request body of `application/octet-stream` with no `schema` is read as bytes ([Bodies without a schema](./parameter-conflicts.md#bodies-without-a-schema)), but one whose schema is `{}` or has only a `description` (in OpenAPI 3.0 and 3.1+ alike), or is `type: string` with `contentMediaType` (3.1+), is not marked binary (`serialization.binary`). The request is the same: `buildHttpRequest` sends a `Uint8Array`, a `Blob` or a string as it is, so only what reads the mapper sees the difference. To have the mark, write the schema as `type: string, format: binary`, or in 3.1+ as `contentMediaType: application/octet-stream` with no `type`.
 - A tuple `items` (a list of schemas, the JSON Schema draft-04 form that OpenAPI 3 does not allow) becomes `prefixItems` in a document declaring OpenAPI 3, but `additionalItems` beside it is left out (`INVALID_SCHEMA`): it would be `items` now, which a validator of an older draft applies to every item. In a Swagger 2.0 document the tuple becomes `items: {}` (`SWAGGER_NOT_CONVERTED`).
 - Keywords beside a `$ref` inside a document the entry document references (another file or URL) are merged into the target by `$RefParser`, where a keyword beside the `$ref` replaces the target's. In the entry document they are read as the declared version says (see [`$ref` beside other keywords](#ref-beside-other-keywords)).
 - In a form body the comma that joins a non-exploded array or object is percent-encoded (`ids=1%2C2%2C3`), where a query string has it raw (`ids=1,2,3`); a server that decodes the form reads the same text. `allowReserved: true` keeps it raw, but then a comma inside an item too.
-- A `spaceDelimited` or `pipeDelimited` **object** is comma-joined (`o=a%2C1%2Cb%2C2`), not joined with the delimiter of its style, as the specification's style table has it (`o=a%201%20b%202`, `o=a%7C1%7Cb%7C2`).
-- The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a form field, a `deepObject` or a query parameter is a `RequestBuildError`.
+- The indexed array conventions that go beyond the specification (`expand[0]`, `line_items[0][price]`, `items[][key]`) are not produced, so an array of objects in a `deepObject`, a query parameter or a form field with a `style` is a `RequestBuildError`. In a form field without an Encoding Object each object is its JSON text.
 - Only the `encoding` map of the media type is read. The OpenAPI 3.2 `prefixEncoding` and `itemEncoding`, and an Encoding Object's own nested `encoding` (for a multipart part that is itself multipart), are not.
 - Several files in one multipart field are a `RequestBuildError` when its Encoding Object has `style`, `explode` or `allowReserved`, which are for texts. Without an Encoding Object, or with one that has none of the three, each file is its own part.
 - One default media type of a multipart part is not written: `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes it.
@@ -1727,8 +1831,6 @@ What the library does not do yet. These exist today and apply as stated; each is
 - The `$id` and `$anchor` of a schema in another document are not looked up. A `$ref` there to an anchor of the same document (`#size`) stays in the tool as written, and a client can follow it only if the schema with the anchor is in the tool too. A `$ref` by the `$id` of a schema (`https://shop.example/schemas/gift`) is a URL to read, except in a document declaring 3.1, where the reference resolver finds the schema.
 - In a document declaring 3.1 that also refers to another one, `#/components/...` in a schema with its own `$id` fails the load: the reference resolver reads it from that schema.
 - A Security Requirement that names a scheme by the URI of another document is dropped (`UNRESOLVED_SECURITY_SCHEME`); schemes of other documents are never read.
-- A request body media type that carries parameters is matched whole. `application/x-www-form-urlencoded; charset=utf-8` is not recognized as a form, so an object body is sent as JSON text under that `content-type` header (`{"a":"x y","n":1}`); `multipart/form-data; boundary=x` is sent the same way, as JSON text, with that header. `application/json; charset=utf-8` happens to work for an object or an array, which is written as JSON anyway; a string body is sent as it is, without quotes. Media types of `content` parameters and whole queries are compared without their parameters and are not affected.
-- A cookie parameter with the default `form` style is sent without percent-encoding, where OpenAPI 3.2.1 describes percent-encoded form cookies: a value with a space or `;` throws a `RequestBuildError` instead of being encoded, and `%` and non-ASCII characters up to U+00FF are sent as they are.
 
 ---
 

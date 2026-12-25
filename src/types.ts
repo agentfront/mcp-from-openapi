@@ -1617,6 +1617,14 @@ export interface ServerInfo {
    * Server variables
    */
   variables?: Record<string, ServerVariableObject>;
+
+  /**
+   * `true` when `url` is a `LoadOptions.baseUrl` with a query:
+   * `buildHttpRequest` adds the path to it, as to its own `baseUrl` option,
+   * and refuses a query in every other server URL. Only the generator sets
+   * it; a field of this name in a document is not read.
+   */
+  fromBaseUrl?: boolean;
 }
 
 /**
@@ -1813,12 +1821,17 @@ export interface GenerateOptions {
   includeOperations?: string[];
 
   /**
-   * Exclude these operation IDs
+   * Exclude these operation IDs. One that is a number or a boolean in the
+   * document (`operationId: 007`) is matched by its text or its value.
    */
   excludeOperations?: string[];
 
   /**
-   * Custom filter function
+   * Custom filter function. `operationId`, `summary`, `description`,
+   * `parameters`, `tags` and each response have their declared type or are
+   * absent (`parameters` and `tags` also `null`); an `operationId` that is a
+   * number or a boolean arrives as its text. Every other field arrives as
+   * the document has it: `deprecated: "false"` is text.
    */
   filterFn?: (operation: OperationWithContext) => boolean;
 
@@ -2322,7 +2335,12 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * `generator.lint()` throw. Never a `getDiagnostics()` entry.
    */
   DEREFERENCE_REQUIRED: 'DEREFERENCE_REQUIRED',
-  /** A Security Requirement is not an object; it is dropped. */
+  /**
+   * A Security Requirement is not an object; it is dropped. Or it names a
+   * scheme the document defines, and its scopes (`{ read: true }`) or the
+   * `scheme` of that `http` scheme (`['basic']`) cannot be read: the operation
+   * makes no tool, whatever other requirements it has.
+   */
   INVALID_SECURITY_REQUIREMENT: 'INVALID_SECURITY_REQUIREMENT',
   /**
    * A parameter's `name` cannot be a name: absent, `null`, `''`, an object or
@@ -2332,8 +2350,12 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   INVALID_PARAMETER_NAME: 'INVALID_PARAMETER_NAME',
   /**
-   * An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool
-   * is made as if it were absent. A validator warning too; for every other field the code is a validation error only.
+   * A field has another type than the specification gives it, such as an `operationId`, `summary` or `description`
+   * that is not text (`2024` or an empty line in YAML): generation makes the tool as if it were absent, or with what
+   * can be read of it (`tags`, scopes), without a body input for a `requestBody` or its `content`, and makes none for
+   * `parameters` that are not a list, unless they hold nothing (`null`, `0`, `false`, `''` and `{}` are read as
+   * absent). A validator warning too for `summary`, `description` and the request body; for the other fields
+   * `validate()` checks, the code is an error there.
    */
   INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
   /**
@@ -2343,6 +2365,23 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * the tool accepts a little more than the document meant; the message says what was made of the value.
    */
   INVALID_SCHEMA: 'INVALID_SCHEMA',
+  /**
+   * An `info`, not in the result of `validate()`, as the document is correct: a schema contains itself, directly or
+   * through others. A tool describes it once and accepts any value where it comes again. One for each such schema, at
+   * its place; the message says where it comes again.
+   */
+  RECURSIVE_SCHEMA: 'RECURSIVE_SCHEMA',
+  /**
+   * Validator warning, recorded with `validate: false` too: a server URL has a query or a fragment, which OpenAPI does
+   * not allow: the path of an operation is added to the end of the URL, where it would be a part of the query or
+   * fragment. `buildHttpRequest` refuses such a URL (`INVALID_BASE_URL`), and needs a `baseUrl` without one.
+   */
+  INVALID_SERVER_URL: 'INVALID_SERVER_URL',
+  /**
+   * Validator warning, recorded with `validate: false` too: the key of a path has a fragment (`/bucket#acl`), which a
+   * request never sends. The tools of the path are made.
+   */
+  PATH_FRAGMENT_IGNORED: 'PATH_FRAGMENT_IGNORED',
   /**
    * A required input of a tool (a parameter, a body property, a whole body)
    * has a schema that accepts no value (`false`, or `{ not: {} }`), so no

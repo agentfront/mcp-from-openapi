@@ -82,12 +82,74 @@ export class OverlayError extends OpenAPIToolError {
 }
 
 /**
+ * Why a request was refused ({@link RequestBuildError.code}), so that a program need not read the message. A code keeps
+ * its meaning; a later release can add one, so treat a code you do not know like any other refusal.
+ *
+ * The tool or the options, which no input changes:
+ *
+ * - `INVALID_TOOL`: the tool is not of the shape the generator makes (its metadata, its path, an entry of its mapper);
+ * - `INVALID_METHOD`: the method is no HTTP method, or `CONNECT`;
+ * - `INVALID_BASE_URL`: the base URL is no http(s) URL a path can be added to;
+ * - `UNRESOLVED_SERVER_VARIABLE`: a variable of the server URL has no default;
+ * - `INVALID_MEDIA_TYPE`: the `contentType` of a mapper entry names no media type;
+ * - `INVALID_ENCODING_OBJECT`: an Encoding Object that cannot be read;
+ * - `INVALID_HEADER_NAME`, `INVALID_COOKIE_NAME`: a name that is no token;
+ * - `UNSUPPORTED_RUNTIME`: the runtime has no `FormData` or `Blob`.
+ *
+ * The input:
+ *
+ * - `INVALID_INPUT`: it is not an object;
+ * - `MISSING_PARAMETER`: a required parameter has no value;
+ * - `UNRESOLVED_PATH_PARAMETER`: a `{name}` of the path has no value;
+ * - `INVALID_PATH`: the path would name another resource than the operation's (a value that is empty, `.` or `..`, or
+ *   holds a `/` or `\`);
+ * - `UNSUPPORTED_VALUE`: a value its place, `style` or media type has no form for (an object where a text goes);
+ * - `UNSUPPORTED_FILE`: a file or bytes where only a text or JSON can be sent;
+ * - `INVALID_JSON`: a value JSON has no text for (a cycle, a BigInt, too deep or too long);
+ * - `INVALID_TEXT`: a text with a lone surrogate, which has no UTF-8 form;
+ * - `INVALID_HEADER_VALUE`, `INVALID_COOKIE_VALUE`: a character a header or a cookie cannot carry;
+ * - `RESERVED_NAME`: a name in the input that another parameter, field or credential of the tool has, or the query of
+ *   the path or of a `baseUrl`;
+ * - `WHOLE_QUERY_CONFLICT`: a credential, or a query in the path of the document, beside a whole query that is one
+ *   value.
+ *
+ * `REQUEST_BUILD_FAILED` is an error made without a code, which the library does not do.
+ */
+export type RequestBuildErrorCode =
+  | 'INVALID_TOOL'
+  | 'INVALID_METHOD'
+  | 'INVALID_BASE_URL'
+  | 'UNRESOLVED_SERVER_VARIABLE'
+  | 'INVALID_MEDIA_TYPE'
+  | 'INVALID_ENCODING_OBJECT'
+  | 'INVALID_HEADER_NAME'
+  | 'INVALID_COOKIE_NAME'
+  | 'UNSUPPORTED_RUNTIME'
+  | 'INVALID_INPUT'
+  | 'MISSING_PARAMETER'
+  | 'UNRESOLVED_PATH_PARAMETER'
+  | 'INVALID_PATH'
+  | 'UNSUPPORTED_VALUE'
+  | 'UNSUPPORTED_FILE'
+  | 'INVALID_JSON'
+  | 'INVALID_TEXT'
+  | 'INVALID_HEADER_VALUE'
+  | 'INVALID_COOKIE_VALUE'
+  | 'RESERVED_NAME'
+  | 'WHOLE_QUERY_CONFLICT'
+  | 'REQUEST_BUILD_FAILED';
+
+/**
  * Error thrown when an HTTP request cannot be built from a tool's mapper
- * (missing required parameters, unserializable values, injection attempts)
+ * (missing required parameters, unserializable values, injection attempts).
+ * `code` says which kind of refusal it is.
  */
 export class RequestBuildError extends OpenAPIToolError {
-  constructor(message: string, context?: Record<string, any>) {
+  public readonly code: RequestBuildErrorCode;
+
+  constructor(message: string, context?: Record<string, any>, code: RequestBuildErrorCode = 'REQUEST_BUILD_FAILED') {
     super(message, context);
+    this.code = code;
   }
 }
 
