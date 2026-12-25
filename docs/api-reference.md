@@ -415,7 +415,7 @@ The input is any object (a Schema or Reference Object of any OpenAPI version, or
 
 A value that is no schema, where one belongs (`null` for an empty `name:` in YAML, a number, a list), is read as `{}`, which accepts any value. Under `not`, `if`, `then`, `else`, `contains`, `propertyNames`, `contentSchema` and `unevaluated*` it is left out, since `{}` there could refuse values.
 
-A keyword whose value JSON Schema 2020-12 does not allow (`type: 'int'`, `required: true`) is left out, because a validator refuses the whole schema over it, and so is `enum: []`, which is allowed but refused too. A `pattern` that only the `u` flag refuses, such as `\d{3}\-\d{4}` or `[\w-.]`, is written so that it means the same and compiles, and a list of `items` becomes `prefixItems`. `toJsonSchema` does this without a word; `validate()` and `getDiagnostics()` report it (`INVALID_SCHEMA`). See [A mistake in a schema costs its keyword, not the tools](./openapi-versions.md#a-mistake-in-a-schema-costs-its-keyword-not-the-tools).
+A keyword whose value JSON Schema 2020-12 does not allow (`type: 'int'`, `required: true`) is left out, because a validator refuses the whole schema over it, and so is `enum: []`, which is allowed but refused too. A `pattern` that only the `u` flag refuses, such as `\d{3}\-\d{4}`, `[\w-.]` or `^{a}$`, is written so that it means the same and compiles, and a list of `items` becomes `prefixItems`. `toJsonSchema` does this without a word; `validate()` and `getDiagnostics()` report it (`INVALID_SCHEMA`). See [A mistake in a schema costs its keyword, not the tools](./openapi-versions.md#a-mistake-in-a-schema-costs-its-keyword-not-the-tools).
 
 ```typescript
 import { toJsonSchema } from "mcp-from-openapi";
