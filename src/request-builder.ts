@@ -434,13 +434,15 @@ function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boo
 /**
  * Serialize a PATH parameter per its style/explode (OpenAPI serialization
  * table), each primitive component percent-encoded by {@link encodePathText}.
+ * The name, which style matrix writes too, is the document's own: it is
+ * encoded as a whole, so a `/`, `?` or `;` in it stays part of the name.
  */
 function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashes: boolean): string {
   const style = mapper.style ?? 'simple';
   const explode = mapper.explode ?? false;
-  const name = mapper.key;
+  const matrixName = style === 'matrix' ? percentEncode(mapper.key, mapper.key, 'path') : '';
   const encKey = (k: string) => encodePathText(k, mapper, allowSlashes);
-  const enc = (v: unknown) => encKey(primitiveString(v, name, 'path'));
+  const enc = (v: unknown) => encKey(primitiveString(v, mapper.key, 'path'));
 
   if (Array.isArray(value)) {
     if (style === 'label') {
@@ -448,8 +450,8 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
     }
     if (style === 'matrix') {
       return explode
-        ? value.map((v) => `;${name}=${enc(v)}`).join('')
-        : `;${name}=${value.map(enc).join(',')}`;
+        ? value.map((v) => `;${matrixName}=${enc(v)}`).join('')
+        : `;${matrixName}=${value.map(enc).join(',')}`;
     }
     return value.map(enc).join(',');
   }
@@ -464,7 +466,7 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
     if (style === 'matrix') {
       return explode
         ? entries.map(([k, v]) => `;${encKey(k)}=${enc(v)}`).join('')
-        : `;${name}=${entries.map(([k, v]) => `${encKey(k)},${enc(v)}`).join(',')}`;
+        : `;${matrixName}=${entries.map(([k, v]) => `${encKey(k)},${enc(v)}`).join(',')}`;
     }
     // simple
     return explode
@@ -474,7 +476,7 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
 
   const core = enc(value);
   if (style === 'label') return `.${core}`;
-  if (style === 'matrix') return `;${name}=${core}`;
+  if (style === 'matrix') return `;${matrixName}=${core}`;
   return core;
 }
 

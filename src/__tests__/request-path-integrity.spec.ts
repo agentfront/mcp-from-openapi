@@ -60,6 +60,25 @@ describe('a path value cannot change which resource a request names', () => {
     expect(buildHttpRequest(tool, { name: ';v=1' }).url).toBe('https://api.example.com/v1/files/;name=%3Bv%3D1');
   });
 
+  it.each<[value: unknown, explode: boolean, sent: (name: string) => string]>([
+    ['7', false, (name) => `;${name}=7`],
+    [['7', '8'], false, (name) => `;${name}=7,8`],
+    [['7', '8'], true, (name) => `;${name}=7;${name}=8`],
+    [{ k: '7' }, false, (name) => `;${name}=k,7`],
+  ])('encodes the name style matrix writes, so it adds nothing to the path: %j, explode %p', (value, explode, sent) => {
+    for (const [name, encoded] of [
+      ['a/../../b?c', 'a%2F..%2F..%2Fb%3Fc'],
+      ['a;b=c#d', 'a%3Bb%3Dc%23d'],
+      ['user id', 'user%20id'],
+    ]) {
+      // The marks of the template that follow stand where the segments of an unencoded name would
+      const tool = toolFor(`/{${name}}/};x/};y`, [pathParameter(name, 'matrix', explode)], 'https://api.example.com/v1');
+      const { url } = buildHttpRequest(tool, { [name]: value });
+      expect(url).toBe(`https://api.example.com/v1/${sent(encoded)}/};x/};y`);
+      expect(new URL(url).pathname).toMatch(/^\/v1\//);
+    }
+  });
+
   it.each([
     '/files/;v={id}',
     '/files/%3Bv={id}',

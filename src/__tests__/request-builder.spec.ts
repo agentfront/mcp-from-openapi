@@ -1457,7 +1457,7 @@ describe('parameters defined with content (OpenAPI "Fixed Fields for use with co
         path: '/t/{a$&b}',
       });
 
-      expect(buildHttpRequest(tool, { p: 'v' }).url).toBe('https://api.example.com/t/;a$&b=v');
+      expect(buildHttpRequest(tool, { p: 'v' }).url).toBe('https://api.example.com/t/;a%24%26b=v');
     });
   });
 
