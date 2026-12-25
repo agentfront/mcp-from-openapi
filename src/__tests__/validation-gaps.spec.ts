@@ -1,6 +1,7 @@
 import { OpenAPIToolGenerator } from '../generator';
 import { describeValue } from 'openapi-spec';
-import { isReferenceObject } from '../types';
+import type { ParseError } from '../errors';
+import { isReferenceObject, type LoadOptions } from '../types';
 import { messageText } from '../validator';
 
 const ok = { 200: { description: 'ok' } };
@@ -127,3 +128,87 @@ describe('invisible and bidirectional characters are escaped in messages', () =>
     expect(describeValue(`a${character}b`)).toBe(`"a${code}b"`);
   });
 });
+
+describe('validate() reads a component where it is used, as generateTools() does (issue #147)', () => {
+  const id = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+  const ref = (name: string) => ({ $ref: `#/components/parameters/${name}` });
+  const withParameters = (parameters: unknown[], components: Record<string, unknown>, extra: object = {}) => ({
+    ...documentWith({ root: { components: { parameters: components } } }),
+    paths: { '/orders/{id}': { get: { operationId: 'order', parameters, responses: ok, ...extra } } },
+  });
+  /** What both say of a document: the errors `validate()` gives, and those of the error generation throws */
+  const verdicts = async (document: object, options: LoadOptions = {}) => {
+    const generator = await OpenAPIToolGenerator.fromJSON(document, options);
+    const before = JSON.stringify(generator.getDocument());
+    const { valid, errors = [] } = await generator.validate();
+    expect(JSON.stringify(generator.getDocument())).toBe(before);
+    const thrown = await generator.generateTools().then(
+      () => undefined,
+      (error: ParseError) => error.context?.['errors'],
+    );
+    expect(thrown ?? []).toEqual(errors);
+    expect(valid).toBe(thrown === undefined);
+    return errors.map(({ code, path }) => [code, path]);
+  };
+
+  it.each<[string, unknown, string, string]>([
+    ['is not required', { ...id, required: false }, 'PATH_PARAMETER_NOT_REQUIRED', '/required'],
+    ['has no schema', { name: 'id', in: 'path', required: true }, 'MISSING_PARAMETER_SCHEMA', ''],
+    ['is in no known place', { ...id, in: 'nowhere' }, 'INVALID_PARAMETER_IN', '/in'],
+  ])('finds a path parameter that %s behind a $ref', async (_what, parameter, code, field) => {
+    const at = '/paths//orders/{id}/get/parameters/0';
+    const direct = await verdicts(withParameters([parameter], {}));
+    expect(direct).toContainEqual([code, at + field]);
+    expect(await verdicts(withParameters([ref('Id')], { Id: parameter }))).toEqual(direct);
+    expect(await verdicts(withParameters([ref('Id')], { Id: ref('Real'), Real: parameter }))).toEqual(direct);
+  });
+
+  it('gives one error for each operation that uses the component, and none for one nobody uses', async () => {
+    const broken = { ...id, required: false };
+    const document = withParameters([ref('Id')], { Id: broken, Unused: { in: 'nowhere' } });
+    const paths = document.paths as Record<string, unknown>;
+    paths['/invoices/{id}'] = { parameters: [ref('Id')], get: { operationId: 'invoice', responses: ok } };
+    expect(await verdicts(document)).toEqual([
+      ['PATH_PARAMETER_NOT_REQUIRED', '/paths//orders/{id}/get/parameters/0/required'],
+      ['PATH_PARAMETER_NOT_REQUIRED', '/paths//invoices/{id}/parameters/0/required'],
+    ]);
+    expect(await verdicts(withParameters([id], { Unused: { in: 'nowhere' } }))).toEqual([]);
+  });
+
+  it('agrees on references that lead round in a circle or to nothing', async () => {
+    const circle = { A: ref('B'), B: ref('A') };
+    expect(await verdicts(withParameters([ref('A'), id], circle))).not.toEqual([]);
+    expect(await verdicts(withParameters([ref('Nothing'), id], {}))).not.toEqual([]);
+  });
+
+  it('reads path items and security schemes behind a $ref too', async () => {
+    const get = { operationId: 'order', parameters: [{ ...id, required: false }], responses: ok };
+    const root = { components: { pathItems: { Order: { get } } } };
+    expect(
+      await verdicts({
+        ...documentWith({ root: { openapi: '3.1.0', ...root } }),
+        paths: { '/orders/{id}': { $ref: '#/components/pathItems/Order' } },
+      }),
+    ).toEqual([['PATH_PARAMETER_NOT_REQUIRED', '/paths//orders/{id}/get/parameters/0/required']]);
+
+    const securitySchemes = { Key: { $ref: '#/components/securitySchemes/Real' }, Real: { type: 'magic' } };
+    const secured = documentWith({ root: { components: { securitySchemes } } });
+    expect(await verdicts(secured)).toContainEqual(['INVALID_SECURITY_SCHEME', '/components/securitySchemes/Key/type']);
+  });
+
+  it('is unchanged with `dereference: false`, where generation takes the document as it is', async () => {
+    const document = withParameters([ref('Id')], { Id: { ...id, required: false } });
+    expect(await verdicts(document, { dereference: false })).toEqual([]);
+  });
+
+  it('keeps what a caller changes in the document between validate() and generateTools()', async () => {
+    const document = withParameters([ref('Id')], { Id: { ...id, required: false } });
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    expect((await generator.validate()).valid).toBe(false);
+    const { components } = generator.getDocument() as { components: { parameters: { Id: { required: boolean } } } };
+    components.parameters.Id.required = true;
+    expect((await generator.validate()).valid).toBe(true);
+    expect(await generator.generateTools()).toHaveLength(1);
+  });
+});
+

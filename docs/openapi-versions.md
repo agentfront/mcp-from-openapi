@@ -146,7 +146,7 @@ tool.outputSchema.items.properties.name; // { type: ['string', 'null'] }
 `getDocument()` returns the generator's own document, and a Swagger 2.0 document has three states:
 
 1. **As loaded** (after overlays): `swagger: "2.0"`, `$ref`s in place.
-2. **Dereferenced, still 2.0**: after `validate()` on a document that references other documents (a `$ref` that does not start with `#`). A document with only `#` references is not dereferenced by `validate()`, so it stays in state 1.
+2. **Dereferenced, still 2.0**: after `validate()` on a document that references other documents (a `$ref` that does not start with `#`). With only `#` references, `validate()` reads them in a copy, so the document stays in state 1.
 3. **Converted**: after the first `generateTools()`, `generateTool()` or `lint()`, the OpenAPI 3.0.3 document the tools are generated from.
 
 `getSpecVersion()` reports the declared Swagger 2.0 in every state. `validate()` always validates the 2.0 document, never the conversion, so its paths point into the document you wrote.
@@ -449,7 +449,7 @@ The validator does not enforce every difference between the versions. For exampl
 | Server `name` | Supported | Copied to `metadata.servers[].name` when it is a string, and kept when `baseUrl` replaces the URL. `metadata.servers[]` carries `url`, `name`, `description` and `variables` |
 | Security scheme `deprecated`, `oauth2MetadataUrl`, OAuth `deviceAuthorization` flow | Typed only | Read without error. They do not appear in `metadata.security` |
 | Tag `parent`, `kind`, `summary` | Typed only | Read without error. `includeTags` and `excludeTags` match the tag names an operation lists, not its ancestors |
-| Discriminator `defaultMapping`, XML `nodeType`, `components.mediaTypes`, `prefixEncoding` / `itemEncoding` | Typed only | Read without error. A `$ref` to a component media type dereferences like any other `$ref`; `xml` is dropped from converted schemas as before |
+| Discriminator `defaultMapping`, XML `nodeType`, `components.mediaTypes`, `prefixEncoding` / `itemEncoding` | Typed only | Read without error. A `$ref` to a component media type is read like any other `$ref`, with `dereference: false` too when it stays in the document; `xml` is dropped from converted schemas as before |
 
 Webhooks and `components.pathItems` (3.1 and later) describe requests that the API sends to the client, so they make no tools.
 
@@ -693,7 +693,7 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `UNSUPPORTED_SECURITY_SCHEME` | A Security Requirement names a scheme the library cannot send: a `type` that is none of `apiKey`, `http`, `oauth2`, `openIdConnect`, `mutualTLS` (exactly), or an `apiKey` whose `in` is none of `query`, `header`, `cookie` or that has no `name`. The whole object is dropped, like one naming an undefined scheme. As an `info`: a `mutualTLS` scheme, which the HTTP client applies, so the tool has no input for it | Generation |
 | `INVALID_RESPONSE_KEY` | A key of an operation's `responses` is no status code (three digits from `100` to `599`), range (`2XX`, any case) or `default` (`200 `, `0200`, `+200`, `20`); the response is ignored | Generation |
 | `TOOL_GENERATION_FAILED` | `generateTools()` could not build a tool for an operation, for a reason no other code names; the message holds the error. `generateTool()` throws it instead | Generation |
-| `UNRESOLVED_REFERENCE` | A parameter or request body is a reference that was not resolved: the operation makes no tool. With `dereference: true`, it is a reference to another document that was not read, as under `secureDefaults`; with `dereference: false`, one to another document, to nothing or round in a circle (the message says which, see [Without dereferencing](./configuration.md#without-dereferencing)). A response left as a reference is ignored and the tool is still made. A path item that is still a reference makes no tools, with this warning at the path. Also a `$ref` within the document that leads to nothing, at its own place: a schema there is read as `{}` ([more](#a-ref-to-a-name-of-a-schema)) | Generation; for a `$ref` that leads to nothing, validation and generation with `validate: false` |
+| `UNRESOLVED_REFERENCE` | A parameter or request body is a reference that was not resolved: the operation makes no tool. With `dereference: true`, it is a reference to another document that was not read, as under `secureDefaults`; with `dereference: false`, one to another document, to nothing or round in a circle (the message says which, see [Without dereferencing](./configuration.md#without-dereferencing)). A response left as a reference is ignored and the tool is still made; so is a media type, whose schema is then not read (of a request body: the tool takes no body input). A path item that is still a reference makes no tools, with this warning at the path. Also a `$ref` within the document that leads to nothing, at its own place: a schema there is read as `{}` ([more](#a-ref-to-a-name-of-a-schema)) | Generation; for a `$ref` that leads to nothing, validation and generation with `validate: false` |
 | `PARAMETER_IGNORED` | A parameter is not an input of the tool: a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type` and `Authorization`, which OpenAPI says to ignore; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`, `Forwarded`, `X-Forwarded-*`, the method-override headers, ...), a parameter sent where a credential of the operation is sent (same location and name; a header name in any case), or a path parameter the path has no template expression for (its value would never be sent; the path is the parameter's). The tool is still made | Generation |
 | `UNSUPPORTED_PARAMETER_LOCATION` | A parameter has an `in` the generator does not map to a request (an `in: body` in an OpenAPI 3 document, a missing `in`); the operation makes no tool. The `in: body` and `in: formData` parameters of a Swagger 2.0 document are converted first and never reach it | Generation |
 | `MULTIPLE_QUERYSTRING_PARAMETERS` | An operation has more than one `in: querystring` parameter (the path item's included); the operation makes no tool | Generation (validation: error) |
@@ -1681,6 +1681,35 @@ Size: { $anchor: size, type: string, enum: [S, M, L] }
 - OpenAPI 3.0 and Swagger 2.0 have no such names, and nothing changes in them. A `$dynamicRef` is left as it is in every version.
 
 A `$ref` that starts with `#` and leads to nothing, such as `#/components/schemas/Nope`, is still read as `{}`, in every version. It is now an `UNRESOLVED_REFERENCE` warning of `validate()` and `getDiagnostics()`, at the place of the `$ref`. The document stays valid. Where it also refers to another document, nothing changes: such a pointer fails the load, and a name such as `#nope` stays in the tool as written, now with the warning.
+
+### `validate()` finds a mistake in a component
+
+`validate()` read a document whose references all start with `#` as loaded, and what stands behind a reference was not checked. So it called a document valid that `generateTools()` refused: a path parameter in `components.parameters` without `required: true`, for example. Both read the same document now and give the same errors. Generation is unchanged: it refuses exactly what it refused before.
+
+```typescript
+// GET /orders/{id} has [{ "$ref": "#/components/parameters/Id" }], and that parameter is not `required: true`
+await generator.validate();
+```
+
+Before: `{ valid: true }`. After:
+
+```typescript
+{
+  valid: false,
+  errors: [
+    {
+      message: "Path parameter 'id' must be required: true",
+      path: '/paths//orders/{id}/get/parameters/0/required',
+      code: 'PATH_PARAMETER_NOT_REQUIRED',
+    },
+  ],
+}
+```
+
+- **One error for each use.** The path is the place of the reference, so a component that a hundred operations use gives a hundred errors, at most `MAX_DIAGNOSTICS`. One that no operation uses gives none: no tool needs it.
+- **Also the other way round.** A document that was invalid only because a reference was not followed (an operation that is a `$ref`) is valid, as generation reads it.
+- **`dereference: false` is as before.** Generation does not follow the references for validation either, so the two agree there too. `Validator` used on its own validates the document it is given.
+- **Nothing is fetched and nothing is kept.** `getDocument()` returns the document as loaded until generation runs.
 
 ### Fields that only add
 

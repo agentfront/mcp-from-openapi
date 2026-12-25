@@ -8649,6 +8649,11 @@ describe('Base URI, $self and references to other documents', () => {
       await expect(generator.generateTools()).rejects.toThrow(ParseError);
       // validate() reads nothing for it, as before
       expect((await generator.validate()).valid).toBe(true);
+
+      const parameters = `parameters: [{$ref: '#/components/parameters/Q'}], responses`;
+      const referring = await OpenAPIToolGenerator.fromYAML(yamlText.replace('responses', parameters));
+      await expect(referring.generateTools()).rejects.toThrow(ParseError);
+      expect((await referring.validate()).valid).toBe(true);
     });
   });
 

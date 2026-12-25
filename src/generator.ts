@@ -82,7 +82,13 @@ import {
   withoutBodyExamples,
 } from './parameter-resolver';
 import { hasLostExamples } from './marked-values';
-import { ResponseBuilder, isSuccessStatus, readStatusKey, type ResponseStatus } from './response-builder';
+import {
+  ResponseBuilder,
+  isSuccessStatus,
+  readStatusKey,
+  responseMediaType,
+  type ResponseStatus,
+} from './response-builder';
 import {
   SchemaBuilder,
   fitSchemaDepth,
@@ -735,6 +741,9 @@ interface PreparedDocument {
   targets: ReadonlyMap<object, Place>;
 }
 
+/** The media type of a `content` map a schema is read from */
+type MediaTypeSelection = (content: Record<string, unknown>) => string | undefined;
+
 /** Waits for the next turn of the event loop, after every pending promise reaction has run. */
 const nextTurn = (): Promise<void> =>
   /* c8 ignore next -- `$RefParser` runs on Node, which has setImmediate */
@@ -963,10 +972,7 @@ function onlyScalarJson(schema: unknown): boolean {
   );
 }
 
-/**
- * An object with each Reference Object among its values replaced by what
- * `read` gives; any other value as it is
- */
+/** An object with each of its values replaced by what `read` gives; any other value as it is */
 function withValuesRead<T>(map: T, read: (value: unknown) => unknown): T {
   if (!isSpecObject(map)) return map;
   const values: Record<string, unknown> = {};
@@ -1649,14 +1655,13 @@ export class OpenAPIToolGenerator {
     return this.upgradedDocument ?? this.dereferencedDocument ?? this.document;
   }
 
-  /** The document in its declared version: dereferenced once that has run, else as loaded. What validation reads. */
+  /** The document in its declared version, as generation reads it: dereferenced, or with `dereference: false` as loaded */
   private declaredDocument(): OpenAPIDocument {
     return this.dereferencedDocument ?? this.loadedDocument();
   }
 
-  /** The document as loaded, for validation. With `dereference: false` it knows how its references are read */
+  /** With `dereference: false`: the document as loaded, for validation, knowing how its references are read */
   private loadedDocument(): OpenAPIDocument {
-    if (this.options.dereference) return this.document;
     const document = { ...this.document };
     const follow = referenceFollower(this.documentBase, true);
     recordWrittenDocument(document, { document: this.document, follow, keepsReferences: true });
@@ -1683,9 +1688,15 @@ export class OpenAPIToolGenerator {
   /**
    * Validate the document with the rules of the version it declares.
    *
-   * A document holding a `$ref` that does not start with `#` is validated as
-   * generation reads it: with `dereference` on (the default), it is
-   * dereferenced first and the result is validated, so the two agree. A
+   * The document is validated as generation reads it: with `dereference` on
+   * (the default), it is dereferenced first and the result is validated, so
+   * the two agree on whether it is valid, and list the same errors. A mistake
+   * in a component is an error of each operation that refers to it, at the
+   * place of the reference; one in a component nothing refers to is none.
+   *
+   * A document whose references all start with `#` is dereferenced for this
+   * call alone: nothing is read, and `getDocument()` stays as loaded. (One
+   * JSON cannot copy, which generation refuses, is validated as loaded.) A
    * reference to the document's own URI is made local and needs nothing
    * read; a reference to another document is read, so `validate()` can read
    * files and make network requests, with exactly the `refResolution` gates,
@@ -1699,13 +1710,11 @@ export class OpenAPIToolGenerator {
    * `Failed to dereference OpenAPI document:` prefix), bounded and escaped,
    * and `path` the JSON Pointer of the `$ref` when it is in this document.
    * Only a document JSON cannot copy (a YAML alias that makes it contain
-   * itself, or nesting deeper than JSON supports) still throws the
-   * `ParseError`, as generation does.
+   * itself, or nesting deeper than JSON supports) with such a reference still
+   * throws the `ParseError`, as generation does.
    *
-   * Every other document (only `#` references, or `dereference: false`) is
-   * validated as loaded, after overlays, without reading anything: the
-   * result earlier releases gave. The validator follows local parameter
-   * references itself.
+   * With `dereference: false` the document is validated as loaded, after
+   * overlays, without reading anything, as generation validates it then.
    *
    * A Swagger 2.0 document is validated as written (dereferenced like any
    * other), with the 2.0 rules: `validate()` never converts it. Loaded with
@@ -1720,7 +1729,10 @@ export class OpenAPIToolGenerator {
     if (this.swagger && !this.options.dereference) {
       return { valid: false, errors: [this.dereferenceRequired()] };
     }
-    if (this.options.dereference && OpenAPIToolGenerator.hasExternalRefs(this.document)) {
+    if (!this.options.dereference) return validator.validate(this.loadedDocument());
+    const references =
+      this.dereferencedDocument === undefined ? OpenAPIToolGenerator.referencesIn(this.document) : 'none';
+    if (references === 'external') {
       try {
         await this.dereferenceOnce();
       } catch (error: unknown) {
@@ -1737,9 +1749,23 @@ export class OpenAPIToolGenerator {
           ],
         };
       }
-      return validator.validate(this.declaredDocument());
     }
-    return validator.validate(this.loadedDocument());
+    const loaded = references === 'local' ? this.withLocalReferencesRead() : this.document;
+    return validator.validate(this.dereferencedDocument ?? loaded);
+  }
+
+  /**
+   * For `validate()`: the document as generation reads it, when no `$ref`
+   * leads out of it. A copy that is not kept, since generation has to see
+   * what a caller changes in `getDocument()` until then. The document itself
+   * when JSON cannot copy it.
+   */
+  private withLocalReferencesRead(): OpenAPIDocument {
+    try {
+      return this.dereferenceLocally(this.prepare());
+    } catch {
+      return this.document;
+    }
   }
 
   /**
@@ -1945,10 +1971,20 @@ export class OpenAPIToolGenerator {
    * with only internal refs can be dereferenced with the runtime-agnostic
    * resolver below — so it works on V8 isolates (Cloudflare Workers) too.
    *
+   */
+  private static hasExternalRefs(root: unknown): boolean {
+    return OpenAPIToolGenerator.referencesIn(root) === 'external';
+  }
+
+  /**
+   * Whether the document holds a `$ref` that leads out of it (`external`, see
+   * `hasExternalRefs`), or only such that start with `#` (`local`).
+   *
    * Walks with its own stack (issue #50): `validate()` runs it on every
    * document, however deeply nested.
    */
-  private static hasExternalRefs(root: unknown): boolean {
+  private static referencesIn(root: unknown): 'external' | 'local' | 'none' {
+    let found: 'local' | 'none' = 'none';
     const seen = new Set<unknown>();
     const stack: unknown[] = [root];
     while (stack.length > 0) {
@@ -1960,10 +1996,13 @@ export class OpenAPIToolGenerator {
         continue;
       }
       const ref = (node as { $ref?: unknown }).$ref;
-      if (typeof ref === 'string' && !ref.startsWith('#')) return true;
+      if (typeof ref === 'string') {
+        if (!ref.startsWith('#')) return 'external';
+        found = 'local';
+      }
       for (const value of Object.values(node as Record<string, unknown>)) stack.push(value);
     }
-    return false;
+    return found;
   }
 
   /**
@@ -2199,21 +2238,25 @@ export class OpenAPIToolGenerator {
     return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets };
   }
 
+  /** The document dereferenced, when nothing outside it is needed (`prepare` found no `external` reference) */
+  private dereferenceLocally({ copy, exact, targets }: PreparedDocument): OpenAPIDocument {
+    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
+    recordWrittenDocument(document, { document: this.document, follow: referenceFollower(this.documentBase) });
+    return document;
+  }
+
   /** Dereferences the document into `dereferencedDocument`, throwing a `ParseError` on failure. */
   private async dereference(): Promise<void> {
-    const { copy, external, exact, targets } = this.prepare();
+    const prepared = this.prepare();
     // Internal-only refs (self-references included, once rewritten) →
     // dereference without `$RefParser` (no Node builtins, so this path runs on
     // V8 isolates / Cloudflare Workers, and under `secureDefaults`). External
     // refs → `$RefParser` (Node-only file/http resolvers).
-    if (!external) {
-      this.dereferencedDocument = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
-      recordWrittenDocument(this.dereferencedDocument, {
-        document: this.document,
-        follow: referenceFollower(this.documentBase),
-      });
+    if (!prepared.external) {
+      this.dereferencedDocument = this.dereferenceLocally(prepared);
       return;
     }
+    const { copy, targets } = prepared;
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
     const limits = this.options.refResolution;
     const reads = orderedReads({
@@ -2563,14 +2606,15 @@ export class OpenAPIToolGenerator {
     }
     const operation = this.withParametersRead(entry.operation);
     const { requestBody, responses } = operation;
+    const read = <T>(value: T): T => this.withContentRead(this.readReference(value));
     return {
       pathItem: readPathItem,
       entry: {
         ...entry,
         operation: {
           ...operation,
-          ...(requestBody !== undefined && { requestBody: this.readReference(requestBody) }),
-          ...(responses !== undefined && { responses: withValuesRead(responses, this.readReference) }),
+          ...(requestBody !== undefined && { requestBody: read(requestBody) }),
+          ...(responses !== undefined && { responses: withValuesRead(responses, read) }),
         },
       },
     };
@@ -2579,7 +2623,18 @@ export class OpenAPIToolGenerator {
   /** `holder` (a path item or an operation) with the references of its `parameters` list read */
   private withParametersRead<T extends PathItemObject | OperationObject>(holder: T): T {
     const { parameters } = holder;
-    return Array.isArray(parameters) ? { ...holder, parameters: parameters.map(this.readReference) } : holder;
+    if (!Array.isArray(parameters)) return holder;
+    return {
+      ...holder,
+      parameters: parameters.map((parameter) => this.withContentRead(this.readReference(parameter))),
+    };
+  }
+
+  /** `holder` (a parameter, a request body or a response) with the media types of its `content` read, which OpenAPI 3.2 lets be references */
+  private withContentRead<T>(holder: T): T {
+    const content = ownProperty(holder, 'content');
+    if (!isSpecObject(content) || !Object.values(content).some(isReferenceObject)) return holder;
+    return { ...holder, content: withValuesRead(content, this.readReference) };
   }
 
   /** The `UNRESOLVED_REFERENCE` warning for `reference`, at `pointer`, which generation needs resolved */
@@ -2607,7 +2662,10 @@ export class OpenAPIToolGenerator {
     return 'secureDefaults does not read external references';
   }
 
-  /** Skips an operation whose request body is an unresolved reference, and reports each unresolved response */
+  /**
+   * Skips an operation whose request body is an unresolved reference, and reports each unresolved response and media
+   * type (OpenAPI 3.2 lets one be a reference) its schemas would be read from
+   */
   private checkUnresolvedReferences(pathStr: string, entry: OperationEntry): void {
     const pointer = operationPointer(pathStr, entry);
     const { method, operation } = entry;
@@ -2618,11 +2676,27 @@ export class OpenAPIToolGenerator {
         { path: pathStr, method },
       );
     }
+    const checkMediaType = (holder: unknown, at: string, select: MediaTypeSelection, consequence: string): void => {
+      const content = ownProperty(holder, 'content');
+      const mediaType = isSpecObject(content) ? select(content) : undefined;
+      const media = mediaType === undefined ? undefined : ownProperty(content, mediaType);
+      if (!isReferenceObject(media)) return;
+      const mediaPointer = appendPointer(at, 'content', mediaType as string);
+      this.addDiagnostic(this.unresolvedReference(entry, pathStr, media, mediaPointer, consequence));
+    };
+    const ofRequest = (content: Record<string, unknown>) => requestBodyMediaType(method, content);
+    checkMediaType(
+      operation.requestBody,
+      appendPointer(pointer, 'requestBody'),
+      ofRequest,
+      'the tool takes no body input',
+    );
     for (const [status, response] of isSpecObject(operation.responses) ? Object.entries(operation.responses) : []) {
+      const at = appendPointer(pointer, 'responses', status);
       if (isReferenceObject(response)) {
-        const at = appendPointer(pointer, 'responses', status);
         this.addDiagnostic(this.unresolvedReference(entry, pathStr, response, at, 'the response is ignored'));
       }
+      checkMediaType(response, at, responseMediaType, 'its schema is not read');
     }
   }
 
