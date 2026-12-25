@@ -1,7 +1,6 @@
 import { OpenAPIToolGenerator } from '../generator';
 import { dottedNaming } from '../naming-presets';
 import { operationTextDiagnostics, readOperationFields } from '../operation-fields';
-import { buildHttpRequest } from '../request-builder';
 import type { GenerateOptions, LoadOptions, McpOpenAPITool } from '../types';
 
 const PET = '/paths/~1pets~1{id}/get';
@@ -301,57 +300,10 @@ describe('a security field of another type than the specification gives it', () 
     }
   });
 
-  it.each([2024, { read: true }])('drops a requirement whose scopes are %j', async (scopes) => {
-    const dropped = {
-      code: 'INVALID_SECURITY_REQUIREMENT',
-      path: `${PET}/security/0/login`,
-      message: expect.stringMatching(
-        /^The scopes of security scheme "login" must be an array, found .*; the requirement is dropped with every scheme it combines$/,
-      ),
-    };
-    const { tool, findings } = await generate(secured(scopes));
-    expect(tool.metadata.security?.map(({ scheme }) => scheme)).toEqual(['token']);
-    expect(findings).toEqual([dropped]);
-
-    // With no other way to authenticate there is no tool, with the default options too
-    const document = secured(scopes);
-    document.paths['/pets/{id}'].get.security = [{ login: scopes, token: [] }] as never;
-    for (const validate of [true, false]) {
-      const only = await generate(document, {}, { validate });
-      expect(only.tools.map(({ name }) => name)).toEqual(['listPets']);
-      expect(only.findings).toEqual([dropped, expect.objectContaining({ code: 'UNSATISFIABLE_SECURITY', path: PET })]);
-    }
-  });
-
   it('takes null for an empty list of scopes', async () => {
     const { tool, findings } = await generate(secured(null));
     expect(tool.metadata.security?.map(({ scopes }) => scopes)).toEqual([[], []]);
     expect(findings).toEqual([]);
-  });
-
-  // Any scheme it is read as would be a guess at how to sign in
-  it.each([2024, true, ['basic'], {}, { name: 'basic' }])('drops a requirement whose http scheme is %j', async (scheme) => {
-    const dropped = {
-      code: 'INVALID_SECURITY_REQUIREMENT',
-      path: `${PET}/security/1/token`,
-      message: expect.stringMatching(
-        /^Security Requirement names scheme "token", which is of the type http, but its scheme \(\/components\/securitySchemes\/token\/scheme\) must be a string, found .*; the requirement cannot be satisfied and is dropped with every scheme it combines$/,
-      ),
-    };
-    for (const validate of [true, false]) {
-      const { tool, findings } = await generate(secured([], scheme), {}, { validate });
-      expect(tool.metadata.security?.map((requirement) => requirement.scheme)).toEqual(['login']);
-      expect(findings).toEqual([dropped]);
-
-      const document = secured([], scheme);
-      document.paths['/pets/{id}'].get.security = [{ token: [] }] as never;
-      const only = await generate(document, {}, { validate });
-      expect(only.tools.map(({ name }) => name)).toEqual(['listPets']);
-      expect(only.findings).toEqual([
-        { ...dropped, path: `${PET}/security/0/token` },
-        expect.objectContaining({ code: 'UNSATISFIABLE_SECURITY', path: PET }),
-      ]);
-    }
   });
 
   it.each([undefined, null, '', 0, false])('reads an http scheme of %j as absent, which is bearer', async (scheme) => {
@@ -366,130 +318,123 @@ describe('a security field of another type than the specification gives it', () 
         : [],
     );
   });
+});
 
-  describe('a parameter at the place of a credential the tool does not offer', () => {
-    const inputs = async (security: unknown[], load: LoadOptions = { validate: false }) => {
-      const { tool, findings } = await generate(
-        documentWith(
-          {
-            security,
-            parameters: [
-              { name: 'api_key', in: 'query', schema: { type: 'string' } },
-              { name: 'q', in: 'query', schema: { type: 'string' } },
-            ],
-          },
-          {
-            root: {
-              components: {
-                securitySchemes: {
-                  key: { type: 'apiKey', in: 'query', name: 'api_key' },
-                  basic: { type: 'http', scheme: ['basic'] },
-                },
-              },
-            },
-          },
-        ),
-        { includeSecurityInInput: true },
-        load,
-      );
-      return { keys: tool.mapper.map(({ key }) => key), ignored: findings.filter(({ message }) => message.includes('"api_key"')) };
+// A tool without the requirement would take the credentials that are left for all there are
+describe('a Security Requirement that cannot be read', () => {
+  const schemes = {
+    key: { type: 'apiKey', in: 'header', name: 'X-Key' },
+    other: { type: 'apiKey', in: 'query', name: 'api_key' },
+  };
+  /** A document of `version` whose `GET /pets` has the `security`, and `POST /pets` none of its own */
+  const secured = (version: string, security: unknown, { scheme, root }: { scheme?: unknown; root?: object } = {}) => {
+    const responses = { 204: { description: 'None' } };
+    const paths = {
+      '/pets': { get: { operationId: 'listPets', security, responses }, post: { operationId: 'addPet', responses } },
     };
-
-    it.each([
-      ['scopes that cannot be read', [{ key: { read: true } }, {}]],
-      ['a scheme that cannot be read beside it', [{ key: [], basic: [] }, {}]],
-    ])('is left out for %s', async (_label, security) => {
-      for (const validate of [true, false]) {
-        const { keys, ignored } = await inputs(security, { validate });
-        expect(keys).toEqual(['id', 'q']);
-        expect(ignored).toEqual((await inputs([{ key: [] }, {}], { validate })).ignored);
-        expect(ignored).toHaveLength(1);
-      }
-    });
-
-    it('is an input when the requirement names a scheme the document does not define', async () => {
-      expect((await inputs([{ key: [], missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
-      expect((await inputs([{ key: { read: true }, missing: [] }, {}])).keys).toEqual(['id', 'api_key', 'q']);
-    });
+    const info = { title: 'Pets', version: '1' };
+    if (version === '2.0') return { swagger: '2.0', info, host: '127.0.0.1', schemes: ['http'], paths, securityDefinitions: schemes, ...root };
+    const securitySchemes = { ...schemes, ...(scheme !== undefined && { login: { type: 'http', scheme } }) };
+    return { openapi: version, info, servers: [{ url: 'http://127.0.0.1' }], paths, components: { securitySchemes }, ...root };
+  };
+  const versions = ['2.0', '3.0.3', '3.1.0', '3.2.0'];
+  /** Where the requirement `{ [scheme]: value }` can stand, and its index */
+  const places: Array<[string, (scheme: string, value: unknown) => unknown[], number]> = [
+    ['alone', (scheme, value) => [{ [scheme]: value }], 0],
+    ['beside {}', (scheme, value) => [{ [scheme]: value }, {}], 0],
+    ['after {}', (scheme, value) => [{}, { [scheme]: value }], 1],
+    ['beside another scheme', (scheme, value) => [{ other: [] }, { [scheme]: value }], 1],
+    ['combined with another scheme', (scheme, value) => [{ other: [], [scheme]: value }], 0],
+    ['combined with another scheme, beside {}', (scheme, value) => [{ [scheme]: value, other: [] }, {}], 0],
+    ['beside itself with scopes that can be read', (scheme, value) => [{ [scheme]: value }, { [scheme]: [] }], 0],
+    ['combined with a scheme that is not defined, beside {}', (scheme, value) => [{ missing: [], [scheme]: value }, {}], 0],
+  ];
+  const PETS = '/paths/~1pets/get';
+  const read = async (document: object, load: LoadOptions) => {
+    const { tools, findings } = await generate(document, { includeSecurityInInput: true }, load);
+    return { names: tools.map(({ name }) => name), findings: findings.filter(({ code }) => code !== 'UNRESOLVED_SECURITY_SCHEME') };
+  };
+  const finding = (path: string, message: string) => ({
+    code: 'INVALID_SECURITY_REQUIREMENT',
+    path,
+    message: `GET /pets: ${message}; the operation makes no tool`,
   });
 
-  // An object is sent under the names of its properties, which no parameter declares
-  describe('an object input that names a credential the tool does not offer', () => {
-    const object = { type: 'object', additionalProperties: true };
-    const securitySchemes = {
-      key: { type: 'apiKey', in: 'query', name: 'api_key' },
-      bracket: { type: 'apiKey', in: 'query', name: 'filter[token]' },
-      sid: { type: 'apiKey', in: 'cookie', name: 'sid' },
-      head: { type: 'apiKey', in: 'header', name: 'api_key' },
-      other: { type: 'http', scheme: 'basic' },
-      broken: { type: 'http', scheme: ['basic'] },
-    };
-    const toolWith = async (security: unknown[], parameter: object, load: LoadOptions = {}, options: GenerateOptions = {}) => {
-      const fields = { security, parameters: [parameter] };
-      const document = documentWith(fields, { openapi: '3.2.0', root: { components: { securitySchemes } } });
-      return (await generate(document, options, load)).tool;
-    };
-    const filter = { name: 'filter', in: 'query', schema: object };
-    const wholeQuery = {
-      name: 'filter',
-      in: 'querystring',
-      content: { 'application/x-www-form-urlencoded': { schema: object } },
-    };
-    const ways: Array<[string, object, string, string, Record<string, unknown>]> = [
-      ['an exploded query object', filter, 'key', "query parameter 'api_key'", { api_key: 'x' }],
-      ['a deepObject', { ...filter, style: 'deepObject' }, 'bracket', "query parameter 'filter[token]'", { token: 'x' }],
-      ['a whole query', wholeQuery, 'key', "query parameter 'api_key'", { api_key: 'x' }],
-      ['a cookie object', { ...filter, in: 'cookie', style: 'cookie' }, 'sid', "cookie 'sid'", { sid: 'x' }],
-    ];
-
-    it.each(ways)('is refused for %s', async (_label, parameter, scheme, name, value) => {
-      for (const security of [
-        [{ [scheme]: { read: true } }, {}],
-        [{ [scheme]: 5 }, { other: [] }],
-        [{ [scheme]: { read: true }, other: [] }, {}],
+  describe.each(places)('%s', (_label, requirements, index) => {
+    it.each(versions)('makes no tool over its scopes, and the other tools (%s)', async (version) => {
+      for (const [scopes, found] of [
+        [2024, '2024'],
+        [{ read: true }, 'an object'],
       ]) {
-        for (const load of [{}, { validate: false, dereference: false }]) {
-          for (const includeSecurityInInput of [false, true, [scheme]]) {
-            const tool = await toolWith(security, parameter, load, { includeSecurityInInput });
-            expect(tool.mapper.some((entry) => entry.security?.scheme === scheme)).toBe(false);
-            // Also after the tool was stored
-            for (const stored of [tool, JSON.parse(JSON.stringify(tool))]) {
-              expect(() => buildHttpRequest(stored, { id: '1', filter: value })).toThrow(
-                `names the ${name}, which this tool reserves for the credential of security scheme '${scheme}'`,
-              );
-              expect(() => buildHttpRequest(stored, { id: '1', filter: { colour: 'red' } })).not.toThrow();
-            }
-          }
+        for (const validate of [true, false]) {
+          expect(await read(secured(version, requirements('key', scopes)), { validate })).toEqual({
+            names: ['addPet'],
+            findings: [
+              finding(`${PETS}/security/${index}/key`, `the scopes of security scheme "key" must be an array, found ${found}`),
+            ],
+          });
         }
       }
     });
 
-    it('is refused when an http scheme that cannot be read is what drops the requirement', async () => {
-      const tool = await toolWith([{ key: [], broken: [] }, {}], filter);
-      expect(() => buildHttpRequest(tool, { id: '1', filter: { api_key: 'x' } })).toThrow(
-        "reserves for the credential of security scheme 'key'",
-      );
+    // Any scheme it is read as would be a guess at how to sign in
+    it.each(versions.slice(1))('makes no tool over the scheme of an http scheme (%s)', async (version) => {
+      const kinds: Array<[unknown, string]> = [
+        [2024, '2024'],
+        [true, 'true'],
+        [['basic'], 'an array'],
+        [{}, 'an object'],
+        [{ name: 'basic' }, 'an object'],
+      ];
+      for (const [scheme, found] of kinds) {
+        for (const validate of [true, false]) {
+          const { names, findings } = await read(secured(version, requirements('login', []), { scheme }), { validate });
+          expect(names).toEqual(['addPet']);
+          const problem =
+            'a Security Requirement names scheme "login", which is of the type http, but its scheme ' +
+            `(/components/securitySchemes/login/scheme) must be a string, found ${found}`;
+          // The one beside itself names it twice
+          expect(findings[0]).toEqual(finding(`${PETS}/security/${index}/login`, problem));
+          expect(new Set(findings.map(({ code }) => code))).toEqual(new Set(['INVALID_SECURITY_REQUIREMENT']));
+        }
+      }
     });
+  });
 
-    it('is found by the names in the mapper, for each entry in the place of the credential', async () => {
-      const names = async (security: unknown[], parameter: object = filter) =>
-        (await toolWith(security, parameter)).mapper.map(({ key, reservedNames }) => [key, reservedNames]);
-
-      expect(await names([{ key: 5, sid: [], head: [] }, {}])).toEqual([
-        ['id', undefined],
-        ['filter', [{ name: 'api_key', scheme: 'key' }]],
-      ]);
-      expect(await names([{ key: [] }, { key: 5 }])).toEqual([
-        ['id', undefined],
-        ['filter', undefined],
-        ['api_key', undefined],
-      ]);
-      expect(await names([{ key: 5, missing: [] }, {}])).toEqual([
-        ['id', undefined],
-        ['filter', undefined],
-      ]);
-      expect('reservedNames' in (await toolWith([{ key: [] }], filter)).mapper[1]).toBe(false);
+  it('names every place, and generateTool throws with the first', async () => {
+    const document = secured('3.1.0', [{ other: 5 }, { key: { a: 1 }, login: [] }], { scheme: 7 });
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    expect((await generator.generateTools()).map(({ name }) => name)).toEqual(['addPet']);
+    expect(generator.getDiagnostics().map(({ severity, path }) => [severity, path])).toEqual([
+      ['warning', `${PETS}/security/0/other`],
+      ['warning', `${PETS}/security/1/key`],
+      ['warning', `${PETS}/security/1/login`],
+    ]);
+    await expect(generator.generateTool('/pets', 'get')).rejects.toMatchObject({
+      name: 'GenerationError',
+      message: expect.stringMatching(/^GET \/pets: the scopes of security scheme "other" must be an array, found 5; /),
+      context: { path: '/pets', method: 'get', pointer: `${PETS}/security/0/other` },
     });
+  });
+
+  it.each(versions)("takes the tools of the operations that rely on the document's own (%s)", async (version) => {
+    const document = secured(version, [{ other: [] }], { root: { security: [{ key: { read: true } }, {}] } });
+    const { names, findings } = await read(document, {});
+    expect(names).toEqual(['listPets']);
+    expect(findings).toEqual([
+      {
+        ...finding('/security/0/key', ''),
+        message: 'POST /pets: the scopes of security scheme "key" must be an array, found an object; the operation makes no tool',
+      },
+    ]);
+  });
+
+  it('reads no scopes of a scheme that is not defined: its requirement is dropped', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(secured('3.0.3', [{ missing: { read: true } }, {}]));
+    const [tool] = await generator.generateTools();
+    expect(tool.name).toBe('listPets');
+    expect(tool.metadata.security).toEqual([]);
+    expect(generator.getDiagnostics().map(({ code }) => code)).toEqual(['UNRESOLVED_SECURITY_SCHEME']);
   });
 });
 

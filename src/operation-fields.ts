@@ -65,7 +65,7 @@ export function unreadableParameters(owner: unknown, pointer: string): SpecDiagn
  * (`login: read`), and a value that names nothing is none, such as `null`, the
  * empty list of `- login:` in YAML, or `true`. `undefined` for anything else:
  * read as none, it would make a tool that asks for less than the document
- * says, so the caller drops the requirement.
+ * says, so the operation makes no tool.
  */
 export function readScopes(value: unknown): string[] | undefined {
   if (Array.isArray(value)) return value;

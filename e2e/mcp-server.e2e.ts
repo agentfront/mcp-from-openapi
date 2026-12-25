@@ -116,58 +116,6 @@ describe('story: spec → running MCP server', () => {
 });
 
 /**
- * An API whose document writes the scopes of an API key as a map: the tool
- * asks for no key, as its operation can also be called without one, and its
- * open `filter` object must not be a way to send one.
- */
-describe('story: the place of a credential the tool does not offer', () => {
-  const loopback = createLoopbackServer(() => (_req, res) => void res.writeHead(204).end());
-  let pair: McpPair;
-
-  beforeAll(async () => {
-    const baseUrl = await loopback.listen();
-    const generator = await OpenAPIToolGenerator.fromYAML(`
-openapi: 3.0.3
-info: { title: Pets, version: '1' }
-paths:
-  /pets:
-    get:
-      operationId: listPets
-      security: [{ key: { read: true } }, {}]
-      parameters:
-        - { name: filter, in: query, schema: { type: object, additionalProperties: { type: string } } }
-      responses: { '204': { description: None } }
-components:
-  securitySchemes: { key: { type: apiKey, in: query, name: api_key } }
-`);
-    pair = await startMcpPair(await generator.generateTools(), async (tool, args) => {
-      try {
-        const response = await sendBuiltRequest(buildHttpRequest(tool, args, { baseUrl }));
-        return { content: [{ type: 'text', text: String(response.status) }] };
-      } catch (error) {
-        return { content: [{ type: 'text', text: (error as Error).message }], isError: true };
-      }
-    });
-  });
-
-  afterAll(async () => {
-    await pair.shutdown();
-    await loopback.close();
-  });
-
-  it('sends the filter of a caller, and no request for one that names the key', async () => {
-    const call = (filter: object) => pair.client.callTool({ name: 'listPets', arguments: { filter } });
-
-    expect((await call({ colour: 'red' })).isError).toBeFalsy();
-    expect(await call({ colour: 'red', api_key: 'x' })).toMatchObject({
-      isError: true,
-      content: [{ text: expect.stringContaining("reserves for the credential of security scheme 'key'") }],
-    });
-    expect(loopback.requests.map(({ url }) => url)).toEqual(['/pets?colour=red']);
-  });
-});
-
-/**
  * An API that documents its errors and leaves the schema of its success open,
  * as OpenAPI allows. Each real answer is checked against the output schema of
  * its tool, as an MCP client checks structured content.
@@ -340,6 +288,11 @@ paths:
       operationId: tokenPets
       security: [{ token: }]
       responses: { '204': { description: None } }
+  /pets/key:
+    get:
+      operationId: keyPets
+      security: [{ login: { read: true } }, {}]
+      responses: { '204': { description: None } }
 components:
   securitySchemes: { login: { type: http, scheme: }, token: { type: http, scheme: 1 } }
 `,
@@ -355,9 +308,9 @@ components:
       'INVALID_FIELD_TYPE /paths/~1pets/get/responses/204',
       'INVALID_FIELD_TYPE /paths/~1pets~1count/get/operationId',
       'INVALID_FIELD_TYPE /paths/~1pets~1count/get/security/0/login',
+      'INVALID_SECURITY_REQUIREMENT /paths/~1pets~1key/get/security/0/login',
       'INVALID_FIELD_TYPE /paths/~1pets~1search/get/parameters',
       'INVALID_SECURITY_REQUIREMENT /paths/~1pets~1token/get/security/0/token',
-      'UNSATISFIABLE_SECURITY /paths/~1pets~1token/get',
     ]);
   });
 

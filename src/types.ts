@@ -1181,32 +1181,10 @@ export interface ParameterMapper {
   wholeQuery?: true;
 
   /**
-   * On a `query` or `cookie` entry that is no credential: the names in its
-   * place that belong to API keys this tool does not offer, because their
-   * Security Requirement cannot be read, each with its security `scheme`.
-   * An input that is an object chooses the names it is sent under, and
-   * `buildHttpRequest` refuses one of these, as it does the name of a
-   * credential in the mapper. Absent when there is none.
-   */
-  reservedNames?: ReservedCredentialName[];
-
-  /**
    * Security scheme information (if this is an auth parameter)
    * This allows frameworks to resolve auth from context, env vars, etc.
    */
   security?: SecurityParameterInfo;
-}
-
-/**
- * A name in the query or of a cookie that no input may take
- * (`ParameterMapper.reservedNames`)
- */
-export interface ReservedCredentialName {
-  /** The name as it is sent, such as `api_key` */
-  name: string;
-
-  /** The name of the security scheme whose credential is sent under it */
-  scheme: string;
 }
 
 /**
@@ -2350,9 +2328,10 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   DEREFERENCE_REQUIRED: 'DEREFERENCE_REQUIRED',
   /**
-   * A Security Requirement is not an object, or names a scheme the document
-   * defines but cannot be read: its scopes (`{ read: true }`), or the `scheme`
-   * of an `http` security scheme that is not text. It is dropped.
+   * A Security Requirement is not an object; it is dropped. Or it names a
+   * scheme the document defines, and its scopes (`{ read: true }`) or the
+   * `scheme` of that `http` scheme (`['basic']`) cannot be read: the operation
+   * makes no tool, whatever other requirements it has.
    */
   INVALID_SECURITY_REQUIREMENT: 'INVALID_SECURITY_REQUIREMENT',
   /**

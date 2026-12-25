@@ -1,4 +1,4 @@
-import type { McpOpenAPITool, ParameterLocation, ParameterMapper, ReservedCredentialName } from './types';
+import type { McpOpenAPITool, ParameterLocation, ParameterMapper } from './types';
 import { RequestBuildError } from './errors';
 import { describeValue, isDotSegment, isHttpToken, isRefusedMethod, setOwnProperty, wireMethod } from 'openapi-spec';
 import {
@@ -1375,8 +1375,7 @@ interface ReservedNames {
  * and whole-query rules (OpenAPI 3.2 "Parameter Locations": `querystring`
  * MUST NOT appear more than once, nor with any `in: query` parameter; it
  * MUST use `content`, so the entry needs `serialization.contentType`). These
- * are structural, so they fail whatever values the input holds. So is
- * `reservedNames`, a list of `{ name, scheme }` texts. Returns the
+ * are structural, so they fail whatever values the input holds. Returns the
  * whole-query entry, if any, and the names the tool reserves.
  */
 function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined; reserved: ReservedNames } {
@@ -1404,14 +1403,6 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
       const owners = reserved[type].get(key);
       if (owners === undefined) reserved[type].set(key, [typed]);
       else owners.push(typed);
-    }
-    if (type === 'query' || type === 'cookie') {
-      for (const { name, scheme } of readReservedNames(typed, index)) {
-        const owners = reserved[type].get(name) ?? [];
-        // The entries of one tool repeat the same names
-        if (owners.some(({ security }) => security?.scheme === scheme)) continue;
-        reserved[type].set(name, [...owners, { key: name, inputKey: scheme, type, security: { scheme, type: 'apiKey' } }]);
-      }
     }
     if (typed.wholeQuery) {
       if (type !== 'query' || typed.security) {
@@ -1446,23 +1437,6 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
   return { wholeQuery, reserved };
 }
 
-/** An entry's `reservedNames`. A list that cannot be read is refused: the input could take the names it was to keep */
-function readReservedNames(mapper: ParameterMapper, index: number): ReservedCredentialName[] {
-  const { key, inputKey, type } = mapper;
-  const names: unknown = mapper.reservedNames ?? [];
-  // `Array.from` reads the holes of a list too
-  const areRead =
-    Array.isArray(names) &&
-    Array.from(names as Array<Partial<ReservedCredentialName> | null | undefined>).every(
-      (item) => typeof item?.name === 'string' && typeof item.scheme === 'string',
-    );
-  if (areRead) return names as ReservedCredentialName[];
-  throw new RequestBuildError(
-    `Mapper entry ${index} ('${key}', input key '${inputKey}') has invalid reservedNames: they must be a list of objects with a string name and scheme`,
-    { index, param: key, inputKey, location: type },
-  );
-}
-
 /**
  * The check for each pair name an entry's INPUT chooses: a form whole
  * query's property names, an exploded object's property names in the query
@@ -1473,8 +1447,7 @@ function readReservedNames(mapper: ParameterMapper, index: number): ReservedCred
  * exploded object's property names, deepObject's `field[key]`); in a form
  * whole query, those of every field. A name that another mapper entry puts
  * in the same location is refused — a credential, whether or not this call
- * supplies it (a framework may add it later) or the tool offers it
- * (`reservedNames`), or another parameter (another
+ * supplies it (a framework may add it later), or another parameter (another
  * body field), whether or not it has a value — so the input can neither
  * stand in for a credential nor override a sibling parameter.
  *

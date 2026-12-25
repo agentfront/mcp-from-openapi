@@ -334,7 +334,6 @@ Each mapper entry has:
 | `style`, `explode`, `allowReserved` | How a parameter defined with `schema` is serialized; absent for one defined with `content` |
 | `serialization` | The media type the value is serialized in (a body's, a `content` parameter's, a whole query's), its `encoding`, and the `binary` marker |
 | `wholeBody` / `wholeQuery` | The input value IS the entire request body / query string (`wholeQuery` is an OpenAPI 3.2 `in: querystring` parameter) |
-| `reservedNames` | Names in the query or of cookies that belong to API keys the tool does not offer; an object input may not have a property of that name |
 | `security` | Present if this is an auth parameter |
 
 ---
