@@ -694,7 +694,7 @@ With `validate: false` the second stage never happens. `generator.validate()` re
 | `INVALID_RESPONSE_KEY` | A key of an operation's `responses` is no status code (three digits from `100` to `599`), range (`2XX`, any case) or `default` (`200 `, `0200`, `+200`, `20`); the response is ignored | Generation |
 | `TOOL_GENERATION_FAILED` | `generateTools()` could not build a tool for an operation, for a reason no other code names; the message holds the error. `generateTool()` throws it instead | Generation |
 | `UNRESOLVED_REFERENCE` | A parameter or request body is a reference that was not resolved: the operation makes no tool. With `dereference: true`, it is a reference to another document that was not read, as under `secureDefaults`; with `dereference: false`, one to another document, to nothing or round in a circle (the message says which, see [Without dereferencing](./configuration.md#without-dereferencing)). A response left as a reference is ignored and the tool is still made; so is a media type, whose schema is then not read (of a request body: the tool takes no body input). A path item that is still a reference makes no tools, with this warning at the path. Also a `$ref` within the document that leads to nothing, at its own place: a schema there is read as `{}` ([more](#a-ref-to-a-name-of-a-schema)) | Generation; for a `$ref` that leads to nothing, validation and generation with `validate: false` |
-| `PARAMETER_IGNORED` | A parameter is not an input of the tool: a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type` and `Authorization`, which OpenAPI says to ignore; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`, `Forwarded`, `X-Forwarded-*`, the method-override headers, ...), a parameter sent where a credential of the operation is sent (same location and name; a header name in any case), or a path parameter the path has no template expression for (its value would never be sent; the path is the parameter's). The tool is still made | Generation |
+| `PARAMETER_IGNORED` | A parameter is not an input of the tool: a header parameter the HTTP client, a credential or a proxy sets (`Accept`, `Content-Type` and `Authorization`, which OpenAPI says to ignore; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`, `Forwarded`, `X-Forwarded-*`, the method-override headers, ...), a parameter sent where a credential of the operation is sent (same location and name; a header name in any case), or a path parameter the path has no template expression for (its value would never be sent; the path is the parameter's). Also a name the request body requires but does not describe, when it allows no other property (`additionalProperties: false`) or a reference that was not read may describe it ([more](#a-name-a-body-requires-without-describing-it-is-an-input)). The tool is still made | Generation |
 | `UNSUPPORTED_PARAMETER_LOCATION` | A parameter has an `in` the generator does not map to a request (an `in: body` in an OpenAPI 3 document, a missing `in`); the operation makes no tool. The `in: body` and `in: formData` parameters of a Swagger 2.0 document are converted first and never reach it | Generation |
 | `MULTIPLE_QUERYSTRING_PARAMETERS` | An operation has more than one `in: querystring` parameter (the path item's included); the operation makes no tool | Generation (validation: error) |
 | `QUERYSTRING_WITH_QUERY_PARAMETERS` | An operation has an `in: querystring` parameter and `in: query` parameters (the path item's included); the operation makes no tool | Generation (validation: error) |
@@ -1710,6 +1710,18 @@ Before: `{ valid: true }`. After:
 - **Also the other way round.** A document that was invalid only because a reference was not followed (an operation that is a `$ref`) is valid, as generation reads it.
 - **`dereference: false` is as before.** Generation does not follow the references for validation either, so the two agree there too. `Validator` used on its own validates the document it is given.
 - **Nothing is fetched and nothing is kept.** `getDocument()` returns the document as loaded until generation runs.
+
+### A name a body requires without describing it is an input
+
+JSON Schema lets `required` name a property that `properties` does not describe. For a body whose properties are the inputs, such a name was dropped, so no call could send it, and an API that checks its input refused it. It is now a required input that accepts any value (`{}`), exactly as if `properties` had it with an empty schema.
+
+| Request body schema | Before | Now |
+| --- | --- | --- |
+| `required: [a, z]`, `properties: { a }` | `a` | `a`, and `z` with any value |
+| The same with `additionalProperties: false` | `a` | `a`, and a `PARAMETER_IGNORED` diagnostic for `z`: the body allows no such property, so nothing it accepts can be sent |
+| `z` is `readOnly` | `a` | `a`: a request does not have it |
+
+A call that left `z` out is refused now, by the client or by `buildHttpRequest`. In an optional body `z` is an optional input, like every property of one. When a parameter is called `z` too, both are renamed ([conflicts](./parameter-conflicts.md)).
 
 ### Fields that only add
 

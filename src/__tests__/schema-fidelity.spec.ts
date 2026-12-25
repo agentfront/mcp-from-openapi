@@ -23,6 +23,107 @@ const jsonBody = (schema: unknown, required = true) => ({
   requestBody: { required, content: { 'application/json': { schema } } },
 });
 
+describe('a name the body requires and no property describes', () => {
+  const text = { type: 'string' };
+  const made = async (schema: object, required = true, options: object = {}, load: object = {}) => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      {
+        openapi: '3.1.0',
+        info,
+        servers: [{ url: 'https://api.example.test' }],
+        paths: {
+          '/p': {
+            post: {
+              operationId: 'p',
+              parameters: [{ name: 'q', in: 'query', schema: text }],
+              responses: ok,
+              ...jsonBody(schema, required),
+            },
+          },
+        },
+        components: { schemas: { Pet: { type: 'object', properties: { z: text } } } },
+      },
+      load,
+    );
+    const [tool] = await generator.generateTools(options);
+    const ignored = generator.getDiagnostics().map(({ code, message }) => [code, message]);
+    return { tool, ignored, inputs: Object.keys(tool.inputSchema.properties!), required: tool.inputSchema.required };
+  };
+
+  it('is a required input that takes any value, so the request can have it', async () => {
+    const { tool, required, ignored } = await made({ type: 'object', required: ['a', 'z'], properties: { a: text } });
+    expect(required).toEqual(['a', 'z']);
+    expect(tool.inputSchema.properties!['z']).toEqual({ 'x-parameter-location': 'body' });
+    expect(ignored).toEqual([]);
+    for (const z of ['x', 1, null, { deep: [true] }])
+      expect(buildHttpRequest(tool, { a: 'x', z }).rawBody).toEqual({ a: 'x', z });
+    expect(() => buildHttpRequest(tool, { a: 'x' })).toThrow(/'z'.*is missing/);
+  });
+
+  it.each<[string, object, object]>([
+    ['beside properties', { required: ['a', 'z'], properties: { a: text } }, { a: text, z: {} }],
+    ['in another allOf member', { allOf: [{ properties: { a: text } }, { required: ['a', 'z'] }] }, { a: text, z: {} }],
+    ['with the name of a parameter', { required: ['a', 'q'], properties: { a: text } }, { a: text, q: {} }],
+    [
+      'with a name of Object.prototype',
+      { required: ['a', 'constructor'], properties: { a: text } },
+      { a: text, constructor: {} },
+    ],
+  ])('makes the tool of a property `{}`: %s', async (_what, schema, properties) => {
+    const { required } = { required: Object.keys(properties) };
+    for (const target of [undefined, 'claude', 'openai', 'gemini', 'strict']) {
+      for (const bodyRequired of [true, false]) {
+        const { tool } = await made(schema, bodyRequired, { target });
+        const twin = await made({ required, properties }, bodyRequired, { target });
+        expect(tool).toEqual(twin.tool);
+      }
+    }
+  });
+
+  it('is an optional input of an optional body', async () => {
+    const { inputs, required } = await made({ required: ['z'], properties: { a: text } }, false);
+    expect([inputs, required]).toEqual([['q', 'a', 'z'], undefined]);
+  });
+
+  it('is described where another allOf member does', async () => {
+    const { tool } = await made({ required: ['z'], allOf: [{ properties: { a: text } }, { properties: { z: text } }] });
+    expect(tool.inputSchema.properties!['z']).toMatchObject(text);
+  });
+
+  it('is no input when the property is readOnly: a request never has it', async () => {
+    const readOnly = { properties: { a: text, id: { type: 'string', readOnly: true } } };
+    for (const schema of [{ ...readOnly, required: ['id'] }, { allOf: [readOnly, { required: ['id'] }] }]) {
+      const { inputs, ignored } = await made(schema);
+      expect([inputs, ignored]).toEqual([['q', 'a'], []]);
+    }
+  });
+
+  it.each(['additionalProperties', 'unevaluatedProperties'])(
+    'is reported when `%s: false` allows none',
+    async (key) => {
+      const { inputs, required, ignored } = await made({ required: ['a', 'z'], properties: { a: text }, [key]: false });
+      expect([inputs, required]).toEqual([['q', 'a'], ['a']]);
+      expect(ignored).toEqual([
+        [
+          'PARAMETER_IGNORED',
+          'POST /p: the body parameter "z" is not an input of the tool: the body requires it, but describes no such ' +
+            'property and allows no other',
+        ],
+      ]);
+    },
+  );
+
+  it('is reported when a reference that was not read may describe it', async () => {
+    const allOf = [{ $ref: '#/components/schemas/Pet' }, { required: ['z'], properties: { a: text } }];
+    const { inputs, ignored } = await made({ allOf }, true, {}, { dereference: false });
+    expect(inputs).toEqual(['q', 'a']);
+    expect(ignored).toEqual([
+      ['PARAMETER_IGNORED', expect.stringContaining('a reference in its schema that was not read may describe it')],
+    ]);
+    expect((await made({ allOf })).inputs).toEqual(['q', 'z', 'a']);
+  });
+});
+
 describe('readOnly and writeOnly properties', () => {
   const user = {
     type: 'object',

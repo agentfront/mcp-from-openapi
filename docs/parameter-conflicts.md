@@ -251,6 +251,8 @@ A property marked `readOnly: true` is left out of the input, and so is a `readOn
 
 An example of the whole body, written on its schema or on an `allOf` member, is split over the inputs: `example: { name: 'Ada', age: 36 }` gives `name.examples: ['Ada']` and `age.examples: [36]`. A property that has an example of its own keeps it. See [includeExamples](./configuration.md#includeexamples) for the order.
 
+A name that `required` lists and no member describes is an input too, which accepts any value: an API that checks its input refuses a body without it. When the body allows no other property (`additionalProperties: false`) it is not, and a `PARAMETER_IGNORED` diagnostic says so.
+
 ### Whole-body parameters
 
 Bodies that cannot be flattened into named properties become a single `body` input parameter whose mapper entry carries `wholeBody: true` — the input value **is** the entire request body (do not wrap it in `{ body: value }`):
