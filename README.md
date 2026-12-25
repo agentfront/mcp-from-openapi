@@ -145,7 +145,8 @@ for (const tool of await generator.generateTools({ target: "claude" })) {
     const request = buildHttpRequest(tool, input);
     const response = await fetch(request.url, {
       method: request.method,
-      headers: request.headers,
+      // JSON where the API has it: an output schema describes the JSON answer
+      headers: { Accept: "application/json, */*;q=0.8", ...request.headers },
       body: request.body as RequestInit["body"],
     });
     const text = await response.text();

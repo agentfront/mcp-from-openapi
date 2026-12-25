@@ -99,6 +99,50 @@ function resolveUri(id: string, base: string): string {
   return (URL.canParse(id, against) ? new URL(id, against).href : id).replace(/#$/, '');
 }
 
+/** Whether a validator that reads `schema` has to follow a reference */
+function refers(schema: SchemaRecord): boolean {
+  return typeof schema['$ref'] === 'string' || typeof schema['$dynamicRef'] === 'string';
+}
+
+/**
+ * Whether `root` or a schema in it is a reference or has a name (an `$id`, an
+ * anchor, a `$schema`): a validator that cannot follow the reference, or finds
+ * the name twice, refuses the schema. A reference in an `x-` value is data,
+ * which no validator follows, but a name there counts to it.
+ */
+export function holdsReferenceOrName(root: JsonSchema): boolean {
+  return holdsSome(
+    root,
+    ({ schema, value }) => (!value && refers(schema)) || NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined),
+  );
+}
+
+/**
+ * Whether a validator that reads `root` as JSON Schema draft-07, as that of
+ * SDK v1 does, can refuse a value that is right in 2020-12. It does not know
+ * `prefixItems`, and holds the first items to `items` too; nor `minContains`,
+ * and wants one item that `contains` describes where 0 are enough.
+ */
+export function isNarrowerInDraft07(root: JsonSchema): boolean {
+  return holdsSome(
+    root,
+    ({ schema, value }) =>
+      !value &&
+      ((schema['prefixItems'] !== undefined && schema['items'] !== undefined) ||
+        (schema['contains'] !== undefined && schema['minContains'] === 0)),
+  );
+}
+
+/** Whether `test` holds for `root` or anything a validator finds in it */
+function holdsSome(root: JsonSchema, test: (holder: Holder) => boolean): boolean {
+  const holders: Holder[] = [{ schema: root as SchemaRecord, within: undefined, value: false }];
+  for (const holder of holders) {
+    if (test(holder)) return true;
+    for (const held of heldBy(holder)) holders.push(held);
+  }
+  return false;
+}
+
 /**
  * Takes the names and `$schema` out of `root`, a tree of its own (as
  * `SchemaBuilder.truncateDepth` makes it), which is changed in place: every
@@ -119,7 +163,7 @@ export function dropSchemaNames(root: JsonSchema): void {
   for (const holder of holders) {
     const { schema, value } = holder;
     named ||= NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined);
-    referred ||= !value && (typeof schema['$ref'] === 'string' || typeof schema['$dynamicRef'] === 'string');
+    referred ||= !value && refers(schema);
     for (const held of heldBy(holder)) holders.push(held);
   }
   if (!named) return;

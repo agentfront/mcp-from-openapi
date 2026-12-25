@@ -832,6 +832,8 @@ function enterSchema(
   delete result['xml'];
   // JSON Schema draft 4 called `$id` so. No reference uses it, and Ajv refuses a schema that has it
   delete result['id'];
+  // No keyword of JSON Schema: Ajv returns a promise for such a schema, and refuses one that has it only inside
+  delete result['$async'];
   frame.result = result;
 
   // Swagger 2.0 constructs, read whatever version the document declares (a

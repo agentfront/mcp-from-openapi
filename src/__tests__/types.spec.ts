@@ -494,6 +494,12 @@ describe('toJsonSchema', () => {
     expect(toJsonSchema(schema as SchemaObject)).toEqual({ $id: schema.$id, properties });
   });
 
+  it('drops `$async`, which only Ajv knows, but not a property of that name', () => {
+    const properties = { $async: { type: 'string' } };
+    const schema = { $async: true, properties, anyOf: [{ $async: true, required: ['$async'] }] };
+    expect(toJsonSchema(schema as SchemaObject)).toEqual({ properties, anyOf: [{ required: ['$async'] }] });
+  });
+
   describe('XML Metadata Removal', () => {
     it('should drop the xml keyword', () => {
       const schema: SchemaObject = {
