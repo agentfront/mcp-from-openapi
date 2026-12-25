@@ -552,6 +552,52 @@ describe('generator.score()', () => {
       expect(tools[0].issues).toEqual([]);
     });
 
+    it('sees a property the body requires without describing it', async () => {
+      const { issues } = await toolScore(body({ type: 'object', properties: { item: TEXT }, required: ['sku'] }));
+      // One of three inputs, with the `shop` parameter
+      expect(issues.map(({ code, points, message }) => [code, points, message.replace(/^.*: /, '')])).toEqual([
+        ['untyped-inputs', 5, 'sku.'],
+        ['undescribed-inputs', 4, 'sku.'],
+      ]);
+    });
+
+    it('does not ask what a part of the body takes that is the body again: no tool can spell it out', async () => {
+      const $ref = '#/components/schemas/Category';
+      const at = async (children: object, category: object = {}, options?: GenerateOptions, parameters: object[] = []) => {
+        const own = { name: TEXT, children: { description: 'The categories below it.', ...children } };
+        const schemas = { Category: { type: 'object', properties: own, ...category }, Lists: { type: 'array', items: { $ref: '#/components/schemas/Lists' } } };
+        const paths = { '/categories': { post: good({ parameters, requestBody: json({ $ref }) }) } };
+        const { tools } = await scoreOf(documentOf(paths, { openapi: '3.1.0', components: { schemas } }), options);
+        return tools[0].issues.flatMap(({ code, points }) => (code.startsWith('untyped') ? `${code} ${points}` : []));
+      };
+      const list = { type: 'array', items: { $ref } };
+      for (const children of [
+        ...[list, { type: 'object', additionalProperties: { $ref } }, { type: 'object', additionalProperties: list }],
+        ...[{ $ref }, { allOf: [{ $ref }] }, { allOf: [list] }, { anyOf: [list, { type: 'null' }] }, { oneOf: [list, { type: 'null' }] }],
+      ]) {
+        expect(await at(children)).toEqual([]);
+        // A body that stays whole, and one of parts
+        expect(await at(children, { minProperties: 1 })).toEqual([]);
+        expect(await at(children, { properties: undefined, allOf: [{ properties: { name: TEXT } }, { properties: { children: { description: 'Those below it.', ...children } } }] })).toEqual([]);
+        for (const target of ['claude', 'openai', 'gemini', 'strict'] as const) expect(await at(children, {}, { target })).toEqual([]);
+      }
+
+      // One part of the body can say what it takes for all
+      const parts = [{ properties: { children: list } }, { properties: { name: TEXT, children: { description: 'Those below it.' } } }];
+      expect(await at({}, { properties: undefined, allOf: parts })).toEqual([]);
+
+      // Lists of lists without an end say nothing, and a depth cut takes out what a list of others says
+      const others = { type: 'array', items: { type: 'object', properties: { children: TEXT } } };
+      for (const children of [{ type: 'array' }, { $ref: '#/components/schemas/Lists' }]) {
+        expect(await at(children)).toEqual(['untyped-inputs 8']);
+        expect(await at(children, { minProperties: 1 })).toEqual(['untyped-inputs 8']);
+      }
+      expect([await at(others), await at(others, {}, { maxSchemaDepth: 1 })]).toEqual([[], ['untyped-inputs 8']]);
+      // Nor does a parameter that only has the name
+      const parameter = { name: 'children', in: 'query', description: 'The categories to show.', content: { 'application/json': { schema: {} } } };
+      expect(await at(list, {}, {}, [parameter])).toEqual(['untyped-inputs 5']);
+    });
+
     it('sees a parameter without a schema, though its tool has an input for it', async () => {
       const operation = good({ parameters: [{ name: 'shop', in: 'query', description: 'The shop.' }], requestBody: undefined });
       expect(await lost(operation)).toEqual({ 'untyped-inputs': 15 });
@@ -947,6 +993,21 @@ describe('generator.score()', () => {
       }
     });
 
+    it('reads the description of a response as the tool shows it: where its schema has none', async () => {
+      const at = (response: object, openapi = '3.1.0') =>
+        scoreOf(documentOf({ '/orders': { post: good({ responses: { '200': response, '400': response } }) } }, { openapi })).then(({ tools }) => tools[0].issues.map(({ code }) => code));
+      const missing = ['missing-response-schema', 'missing-error-schema'];
+      const [any, order] = ['Any JSON value: what was stored.', 'What was stored.'];
+      for (const schema of [{}, true, { type: 'object' }, { type: 'array', description: '' }]) {
+        expect(await at({ ...json(schema), description: any })).toEqual([]);
+        expect(await at({ ...json(schema), description: order })).toEqual(missing);
+      }
+      expect(await at({ content: json({}).content, summary: any }, '3.2.0')).toEqual([]);
+      expect(await at({ ...json({ description: order }), description: any })).toEqual(missing);
+      // Without a schema the tool shows nothing of the response
+      expect(await at({ description: any, content: { 'application/json': {} } })).toEqual(missing);
+    });
+
     describe('of a document that takes long to read', () => {
       const orders = { type: 'array', items: { type: 'object', properties: { id: TEXT } } };
       const $ref = '#/components/schemas/Any';
@@ -994,6 +1055,18 @@ describe('generator.score()', () => {
         // One after the other, until 300 for each operation and 300,000 are read
         expect(untyped.lastIndexOf(true)).toBe(untyped.indexOf(false) - 1);
         expect(untyped.indexOf(false)).toBe(Math.floor((300 * (100 + 1000)) / 5003));
+      });
+
+      it('stops looking for the body in a part of it, and gives that part the same', async () => {
+        const operation = (i: number) => good({ operationId: `a${i}`, parameters: [], requestBody: json({ type: 'object', properties: { item: TEXT, more: { $ref } } }) });
+        const at = async (length: number) => {
+          const paths = Object.fromEntries(Array.from({ length }, (_, i) => [`/shops${i}`, { post: operation(i) }]));
+          const { tools } = await scoreOf(documentOf(paths, { components: { schemas: { Any: { description: 'What to keep.', anyOf: alike(4500, {}) } } } }));
+          return tools.filter(({ issues }) => issues.some(({ code }) => code === 'untyped-inputs')).length;
+        };
+        expect(await at(3)).toBe(3);
+        // The 4,500 are read in the tool, then in the document
+        expect(await at(100)).toBe(Math.floor((300 * (100 + 1000)) / (2 * 4500)));
       });
 
       it.each(['first', 'last'])('stops within a schema too: a list that comes %s of many', async (place) => {
@@ -1092,6 +1165,8 @@ describe('generator.score()', () => {
         ...['MaxResultCount', 'SkipCount', 'maxpagesize', 'sysparm_limit', 'number_of_records', 'nextLink', 'page_info', 'key-marker'],
         // In an object, whatever its name
         ...['filter[limit]', 'searchCriteria[pageSize]', 'options.limit', 'pageable.sort'],
+        // In other languages
+        ...['pagina', 'numeroPagina', 'itens_por_pagina', 'paginagrootte', 'seite', 'Seitengroesse', 'nb_par_page', 'limite'],
       ])(
         'knows %s as an input that pages',
         async (name) => {
@@ -1133,6 +1208,7 @@ describe('generator.score()', () => {
       it.each([
         ...['account_id', 'country', 'topic', 'homepage', 'discount', 'page_id', 'token', 'token_type', 'maxPrice'],
         ...['start_date', 'last_name', 'created_after', 'timezone_offset', 'show_files_hidden_by_limit', 'filter[shop]', 'max_price', '[]'],
+        ...['pagina_id', 'limite_credito', 'homepagina'],
       ])('does not take %s for one', async (name) => {
         expect(await lost(reads(list, [query(name)]), { method: 'get' })).toEqual({ 'unpaginated-list': 5 });
       });

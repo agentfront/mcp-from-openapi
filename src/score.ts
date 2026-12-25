@@ -7,7 +7,7 @@ import { classifyBodyMediaType } from './media-type';
 import { once } from './once';
 import { outsideReferences, referenceTexts, type ReferenceTexts } from './outside-references';
 import { analyzeParameters, isJsonMediaType, textOf, type ParameterSlot } from './parameter-resolver';
-import { readStatusKey, responseMediaType } from './response-builder';
+import { readStatusKey, responseDescription, responseMediaType } from './response-builder';
 import { TRUNCATION_NOTE } from './schema-builder';
 import { estimateJsonTokens } from './token-report';
 import { messageText, operationPointer } from './validator';
@@ -186,7 +186,9 @@ interface Run {
   sameDescription: ReadonlyMap<McpOpenAPITool, string[]>;
   /** What is left to read of the document and its tools (`READS_PER_OPERATION`) */
   reads: Reads;
-  answerOf: (content: unknown) => Answer;
+  /** For the schema of a body, whether a property leads back to it (`leadsBack`) */
+  leadsBack: (body: unknown) => (name: string) => boolean;
+  answerOf: (response: unknown) => Answer;
   endlessList: (schema: unknown) => EndlessList | undefined;
   /**
    * `isOpen` for a schema of the document, as if it were one of a tool: a
@@ -491,6 +493,8 @@ const PAGING_NAME = new RegExp(
     '(?:continuation|resume|scroll|skip|sync)_?(?:id|key|token)',
     '(?:\\w+_)?next_?(?:\\w+_)?(?:cursor|id|key|link|token|ur[il])',
     '(?:batch|chunk|fetch|max|max_results?|nb|num|number_of|records?|results?|skip)_?(?:count|entries|items|keys|num|records|results|rows|size)',
+    // The page and the limit of other languages: `itensPorPagina`, `seite`, `par_page`
+    '(?:\\w+_)?(?:pagina|seite)(?!_id$)\\w*|(?:\\w+_)?par_page|limite',
   ].join('|')})$`,
 );
 
@@ -686,6 +690,30 @@ function isOpen(root: unknown, ignoresClosed: boolean, { match, reads }: Pick<Ru
   return true;
 }
 
+/**
+ * Whether the schema of a property leads back to an object that has it, as the
+ * `children` of a category do. A tool has `{}` there, any value: nothing can
+ * spell that out, so nothing is missing in the document.
+ */
+function leadsBack(property: unknown, name: string, reads: Reads): boolean {
+  const schemas = new Set([property]);
+  // Grows while it is read
+  for (const schema of schemas) {
+    reads.left--;
+    if (ownProperty(ownProperty(schema, 'properties'), name) === property || reads.left < 0) return true;
+    for (const keyword of ['additionalProperties', 'allOf', 'anyOf', 'items', 'oneOf']) {
+      for (const part of [ownProperty(schema, keyword) ?? []].flat()) schemas.add(part);
+    }
+  }
+  return false;
+}
+
+/** The schema of a body as the document has it */
+function bodySchema({ operation }: OperationEntry, { serialization }: ParameterMapper): unknown {
+  const media = ownProperty(ownProperty(operation.requestBody, 'content'), String(serialization?.contentType));
+  return ownProperty(media, 'schema');
+}
+
 /** The letters and digits of a description or a name, without the notes the library adds */
 const lettersOf = (text: string): string =>
   text.replace(TRUNCATION_NOTE, '').replace(ADDED_NOTES, '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
@@ -764,6 +792,8 @@ function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): T
     text: `_${snakeCase(startOfShown(tool.description))}_`,
     asksFor: once((name: string) => tool.mapper.some(({ key }) => run.namesOf(startOf(key))[0] === name)),
   };
+  const holdsBody = (mapping: ParameterMapper, property: string): boolean =>
+    mapping.type === 'body' && run.leadsBack(bodySchema(entry, mapping))(property);
   const list = (owner: unknown): unknown[] => [ownProperty(owner, 'parameters')].flat();
   const declared = new Map<string, ParameterSlot>();
   for (const slot of analyzeParameters(list(pathItem), list(entry.operation)).effective) {
@@ -798,7 +828,7 @@ function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): T
           required: required && needed.has(property),
           schemas,
           // One part can type and describe what another only narrows
-          isTyped: schemas.some(isTyped),
+          isTyped: schemas.some(isTyped) || holdsBody(mapping, property),
           isDescribed: schemas.some((one) => isDescribed(one, property, run)),
         });
       }
@@ -811,7 +841,7 @@ function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): T
         type,
         required,
         schemas: [schema],
-        isTyped: needsNoType || (!isBare && isTyped(schema)),
+        isTyped: needsNoType || (!isBare && isTyped(schema)) || holdsBody(mapping, name),
         isDescribed: isDescribed(schema, name, run) || (type === 'path' && saysWhose(name, path)),
       });
     }
@@ -890,8 +920,7 @@ function inputIssues({ tool, entry }: ToolOperation, { inputs, credentials, empt
   const schemaOf = ({ inputKey }: ParameterMapper): unknown => ownProperty(tool.inputSchema.properties, inputKey);
   if (emptyBody !== undefined) {
     // Read from the document, as a client target can have closed the object
-    const media = ownProperty(ownProperty(entry.operation.requestBody, 'content'), String(emptyBody.serialization?.contentType));
-    const takesNothing = ownProperty(ownProperty(media, 'schema'), 'additionalProperties') === false;
+    const takesNothing = ownProperty(bodySchema(entry, emptyBody), 'additionalProperties') === false;
     // Little harm in one that takes only `{}`, or that the agent can leave out where no body is expected
     const harmless = takesNothing || (BODYLESS_METHODS.has(entry.method) && !emptyBody.required);
     const message = `The body names no field: the agent gets an input '${messageText(emptyBody.inputKey)}' it cannot fill in.`;
@@ -920,7 +949,7 @@ function inputIssues({ tool, entry }: ToolOperation, { inputs, credentials, empt
   return issues;
 }
 
-/** What the `content` of a response says */
+/** What a response says of the answer */
 interface Answer {
   /** An empty one says that nothing is returned */
   isEmpty: boolean;
@@ -933,7 +962,9 @@ interface Answer {
 /** A reference that was not read says nothing about the answer, so it gets the benefit of the doubt */
 const UNREAD_ANSWER: Answer = { isEmpty: false, isDescribed: true };
 
-function readAnswer(content: unknown, run: Pick<Run, 'match' | 'reads'>): Answer {
+function readAnswer(response: unknown, run: Pick<Run, 'match' | 'reads'>): Answer {
+  if (isReferenceObject(response)) return UNREAD_ANSWER;
+  const content = ownProperty(response, 'content');
   if (!isSpecObject(content)) return { isEmpty: false, isDescribed: false };
   const mediaType = responseMediaType(content);
   if (mediaType === undefined) return { isEmpty: true, isDescribed: false };
@@ -943,7 +974,10 @@ function readAnswer(content: unknown, run: Pick<Run, 'match' | 'reads'>): Answer
   const schema = ownProperty(content[mediaType], 'schema');
   const needsSchema = isJsonMediaType(mediaType) || ANY_OR_XML.test(mediaType);
   const isStream = Object.values(content).some((media) => ownProperty(media, 'itemSchema') !== undefined);
-  return { isEmpty: false, isDescribed: !needsSchema || isStream || !isOpen(schema, false, run), schema };
+  // The tool shows the description of the response where its schema has none
+  const description = ownProperty(schema, 'description') || responseDescription(response);
+  const isAnything = schema !== undefined && takesAnything({ description }, run.match);
+  return { isEmpty: false, isDescribed: !needsSchema || isStream || isAnything || !isOpen(schema, false, run), schema };
 }
 
 /** What the tool shows of each response, by its status: of several, a client target keeps the schemas in `x-variants` */
@@ -1069,19 +1103,16 @@ function responseIssues({ tool, path, entry }: ToolOperation, inputs: Input[], r
   const isHead = entry.method === 'head';
   const isRead = entry.method === 'get' || entry.method === 'query';
 
-  const answerOf = (response: unknown): Answer =>
-    isReferenceObject(response) ? UNREAD_ANSWER : run.answerOf(ownProperty(response, 'content'));
-
   // The answer to a HEAD request has no body, nor has a 204, a 205 or a redirect. In Swagger 2.0 one without a schema has none, but a read that returns nothing is an omission
   const isEmpty = ([key, response]: [string, unknown]): boolean =>
     isHead ||
     /^(?:20[45]|3)/.test(key) ||
-    answerOf(response).isEmpty ||
+    run.answerOf(response).isEmpty ||
     (run.isSwagger2 && !isRead && ownProperty(response, 'content') === undefined);
 
   const shown = shownResponses(tool.outputSchema);
   const isShown = ([key, response]: [string, unknown]): boolean => {
-    const { isDescribed, schema } = answerOf(response);
+    const { isDescribed, schema } = run.answerOf(response);
     if (!isDescribed) return false;
     // Unless a depth cut left nothing of its schema. The tool gives `default` as 0
     const left = shown.get(readStatusKey(key) ?? 0);
@@ -1100,7 +1131,7 @@ function responseIssues({ tool, path, entry }: ToolOperation, inputs: Input[], r
   if (errors.length === 0) {
     const message = 'No error response is declared: the agent cannot know how a call fails.';
     issues.push(issue('missing-error-response', 10, message));
-  } else if (!isHead && !errors.some((error) => answerOf(error[1]).isEmpty || isShown(error))) {
+  } else if (!isHead && !errors.some((error) => run.answerOf(error[1]).isEmpty || isShown(error))) {
     const message = `The error responses (${keysOf(errors)}) do not say what they return.`;
     issues.push(issue('missing-error-schema', 5, message));
   }
@@ -1110,7 +1141,7 @@ function responseIssues({ tool, path, entry }: ToolOperation, inputs: Input[], r
     // As for `lint()`, a redirect returns none: a 300 lists where else to go
     const lists = successes
       .filter((success) => !redirects.includes(success))
-      .map(([, response]) => run.endlessList(answerOf(response).schema));
+      .map(([, response]) => run.endlessList(run.answerOf(response).schema));
     // `/subscription` with `{ plan, invoices }` returns one thing: the call is for a list that stands alone, or that the path names
     const list = lists.find((one) => one !== undefined && (one.stem === undefined || stems.includes(one.stem)));
     if (list !== undefined && !limitsList(inputs, run)) {
@@ -1263,7 +1294,11 @@ export function scoreOperations(
     closesObjects,
     sameDescription,
     reads,
-    answerOf: once((content) => readAnswer(content, { reads, ...names })),
+    leadsBack: once((body) => {
+      const properties = propertiesOf(body, reads);
+      return once((name) => (properties.get(name) ?? []).some((property) => leadsBack(property, name, reads)));
+    }),
+    answerOf: once((response) => readAnswer(response, { reads, ...names })),
     endlessList: once((schema) => endlessList(schema, { reads, ...names })),
     isOpenInTool: once((schema) => isOpen(schema, closesObjects, { reads })),
     placeOf: once(readPlace),
