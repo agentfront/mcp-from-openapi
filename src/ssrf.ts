@@ -48,6 +48,7 @@
  */
 
 import type { RefResolutionOptions } from './types';
+import { shownUrl } from './base-uri';
 import { SsrfError } from './errors';
 
 /** The subset of {@link RefResolutionOptions} relevant to address blocking. */
@@ -375,31 +376,40 @@ export async function assertUrlSafe(
   ssrf: ResolvedSsrfOptions,
   lookup: SsrfHostLookup = defaultLookup,
 ): Promise<ResolvedAddress[]> {
+  const shown = shownUrl(url);
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    throw new SsrfError(`Invalid spec URL: ${url}`, { url, reason: 'invalid-url' });
+    throw new SsrfError(`Invalid spec URL: ${shown}`, { url: shown, reason: 'invalid-url' });
   }
 
   const protocol = parsed.protocol.replace(/:$/, '');
   if (protocol !== 'http' && protocol !== 'https') {
-    throw new SsrfError(`Protocol "${protocol}" is not allowed for network spec loading (only http/https)`, {
-      url,
+    // Without a scheme, `user:password@host/x` has its user name where the protocol stands
+    const name = shown.startsWith('***') ? '***' : protocol;
+    throw new SsrfError(`Protocol "${name}" is not allowed for network spec loading (only http/https)`, {
+      url: shown,
       reason: 'protocol',
     });
   }
 
   const hostname = parsed.hostname;
   if (ssrf.allowedHosts.length > 0 && !allowListIncludes(ssrf.allowedHosts, hostname)) {
-    throw new SsrfError(`Host "${hostname}" is not in the allowed-hosts list`, { url, reason: 'host-not-allowed' });
+    throw new SsrfError(`Host "${hostname}" is not in the allowed-hosts list`, {
+      url: shown,
+      reason: 'host-not-allowed',
+    });
   }
 
   if (blockListIncludes(ssrf.blockedHosts, hostname)) {
-    throw new SsrfError(`Host "${hostname}" is blocked`, { url, reason: 'host-blocked' });
+    throw new SsrfError(`Host "${hostname}" is blocked`, { url: shown, reason: 'host-blocked' });
   }
   if (!ssrf.allowInternalIPs && isBlockedHostname(hostname, ssrf)) {
-    throw new SsrfError(`Host "${hostname}" maps to a blocked internal address`, { url, reason: 'internal-address' });
+    throw new SsrfError(`Host "${hostname}" maps to a blocked internal address`, {
+      url: shown,
+      reason: 'internal-address',
+    });
   }
 
   // Literal IPs are already fully decided above, and the socket connects to them directly (no DNS), so there is
@@ -420,22 +430,22 @@ export async function assertUrlSafe(
     }
     const message = error instanceof Error ? error.message : String(error);
     throw new SsrfError(`Host "${hostname}" could not be resolved for SSRF validation: ${message}`, {
-      url,
+      url: shown,
       reason: 'dns-failed',
     });
   }
 
   if (addresses.length === 0) {
-    throw new SsrfError(`Host "${hostname}" did not resolve to any address`, { url, reason: 'dns-failed' });
+    throw new SsrfError(`Host "${hostname}" did not resolve to any address`, { url: shown, reason: 'dns-failed' });
   }
 
   for (const { address } of addresses) {
     if (blockListIncludes(ssrf.blockedHosts, address)) {
-      throw new SsrfError(`Host "${hostname}" resolves to a blocked address`, { url, reason: 'host-blocked' });
+      throw new SsrfError(`Host "${hostname}" resolves to a blocked address`, { url: shown, reason: 'host-blocked' });
     }
     if (!ssrf.allowInternalIPs && isBlockedAddress(address)) {
       throw new SsrfError(`Host "${hostname}" resolves to a blocked internal address`, {
-        url,
+        url: shown,
         reason: 'resolved-address',
       });
     }
@@ -581,7 +591,7 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
           received += chunk.length;
           if (received > limit) {
             request.destroy();
-            reject(new SsrfError(`Response body exceeds ${limit} bytes`, { url, reason: 'too-large' }));
+            reject(new SsrfError(`Response body exceeds ${limit} bytes`, { url: shownUrl(url), reason: 'too-large' }));
             return;
           }
           chunks.push(chunk);
@@ -598,9 +608,9 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
       });
       request.on('upgrade', (_response, socket) => {
         socket.destroy();
-        reject(new Error(`The server at ${url} switched protocols instead of answering the request`));
+        reject(new Error(`The server at ${shownUrl(url)} switched protocols instead of answering the request`));
       });
-      request.on('close', () => reject(new Error(`The connection to ${url} closed before a response`)));
+      request.on('close', () => reject(new Error(`The connection to ${shownUrl(url)} closed before a response`)));
       request.on('error', reject);
       request.end();
     });
@@ -624,7 +634,7 @@ async function selectTransport(opts: SafeFetchOptions, url: string): Promise<Ssr
       return fetchTransport(platformFetch);
     }
     throw new SsrfError('No fetch implementation available to load OpenAPI spec from URL', {
-      url,
+      url: shownUrl(url),
       reason: 'no-transport',
     });
   }
@@ -654,6 +664,15 @@ export interface SafeFetchResult {
    * `url` of its own, so this is the only record of it.
    */
   url: string;
+}
+
+/** The URL a `Location` leads to. The error of a parser holds both URLs, so another one says it of an invalid one. */
+function redirectTarget(location: string, from: string): URL {
+  try {
+    return new URL(location, from);
+  } catch {
+    throw new TypeError('Invalid URL');
+  }
 }
 
 /**
@@ -694,7 +713,7 @@ export async function safeFetchWithFinalUrl(url: string, opts: SafeFetchOptions)
     if (!location) {
       return { response, url: current }; // malformed redirect — let the caller treat it as non-ok
     }
-    const next = new URL(location, current);
+    const next = redirectTarget(location, current);
     // The caller's headers authenticate to the origin it asked for. Like fetch
     // does for Authorization, drop them once a hop leaves that origin (another
     // host, port, or an https→http downgrade), and never restore them later in
@@ -707,7 +726,7 @@ export async function safeFetchWithFinalUrl(url: string, opts: SafeFetchOptions)
   }
 
   throw new SsrfError(`Too many redirects while loading OpenAPI spec (max ${maxRedirects})`, {
-    url,
+    url: shownUrl(url),
     reason: 'too-many-redirects',
   });
 }

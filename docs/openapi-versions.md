@@ -1539,6 +1539,8 @@ A message that quotes `$self`, `LoadOptions.documentUri`, or the `reference` and
 - after a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`, in any letter case) and any slashes or backslashes, **with or without `//`** (`https:user:secret@host/x` is a URL with a user), after another scheme followed by `//`, or after a leading `//`, everything in the authority up to its last `@` is replaced;
 - a path segment that starts with a special scheme and holds an `@` before the next `/`, `\`, `?` or `#` is treated the same way, because a reference such as `https:user:secret@host/x` that is read as a local path becomes `/srv/https:user:secret@host/x`, and the `resolved` text that names that path is redacted too.
 
+The errors of `fromURL` (`LoadError` and `SsrfError`, their message and `context.url`) show the URL by the same rule, and `?...` for its query. So does the error of a bad `LoadOptions.documentUri`. Everything before the last `@` is replaced in a URL that cannot be read, in one without a scheme (`user:secret@host/x`), and in one that has a port and an `@` in its path (`https://user:12/secret@host/x`, but also `http://localhost:4873/pkg@2/x.json`): there it can be a part of a password.
+
 Text a URL parser does not read as user information is left exactly as written, because it is not a credential and the message should name the file: a relative path such as `pet@v2.yaml` or `@scope/pet.yaml`, a name with a scheme-like prefix that is not special (`a:b@c.yaml`), and an opaque URI (`mailto:a@b`). A user name that is part of an ordinary directory name (`./dir/user:secret@x/pet.json`) is also left alone.
 
 ```typescript

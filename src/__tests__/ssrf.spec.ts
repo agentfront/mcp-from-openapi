@@ -379,6 +379,102 @@ describe('ssrf: assertUrlSafe', () => {
   });
 });
 
+describe('ssrf: a URL with a user name and a password, in an error', () => {
+  const refusalOf = (work: Promise<unknown>): Promise<SsrfError> =>
+    work.then(
+      () => Promise.reject(new Error('nothing was refused')),
+      (error: SsrfError) => error,
+    );
+  const checked = (url: string, ssrf: Partial<ResolvedSsrfOptions> = {}, lookup = lookupTo('93.184.216.34')) =>
+    refusalOf(assertUrlSafe(url, { ...OPEN, ...ssrf }, lookup));
+
+  it.each<[string, string, string, Promise<SsrfError>]>([
+    [
+      'host-not-allowed',
+      'h.test',
+      '/x@1.json?...',
+      checked('https://us3r:s3cr3t@h.test/x@1.json?api_key=s3cr3t', { allowedHosts: ['a.test'] }),
+    ],
+    ['host-blocked', 'h.test', '', checked('https://us3r:s3cr3t@h.test', { blockedHosts: ['h.test'] })],
+    ['internal-address', '127.0.0.1', '/x', checked('https://us3r:s3cr3t@127.0.0.1/x')],
+    ['dns-failed', 'h.test', '/x', checked('https://us3r:s3cr3t@h.test/x', {}, lookupTo())],
+    [
+      'dns-failed',
+      'h.test',
+      '/x',
+      checked('https://us3r:s3cr3t@h.test/x', {}, jest.fn().mockRejectedValue(new Error('ENOTFOUND'))),
+    ],
+    ['host-blocked', 'h.test', '/x', checked('https://us3r:s3cr3t@h.test/x', { blockedHosts: ['93.184.216.34'] })],
+    ['resolved-address', 'h.test', '/x', checked('https://us3r:s3cr3t@h.test/x', {}, lookupTo('10.0.0.1'))],
+    [
+      'too-many-redirects',
+      'h.test',
+      '/x',
+      refusalOf(
+        safeFetch('https://us3r:s3cr3t@h.test/x', {
+          ssrf: OPEN,
+          lookup: lookupTo('93.184.216.34'),
+          fetchImpl: jest.fn(async () => mockResponse({ status: 302, location: '/x' })),
+        }),
+      ),
+    ],
+  ])('is shown without them: %s of %s', async (reason, host, rest, refusal) => {
+    const { message, context } = await refusal;
+
+    expect(message).not.toMatch(/us3r|s3cr3t/);
+    expect(context).toEqual({ url: `https://***@${host}${rest}`, reason });
+  });
+
+  it('is shown without them, and without its query, when it is the target of a redirect', async () => {
+    const error = await refusalOf(
+      safeFetch('https://h.test/x', {
+        ssrf: OPEN,
+        lookup: lookupTo('93.184.216.34'),
+        fetchImpl: jest.fn(async () =>
+          mockResponse({ status: 302, location: 'https://us3r:s3cr3t@127.0.0.1/x?signature=s3cr3t' }),
+        ),
+      }),
+    );
+
+    expect(error.message).not.toMatch(/us3r|s3cr3t/);
+    expect(error.context).toEqual({ url: 'https://***@127.0.0.1/x?...', reason: 'internal-address' });
+  });
+
+  it('is shown without them when the body is too large', async () => {
+    const error = await refusalOf(
+      safeFetch(`http://us3r:s3cr3t@127.0.0.1:${serverPort}/x`, {
+        ssrf: { ...OPEN, allowInternalIPs: true },
+        maxResponseBytes: 1,
+      }),
+    );
+
+    expect(error.context).toEqual({ url: `http://***@127.0.0.1:${serverPort}/x`, reason: 'too-large' });
+  });
+
+  it.each([
+    ['https://us3r:s3cr3t@/x?api_key=s3cr3t', 'https://***@/x?...', 'invalid-url'],
+    ['https://us3r:s3cr3t@h.test:99999/x', 'https://***@h.test:99999/x', 'invalid-url'],
+    // A `/` in the password ends the host for a URL parser, and it looks no further
+    ['https://us3r:s3cr3t/s3cr3t@h.test/x', 'https://***@h.test/x', 'invalid-url'],
+    ['https://us3r:s3cr3t@s3cr3t:s3cr3t/s3cr3t@h.test', 'https://***@h.test', 'invalid-url'],
+    ['//us3r:s3cr3t@h.test/x', '//***@h.test/x', 'invalid-url'],
+    ['us3r@corp.test:s3cr3t@h.test/x', '***@h.test/x', 'invalid-url'],
+    // Without a scheme, the user name is read as one
+    ['us3r:s3cr3t@h.test/x', '***@h.test/x', 'protocol'],
+    ['ftp://us3r:s3cr3t@h.test/x', 'ftp://***@h.test/x', 'protocol'],
+    // Nothing to hide
+    ['https://h.test:99999/x', 'https://h.test:99999/x', 'invalid-url'],
+    ['openapi.json', 'openapi.json', 'invalid-url'],
+    ['file:///srv/openapi.json', 'file:///srv/openapi.json', 'protocol'],
+  ])('%s is shown as %s when it is no URL to fetch', async (url, shown, reason) => {
+    const { message, context } = await checked(url);
+
+    expect(message).not.toMatch(/us3r|s3cr3t/);
+    expect(message).toContain(reason === 'invalid-url' ? `Invalid spec URL: ${shown}` : 'Protocol "');
+    expect(context).toEqual({ url: shown, reason });
+  });
+});
+
 describe('ssrf: safeFetchWithFinalUrl', () => {
   it('reports the URL itself when there is no redirect', async () => {
     const fetchImpl = jest.fn(async () => mockResponse({ status: 200, body: '{}' }));

@@ -198,6 +198,43 @@ export function redactUserInfo(text: string): string {
 }
 
 /**
+ * `url` with its query shown as `?...`: a spec URL can carry a token there,
+ * and a relative reference never inherits it. The fragment is kept.
+ */
+export function withoutQuery(url: string): string {
+  return url.replace(/\?[^#]*/s, '?...');
+}
+
+/** A URL that names a port behind its host, also an empty one. */
+const NAMES_A_PORT = /^[\u0000-\u0020]*[a-z][a-z0-9+.-]*:[\\/]*[^\\/?#]*:\d*(?:[\\/?#]|$)/i;
+
+/**
+ * A URL the host gave (the one to load, a redirect of it, `documentUri`) as
+ * an error shows it: `?...` for its query, and `***` for a user name and a
+ * password. Those are what `redactUserInfo` finds, and all before the last
+ * `@` where a parser does not find them:
+ *
+ * - in a text that is no URL (`https://user:pa/ss@host/x`), or one without
+ *   a host (`user:password@host/x`, whose scheme is left out);
+ * - in the path behind a port: `https://user:12/ss@host/x` is a URL of the
+ *   host `user`. So `http://localhost:4873/pkg@2/x.json` is shown without
+ *   its host. Without a port an `@` in a path stays: it is a part of many
+ *   URLs (`https://cdn.example.com/npm/pkg@2/x.json`).
+ */
+export function shownUrl(url: string): string {
+  const text = String(url);
+  const parsed = parseUri(text);
+  const isFile = parsed?.protocol === 'file:';
+  const isRead = isFile || (parsed !== undefined && parsed.host !== '');
+  const shown = isRead ? withoutQuery(redactUserInfo(text)) : redactUserInfo(text);
+  if (isFile || (isRead && !NAMES_A_PORT.test(text.replace(/[\t\n\r]/g, '')))) return shown;
+  const at = shown.lastIndexOf('@');
+  if (at === -1) return withoutQuery(shown);
+  const [start] = /^(?:(?:https?|wss?|ftp|file):)?[\\/]*/i.exec(shown) as RegExpExecArray;
+  return withoutQuery(`${start}***${shown.slice(at)}`);
+}
+
+/**
  * The user information `redactUserInfo` removes from `text`, each stretch as
  * it appears once tabs and line breaks are removed, and as a URL path writes
  * it (`a b` is `a%20b`). A reference resolved into a path no longer has it
@@ -250,7 +287,7 @@ function scanUserInfo(text: string): { flat: string; redacted: string; parts: st
  */
 export function parseDocumentUri(value: unknown): string {
   const problem = (what: string): LoadError => {
-    const shown = typeof value === 'string' ? redactUserInfo(value) : value;
+    const shown = typeof value === 'string' ? shownUrl(value) : value;
     return new LoadError(`LoadOptions.documentUri ${what}, found ${describeValue(shown, 256)}`, {
       documentUri: typeof shown === 'string' ? describeValue(shown, 256) : shown,
     });

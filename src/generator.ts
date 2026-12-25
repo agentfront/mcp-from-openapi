@@ -153,6 +153,8 @@ import {
   resolveDocumentBase,
   resolveSecuritySchemeUri,
   retrievalUriOf,
+  shownUrl,
+  withoutQuery,
   type DocumentBase,
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
@@ -525,14 +527,6 @@ function parseUrl(url: string): URL | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * `url` with its query shown as `?...`: a spec URL can carry a token there,
- * and a relative reference never inherits it. The fragment is kept.
- */
-function withoutQuery(url: string): string {
-  return url.replace(/\?[^#]*/s, '?...');
 }
 
 /** The URL a document's own `$id` names, as `$RefParser` scopes it: absolute, or resolved against `base` */
@@ -1536,7 +1530,7 @@ export class OpenAPIToolGenerator {
 
       if (!response.ok) {
         throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${response.status} ${response.statusText}`, {
-          url,
+          url: shownUrl(url),
           status: response.status,
         });
       }
@@ -1557,7 +1551,7 @@ export class OpenAPIToolGenerator {
         throw error;
       }
       throw new LoadError(`Failed to load OpenAPI spec from URL: ${parserMessage(error)}`, {
-        url,
+        url: shownUrl(url),
         originalError: error,
       });
     }
