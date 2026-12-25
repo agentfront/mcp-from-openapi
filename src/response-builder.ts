@@ -22,8 +22,9 @@ import { isSpecObject, ownProperty } from 'openapi-spec';
  * where `description` is optional) its `summary`. `description` is returned
  * as the document holds it whenever it is present, as before.
  */
-function responseDescription(response: ResponseObject): unknown {
-  if (response.description !== undefined) return response.description;
+export function responseDescription(response: unknown): unknown {
+  const description = ownProperty(response, 'description');
+  if (description !== undefined) return description;
   const summary = ownProperty(response, 'summary');
   return typeof summary === 'string' ? summary : undefined;
 }

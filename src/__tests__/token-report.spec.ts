@@ -2,7 +2,7 @@
  * Tests for token estimation and tool-set budget reports
  */
 
-import { estimateToolTokens, analyzeToolSet } from '../token-report';
+import { analyzeToolSet, estimateJsonTokens, estimateToolTokens } from '../token-report';
 import { OpenAPIToolGenerator } from '../generator';
 import type { McpOpenAPITool } from '../types';
 
@@ -17,6 +17,40 @@ const makeTool = (name: string, extras: Partial<McpOpenAPITool> = {}): McpOpenAP
   ...extras,
 });
 
+describe('estimateJsonTokens', () => {
+  it.each([
+    ['', 'a', 0, -0, 1.5, 1e21, true, null],
+    [[], {}, [[], {}], [1, 'b', null]],
+    [{ a: 1 }, { a: undefined }, { a: undefined, b: { c: ['x', { d: false }] } }],
+  ])('counts what JSON.stringify writes, to the character', (...values) => {
+    // Padded, as four lengths in a row have the same estimate
+    for (const value of values) {
+      for (const padding of ['', '.', '..', '...']) {
+        expect([value, estimateJsonTokens([padding, value])]).toEqual([value, Math.ceil(JSON.stringify([padding, value]).length / 4)]);
+      }
+    }
+  });
+
+  it('counts a text by its length, without its escapes', () => {
+    expect(estimateJsonTokens('\n'.repeat(98))).toBe(25);
+  });
+
+  it('counts a part as often as it is there, and refuses one that holds itself', () => {
+    const part = { type: 'string' };
+    expect(estimateJsonTokens([part, part, { part }])).toBe(Math.ceil(JSON.stringify([part, part, { part }]).length / 4));
+
+    const node: Record<string, unknown> = { part };
+    node['next'] = [part, { node }];
+    expect(() => estimateJsonTokens({ node })).toThrow(new TypeError('A value that holds itself cannot be written as JSON'));
+  });
+
+  it('counts a value nested 100,000 levels deep', () => {
+    let value: unknown = 'the end';
+    for (let i = 0; i < 100_000; i++) value = [value];
+    expect(estimateJsonTokens(value)).toBe(Math.ceil((200_000 + 9) / 4));
+  });
+});
+
 describe('estimateToolTokens', () => {
   it('estimates ceil(chars / 4) of the advertised definition', () => {
     const tool = makeTool('t');
@@ -27,6 +61,33 @@ describe('estimateToolTokens', () => {
     };
 
     expect(estimateToolTokens(tool)).toBe(Math.ceil(JSON.stringify(advertised).length / 4));
+  });
+
+  it('counts a tool too long to write as one string by its parts', () => {
+    const tool = makeTool('t');
+    const tokens = estimateToolTokens(tool);
+    // As it does past 512 MB, for one long text that hundreds of properties share
+    const stringify = jest.spyOn(JSON, 'stringify').mockImplementation(() => {
+      throw new RangeError('Invalid string length');
+    });
+    try {
+      expect(estimateToolTokens(tool)).toBe(tokens);
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
+  it('does not take another failure for a long string', () => {
+    const cyclic: any = { type: 'object' };
+    cyclic.properties = { self: cyclic };
+    expect(() => estimateToolTokens(makeTool('t', { inputSchema: cyclic }))).toThrow(TypeError);
+
+    // One that holds itself so far down that JSON.stringify runs out of stack before it sees that
+    let deep = cyclic.properties;
+    for (let i = 0; i < 100_000; i++) deep = deep.self = { self: undefined };
+    deep.self = cyclic;
+    expect(() => JSON.stringify(cyclic)).toThrow(RangeError);
+    expect(() => estimateToolTokens(makeTool('t', { inputSchema: cyclic }))).toThrow(TypeError);
   });
 
   it('includes title, annotations, and outputSchema when present', () => {

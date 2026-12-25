@@ -5642,6 +5642,33 @@ describe('Shared $ref expansion stays bounded (issue #48)', () => {
     }
   });
 
+  it('prints nothing of a document that a terminal or a log obeys, and no more than its start', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const deep = JSON.parse('['.repeat(1100) + ']'.repeat(1100));
+      const keyword = `x-\n::error::forged\u001b[2K\u202e${'a'.repeat(100_000)}`;
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.0.0',
+        info: { title: 'x', version: '1' },
+        paths: {
+          '/item': {
+            get: { parameters: [{ name: 'q', in: 'query', schema: { type: 'string', [keyword]: deep } }], responses: { 200: { description: 'ok' } } },
+          },
+        },
+      });
+
+      expect(await generator.generateTools()).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const [label, reason] = warnSpy.mock.calls[0] as string[];
+      expect(label).toBe('Failed to generate tool for GET /item:');
+      expect(reason).toMatch(/^The `x-\\u000a::error::forged\\u001b\[2K\\u202ea+\.\.\.$/);
+      expect(reason.length).toBeLessThan(2100);
+      expect(generator.getDiagnostics().at(-1)?.message).toBe(`GET /item makes no tool: ${reason}`);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('honors a custom maxSchemaNodes, with Infinity disabling the budget', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON(specWithChain(3));
 

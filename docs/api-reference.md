@@ -35,6 +35,7 @@ async generateTool(path: string, method: string, options?: GenerateOptions): Pro
 getDocument(): OpenAPIDocument
 async validate(): Promise<ValidationResult>
 async lint(): Promise<LintResult>
+async score(options?: GenerateOptions): Promise<ScoreReport>
 getDiagnostics(): SpecDiagnostic[]
 getSpecVersion(): SpecVersionInfo
 ```
@@ -61,7 +62,9 @@ interface SpecDiagnostic {
 
 **`lint()`** lints the overlay-patched, dereferenced document for agent-readiness (see [Curation](./curation.md#lint)); validation never gates it. A Swagger 2.0 document is converted first and its OpenAPI 3.0 form is linted, so the findings are those of its tools; loaded with `dereference: false` it throws the `ParseError` of `DEREFERENCE_REQUIRED`.
 
-**`getDocument()`** returns the generator's own document (not a copy): as loaded after overlays, dereferenced once generation, `lint()` or `validate()` (for a document that references other documents) has run, and, for a Swagger 2.0 document, the OpenAPI 3.0.3 conversion once generation or `lint()` has run. See [The three states of `getDocument()`](./openapi-versions.md#the-three-states-of-getdocument).
+**`score(options)`** rates how well an agent can use the tools `generateTools(options)` makes, from 0 to 100, with what each issue costs and how to fix it (see [Score](./score.md)). Validation never gates it: an invalid document is scored too, with at most 50, and an operation that makes no tool counts as 0. It records the diagnostics `generateTools(options)` records, and throws what `lint()` throws and the `SchemaError` of `maxTotalSchemaNodes`.
+
+**`getDocument()`** returns the generator's own document (not a copy): as loaded after overlays, dereferenced once generation, `lint()`, `score()` or `validate()` (for a document that references other documents) has run, and, for a Swagger 2.0 document, the OpenAPI 3.0.3 conversion once generation, `lint()` or `score()` has run. See [The three states of `getDocument()`](./openapi-versions.md#the-three-states-of-getdocument).
 
 ---
 
@@ -361,6 +364,40 @@ Agent-readiness lint with severity-ranked findings and fix hints; `generator.lin
 lintDocument(document: object): LintResult
 ```
 
+### SCORE_WEIGHTS / SCORE_RUBRIC_VERSION
+
+The points of each category of [`generator.score()`](./score.md) (`{ discovery: 30, inputs: 30, outputs: 25, size: 15 }`) and the version of its rules. Types: `ScoreReport`, `ToolScore`, `ScoreIssue`, `ScoreFix`, `ScoreCategory` (`'discovery' | 'inputs' | 'outputs' | 'size'`), `ScoreGrade` (`'A' | 'B' | 'C' | 'D' | 'F'`).
+
+```typescript
+interface ScoreReport {
+  rubricVersion: number;
+  score: number; // 0 to 100
+  grade: ScoreGrade;
+  valid: boolean; // the document passes validation
+  categories: Record<ScoreCategory, number>; // 0 to 100 each
+  toolCount: number;
+  tokens: number; // of names, descriptions and input schemas
+  outputSchemaTokens: number;
+  issues: ScoreIssue[]; // about the whole document
+  fixes: ScoreFix[]; // { code, tools, gain, hint }, what to fix first
+  tools: ToolScore[]; // one per operation the options select
+}
+
+interface ToolScore {
+  name?: string; // absent when the operation makes no tool
+  title?: string;
+  method?: string; // absent for a path whose $ref was not read
+  path: string;
+  pointer: string; // JSON Pointer of the operation
+  score: number;
+  grade: ScoreGrade;
+  categories: Record<ScoreCategory, number>;
+  tokens: number;
+  outputSchemaTokens: number;
+  issues: ScoreIssue[]; // { code, severity, category, points, message, hint }
+}
+```
+
 ### toSdkTool
 
 Shape a tool for the official MCP SDK's `registerTool(name, config, handler)` — pass the SDK v2 `fromJsonSchema` to wrap schemas; without it, raw JSON Schemas are returned.
@@ -459,7 +496,7 @@ document.servers; // [{ url: 'https://api.example.com/v2' }]
 
 A value that is not an object gives an empty OpenAPI 3.0 document and a `SWAGGER_INVALID_VALUE` warning; a document that does not declare Swagger 2.0 is converted as if it did, with `SWAGGER_VERSION_NOT_2_0`. `options` that is `null`, not an object or holds a value of the wrong kind is read as absent.
 
-Two limits bound what a document can make the conversion create, because a 2.0 `consumes`, `produces` and path-level parameter list is stated once and applies to every operation, so its 3.0 form repeats it per operation: at most `MAX_MEDIA_TYPES_PER_LIST` (32) distinct media types are kept from one `consumes` or `produces` list (`SWAGGER_MEDIA_TYPE_LIMIT`), and at most `MAX_CONVERSION_ENTRIES` (1,000,000) media type, encoding, header and form property entries are created in all. Past the second the result has `tooLarge: true` and the last diagnostic is `SWAGGER_CONVERSION_TOO_LARGE`; the generator's `generateTools()`, `generateTool()` and `lint()` throw a `ParseError` whose `context.code` is `SWAGGER_CONVERSION_TOO_LARGE`. Both constants are exported. See [Limits](./openapi-versions.md#limits).
+Two limits bound what a document can make the conversion create, because a 2.0 `consumes`, `produces` and path-level parameter list is stated once and applies to every operation, so its 3.0 form repeats it per operation: at most `MAX_MEDIA_TYPES_PER_LIST` (32) distinct media types are kept from one `consumes` or `produces` list (`SWAGGER_MEDIA_TYPE_LIMIT`), and at most `MAX_CONVERSION_ENTRIES` (1,000,000) media type, encoding, header and form property entries are created in all. Past the second the result has `tooLarge: true` and the last diagnostic is `SWAGGER_CONVERSION_TOO_LARGE`; the generator's `generateTools()`, `generateTool()`, `lint()` and `score()` throw a `ParseError` whose `context.code` is `SWAGGER_CONVERSION_TOO_LARGE`. Both constants are exported. See [Limits](./openapi-versions.md#limits).
 
 ---
 

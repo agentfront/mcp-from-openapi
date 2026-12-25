@@ -1,7 +1,8 @@
-import type { ParameterObject } from './types';
+import type { OperationObject, ParameterObject } from './types';
 import { isReferenceObject } from './types';
 import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
+import { LONGEST_KEY, once } from './once';
 import { messageText, operationLabel } from './validator';
 import {
   MAX_CONVERSION_ENTRIES,
@@ -14,7 +15,6 @@ import {
   resolveOperationLayout,
   upgradeSwagger2,
   wireMethod,
-  withTextName,
 } from 'openapi-spec';
 
 export type LintSeverity = 'error' | 'warning' | 'info';
@@ -89,8 +89,8 @@ function simplifiedName(name: string): string {
 }
 
 /** Whether a schema is that of a date, also as a member of a composition: OpenAPI 3.1 writes "or null" as an `anyOf` */
-function isDate(schema: unknown): boolean {
-  return composedSchemas([schema]).some(({ format }) => format === 'date' || format === 'date-time');
+function isDate(schema: unknown, reads: Reads): boolean {
+  return composedSchemas([schema], reads).some(({ format }) => format === 'date' || format === 'date-time');
 }
 
 /**
@@ -98,11 +98,14 @@ function isDate(schema: unknown): boolean {
  * list. A `start_at` that is a date is a filter, not the index `startAt` is.
  * Shared with the response hints. Internal.
  */
-export function paginationParameters(queryParameters: Array<{ name: string; schema: unknown }>): string[] {
+export function paginationParameters(
+  queryParameters: Array<{ name: string; schema: unknown }>,
+  reads = UNLIMITED,
+): string[] {
   const known = queryParameters
     .map(({ name, schema }) => ({ name, simplified: simplifiedName(name), schema }))
     .filter(({ simplified }) => PAGING_NAMES.has(simplified) || PAIRED_PAGING_NAMES.has(simplified))
-    .filter(({ simplified, schema }) => simplified !== 'startat' || !isDate(schema));
+    .filter(({ simplified, schema }) => simplified !== 'startat' || !isDate(schema, reads));
   const names = new Set(known.map(({ simplified }) => simplified));
   const paged = names.size > 1 || [...names].some((simplified) => PAGING_NAMES.has(simplified));
   return paged ? [...new Set(known.map(({ name }) => name))] : [];
@@ -117,104 +120,164 @@ const WIDE_SCHEMA_THRESHOLD = 30;
 interface SchemaShape {
   depth: number;
   widestObject: number;
+  /** Whether it has an `example` or `examples`, at any depth */
+  hasExample: boolean;
+  /** Whether it leads to a schema that holds itself */
+  isCyclic: boolean;
+}
+
+/** The most entries a `Map` can hold */
+const MAX_MAP_SIZE = 2 ** 24;
+
+const NO_SHAPE: SchemaShape = { depth: 0, widestObject: 0, hasExample: false, isCyclic: false };
+const A_CYCLE: SchemaShape = { ...NO_SHAPE, isCyclic: true };
+
+/** The shape of schemas side by side: the larger of each */
+function largerShape(a: SchemaShape, b: SchemaShape): SchemaShape {
+  return {
+    depth: Math.max(a.depth, b.depth),
+    widestObject: Math.max(a.widestObject, b.widestObject),
+    hasExample: a.hasExample || b.hasExample,
+    isCyclic: a.isCyclic || b.isCyclic,
+  };
 }
 
 /**
  * The child schemas the lint walks visit, in order: property VALUES (a
  * property merely NAMED 'example' is not one), single or tuple schemas, and
- * composition members. Holes are skipped, as with `forEach`.
+ * composition members. Holes are skipped, as with `forEach`. Each list is
+ * counted before it is kept, as many schemas can hold the same endless one.
  */
-function schemaChildren(record: Record<string, unknown>): unknown[] {
+function schemaChildren(record: Record<string, unknown>, reads: Reads): unknown[] {
   const children: unknown[] = [];
+  const add = (list: unknown[]): void => {
+    reads.left -= list.length;
+    if (reads.left >= 0) list.forEach((child) => children.push(child));
+  };
   const properties = record['properties'];
-  if (properties && typeof properties === 'object') {
-    for (const child of Object.values(properties)) children.push(child);
-  }
+  if (properties && typeof properties === 'object') add(Object.values(properties));
   for (const key of ['items', 'additionalProperties', 'not', 'contentSchema']) {
     const value = record[key];
-    if (value && typeof value === 'object' && !Array.isArray(value)) children.push(value);
-    if (Array.isArray(value)) value.forEach((item) => children.push(item));
+    if (value && typeof value === 'object') add(Array.isArray(value) ? value : [value]);
   }
   for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
     const value = record[key];
-    if (Array.isArray(value)) value.forEach((member) => children.push(member));
+    if (Array.isArray(value)) add(value);
   }
   return children;
 }
 
-/** A schema being measured: its own counts, then each child's merged in as it finishes. */
-interface MeasureFrame {
-  node: object;
+/** Whether a schema or a media type has an example of its own */
+const showsExample = (record: Record<string, unknown>): boolean =>
+  record['example'] !== undefined || record['examples'] !== undefined;
+
+/** A schema being measured, or measured: its shape starts with what it says itself, then takes in each child as it finishes */
+interface MeasuredSchema extends SchemaShape {
   children: unknown[];
+  /** The child to measure next */
   next: number;
-  childDepth: number;
-  widestObject: number;
+  /** The last walk that entered it, and whether that walk is done with it */
+  walk: object;
+  isMeasured: boolean;
 }
 
 /**
- * Measure a schema's nesting depth and widest object — cycle-safe AND
- * shared-node-correct: dereferenced documents reuse ONE object per component,
- * so repeat visits return the memoized shape instead of zeros (only a true
- * cycle — an in-progress ancestor — measures as empty). Walks with an explicit
- * stack, depth-first, so a schema of any depth can be measured (issue #50).
+ * Measure a schema's nesting depth and widest object, and look for an example
+ * in it — cycle-safe AND shared-node-correct: dereferenced documents reuse ONE
+ * object per component, so repeat visits return the memoized shape instead of
+ * zeros (only a true cycle — an in-progress ancestor — measures as empty).
+ * Walks with an explicit stack, depth-first, so a schema of any depth can be
+ * measured (issue #50).
+ *
+ * `known` keeps what was read for the other schemas of a document, which can
+ * wrap the same huge one in every operation. A schema that leads to a cycle is
+ * measured again by each walk, without reading it again: its depth depends on
+ * where the walk enters the cycle, the rest of its shape does not.
  */
-function measureSchema(root: unknown): SchemaShape {
-  const seen = new Map<unknown, SchemaShape | null>();
-  const frames: MeasureFrame[] = [];
-  // A node's shape when known right away, else `undefined` with a frame pushed
+function measureSchema(root: unknown, known: Map<object, MeasuredSchema>, reads: Reads): SchemaShape {
+  const walk = {};
+  // What `known` has no room for
+  const others = new Map<object, MeasuredSchema>();
+  const open: MeasuredSchema[] = [];
+  // A node's shape when known right away, else `undefined` with the schema in `open`
   const enter = (node: unknown): SchemaShape | undefined => {
-    if (node === null || typeof node !== 'object') {
-      return { depth: 0, widestObject: 0 };
+    if (node === null || typeof node !== 'object') return NO_SHAPE;
+    let schema = known.get(node) ?? others.get(node);
+    if (schema === undefined) {
+      const record = node as Record<string, unknown>;
+      const properties = record['properties'];
+      schema = {
+        depth: 0,
+        widestObject: properties && typeof properties === 'object' ? Object.keys(properties).length : 0,
+        hasExample: showsExample(record),
+        isCyclic: false,
+        children: schemaChildren(record, reads),
+        next: 0,
+        walk,
+        isMeasured: false,
+      };
+      (known.size === MAX_MAP_SIZE ? others : known).set(node, schema);
+    } else {
+      if (schema.isMeasured && (schema.walk === walk || !schema.isCyclic)) return schema;
+      // Still being measured: a real cycle
+      if (schema.walk === walk) return A_CYCLE;
+      reads.left -= schema.children.length;
+      schema.depth = 0;
+      schema.next = 0;
+      schema.walk = walk;
+      schema.isMeasured = false;
     }
-    if (seen.has(node)) {
-      // null marks an in-progress ancestor (a real cycle); a value is a memo hit
-      return seen.get(node) ?? { depth: 0, widestObject: 0 };
-    }
-    seen.set(node, null);
-    const record = node as Record<string, unknown>;
-    const properties = record['properties'];
-    frames.push({
-      node,
-      children: schemaChildren(record),
-      next: 0,
-      childDepth: 0,
-      widestObject: properties && typeof properties === 'object' ? Object.keys(properties).length : 0,
-    });
+    open.push(schema);
     return undefined;
   };
 
+  if (--reads.left < 0) return NO_SHAPE;
   let shape = enter(root);
-  while (frames.length > 0) {
-    const frame = frames[frames.length - 1];
-    if (shape) {
-      // The child before `next` is measured
-      frame.childDepth = Math.max(frame.childDepth, shape.depth);
-      frame.widestObject = Math.max(frame.widestObject, shape.widestObject);
-    }
-    if (frame.next < frame.children.length) {
-      shape = enter(frame.children[frame.next++]);
+  while (open.length > 0 && reads.left >= 0) {
+    const schema = open[open.length - 1];
+    // The child before `next` is measured
+    if (shape) Object.assign(schema, largerShape(schema, shape));
+    if (schema.next < schema.children.length) {
+      shape = enter(schema.children[schema.next++]);
       continue;
     }
-    frames.pop();
-    shape = { depth: frame.childDepth + 1, widestObject: frame.widestObject };
-    seen.set(frame.node, shape);
+    open.pop();
+    schema.depth++;
+    schema.isMeasured = true;
+    shape = schema;
   }
-  return shape!;
+  // None when the limit ended the walk. A copy, as another walk can measure the schema again.
+  return largerShape(shape ?? NO_SHAPE, NO_SHAPE);
 }
 
 type SchemaRecord = Record<string, unknown>;
 
+/** How many schemas, properties and parameters may still be read. Below 0 reading ends, and what was found means nothing. Internal. */
+export interface Reads {
+  left: number;
+}
+
+export const UNLIMITED: Reads = { left: Infinity };
+
+/** Whether a schema has an `example` or `examples`, at any depth. Shared with the score. Internal. */
+export const hasExample = (schema: unknown): boolean => measureSchema(schema, new Map(), UNLIMITED).hasExample;
+
 /** `schemas` and the members of their `allOf`, `anyOf` and `oneOf`, at any depth: all that describes one value */
-function composedSchemas(schemas: unknown[]): SchemaRecord[] {
+function composedSchemas(schemas: unknown[], reads = UNLIMITED): SchemaRecord[] {
   const composed = new Set<SchemaRecord>();
   const pending = [...schemas];
-  while (pending.length > 0) {
+  reads.left -= schemas.length;
+  while (pending.length > 0 && reads.left >= 0) {
     const schema = pending.pop();
     if (!isSpecObject(schema) || composed.has(schema)) continue;
     composed.add(schema);
+    // A list of types is read too, and can be endless
+    if (Array.isArray(schema['type'])) reads.left -= schema['type'].length;
     for (const key of ['allOf', 'anyOf', 'oneOf']) {
       const members = schema[key];
-      if (Array.isArray(members)) members.forEach((member) => pending.push(member));
+      if (!Array.isArray(members)) continue;
+      reads.left -= members.length;
+      if (reads.left >= 0) members.forEach((member) => pending.push(member));
     }
   }
   return [...composed];
@@ -235,9 +298,12 @@ function isUnboundedArray(schemas: SchemaRecord[]): boolean {
  * still a `$ref` (`lintDocument` can get a document as written) count as
  * objects: what a document gives a name to mostly is one.
  */
-function isUnboundedArrayOfObjects(schemas: SchemaRecord[]): boolean {
+function isUnboundedArrayOfObjects(schemas: SchemaRecord[], reads: Reads): boolean {
   if (!isUnboundedArray(schemas)) return false;
-  const items = composedSchemas(schemas.map((schema) => schema['items']));
+  const items = composedSchemas(
+    schemas.map((schema) => schema['items']),
+    reads,
+  );
   return hasType(items, 'object') || items.some((item) => isSpecObject(item['properties']) || isReferenceObject(item));
 }
 
@@ -249,17 +315,20 @@ const NOT_THE_DATA = new Set(['errors', 'messages', 'included']);
  * `maxItems`, or a page of one. A page is an object without an `id` in which
  * exactly one property is an array of objects without `maxItems`. An object
  * with an `id`, or with several such lists, is one thing with its parts: a pet
- * with its tags has nothing to page.
+ * with its tags has nothing to page. Shared with the score, which reads all
+ * responses of a document within one limit. Internal.
  */
-function returnsList(response: unknown): boolean {
-  const schemas = composedSchemas([response]);
+export function returnsList(response: unknown, reads = UNLIMITED): boolean {
+  const schemas = composedSchemas([response], reads);
   if (isUnboundedArray(schemas)) return true;
 
   // By name, as several members of a composition can describe one property
   const properties = new Map<string, unknown[]>();
   for (const { properties: described } of schemas) {
-    if (!isSpecObject(described)) continue;
-    for (const [name, property] of Object.entries(described)) {
+    if (!isSpecObject(described) || reads.left < 0) continue;
+    const entries = Object.entries(described);
+    reads.left -= entries.length;
+    for (const [name, property] of entries) {
       const known = properties.get(name);
       if (known) known.push(property);
       else properties.set(name, [property]);
@@ -267,46 +336,17 @@ function returnsList(response: unknown): boolean {
   }
   if (properties.has('id')) return false;
   const lists = [...properties].filter(
-    ([name, property]) => !NOT_THE_DATA.has(name) && isUnboundedArrayOfObjects(composedSchemas(property)),
+    ([name, property]) => !NOT_THE_DATA.has(name) && isUnboundedArrayOfObjects(composedSchemas(property, reads), reads),
   );
   return lists.length === 1;
-}
-
-/** Does a schema tree carry an `example`/`examples` keyword anywhere? Cycle-safe, any depth. */
-function schemaHasExample(root: unknown): boolean {
-  const seen = new Set<unknown>();
-  const pending: unknown[] = [root];
-  while (pending.length > 0) {
-    const node = pending.pop();
-    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
-    seen.add(node);
-    const record = node as Record<string, unknown>;
-    if (record['example'] !== undefined || record['examples'] !== undefined) return true;
-    // Reversed, so children are searched in order
-    const children = schemaChildren(record);
-    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
-  }
-  return false;
-}
-
-/** Does any media type in the map carry an example (media- or schema-level)? */
-function hasAnyExample(content: Record<string, unknown> | undefined): boolean {
-  /* c8 ignore next -- defensive: the only caller guards with `bodyContent &&` */
-  if (!content) return false;
-  return Object.values(content).some((media) => {
-    if (!media || typeof media !== 'object') return false;
-    const record = media as Record<string, unknown>;
-    if (record['example'] !== undefined || record['examples'] !== undefined) return true;
-    return schemaHasExample(record['schema']);
-  });
 }
 
 /** What lint reads from the parameters that apply to an operation, for the path item list it was merged with */
 interface ParameterSummary {
   /** The path item's `parameters` value */
   pathLevel: unknown;
-  /** The names of the parameters without a description */
-  undescribed: string[];
+  /** The names of the parameters without a description, as a message lists them */
+  undescribed: string;
   /** Whether a query parameter names pagination */
   paginated: boolean;
 }
@@ -314,29 +354,72 @@ interface ParameterSummary {
 /** At most this many names are listed in a message */
 const LISTED_NAMES = 10;
 
-/** `names` for a message, at most `LISTED_NAMES` of them: `a, b, c and 7 more` */
-function listNames(names: string[]): string {
+/** `names` for a message, at most `LISTED_NAMES` of them, each cut to `maxLength`: `a, b, c and 7 more`. Internal. */
+export function listNames(names: string[], maxLength?: number): string {
   const listed = names
     .slice(0, LISTED_NAMES)
-    .map((name) => messageText(name))
+    // Cut again once it is escaped, which can make it six times as long
+    .map((name) => messageText(messageText(name, maxLength), maxLength))
     .join(', ');
   return names.length > LISTED_NAMES ? `${listed} and ${names.length - LISTED_NAMES} more` : listed;
 }
 
+/** Reading a parameter takes about as long as this many schemas, and a letter of its name, which is read to its end */
+const PARAMETER_READS = 5;
+const LETTER_READS = 0.2;
+
 /**
- * The Parameter Objects of a `parameters` value. A document being linted may
- * be imperfect, so anything that is not an array of objects is skipped, as is
- * each entry that is not an object, is a Reference Object or has no name. A
- * number or boolean name is read as its text, as generation reads it.
+ * What lint reads of the Parameter Objects of a `parameters` value. A document
+ * being linted may be imperfect, so anything that is not an array of objects
+ * is skipped, as is each entry that is not an object, is a Reference Object or
+ * has no name. A number or boolean name is read as its text, as generation
+ * reads it. All entries are counted first, as skipping one takes time too.
  */
-function readParameters(value: unknown): ParameterObject[] {
-  return Array.isArray(value)
-    ? value
-        .filter((param): param is ParameterObject => isSpecObject(param) && !isReferenceObject(param))
-        .filter((param) => readParameterName(param.name).kind !== 'invalid')
-        .map((param) => withTextName(param) as ParameterObject)
-    : [];
+function readParameters(value: unknown, reads: Reads): ParameterObject[] {
+  const list = Array.isArray(value) ? value : [];
+  reads.left -= PARAMETER_READS * list.length;
+  if (reads.left < 0) return [];
+  return list.filter(isSpecObject).flatMap((param) => {
+    const name = readParameterName(param['name']);
+    if (isReferenceObject(param) || name.kind === 'invalid') return [];
+    const { in: location, description, schema } = param;
+    reads.left -= LETTER_READS * (name.name.length + (textOf(location)?.length ?? 0));
+    return [{ name: name.name, in: location, description, schema } as ParameterObject];
+  });
 }
+
+/** A map of the document. Any other value has no entries: a text would give its letters. */
+const mapOf = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+
+/** The media types of a `content` map: what is none in it is skipped */
+const mediaTypes = (content: unknown): SchemaRecord[] => Object.values(mapOf(content)).filter(isSpecObject);
+
+/**
+ * What the document says an operation does, or `undefined` when a text is too
+ * long to read for each of the operations that can share it: one that long
+ * says something, whatever it starts with.
+ */
+function proseOf({ summary, description }: OperationObject): string | undefined {
+  const texts = [textOf(summary) ?? '', textOf(description) ?? ''];
+  return texts.some((text) => text.length > LONGEST_KEY) ? undefined : texts.join(' ').trim();
+}
+
+/**
+ * How often a schema, a property or a parameter is read in a document, and how
+ * much more often for each of its operations. The largest real API we tried
+ * needs 5% of that, and one that wraps one of 158 resources, which all lead to
+ * one another, in each operation 68%. Reading large schemas again for each of
+ * many operations can take minutes, even in a small document.
+ */
+const READS = 20_000_000;
+const READS_PER_OPERATION = 100;
+
+/**
+ * What each further path or method of an operation counts as: little is read
+ * again, but it can have findings of its own, and they take memory
+ */
+const REPEATED_OPERATION_READS = 200;
 
 /**
  * Lint an OpenAPI document for agent-readiness: the spec-quality gaps that
@@ -360,6 +443,12 @@ function readParameters(value: unknown): ParameterObject[] {
  * `swagger-conversion-too-large` error about the whole document (path `''`),
  * so it never reads as a clean document (`generator.lint()` throws the
  * `ParseError` generation throws instead).
+ *
+ * What operations share is read once, or, where that is not possible, up to a
+ * limit no real API we know reaches (`READS`). Past it, one `unread-schemas`
+ * warning (path `''`) says how many operations are linted without their
+ * parameters and schemas, and which is the first. Additional operations that
+ * an earlier path has too are then only counted.
  */
 export function lintDocument(document: object): LintResult {
   if (isSwagger2(document)) {
@@ -369,35 +458,54 @@ export function lintDocument(document: object): LintResult {
   }
   const findings: LintFinding[] = [];
   const operationIds = new Map<string, string[]>();
-  // What paths sharing a path item (a `$ref`) share is measured once: its operations' parameters, and schemas
-  const oncePerSchema = <T>(read: (schema: unknown) => T): ((schema: unknown) => T) => {
-    const known = new WeakMap<object, T>();
-    return (schema) => {
-      if (schema === null || typeof schema !== 'object') return read(schema);
-      const result = known.get(schema) ?? read(schema);
-      known.set(schema, result);
-      return result;
+  const reads: Reads = { left: READS };
+  let operations = 0;
+  // Those with their parameters and schemas read, and the first without
+  let read = 0;
+  let firstUnread = '';
+
+  // What operations share (a path item, a response, a schema) is read once
+  const shapes = new Map<object, MeasuredSchema>();
+  const measure = once((schema: unknown) => measureSchema(schema, shapes, reads));
+  const isList = once((schema: unknown) => returnsList(schema, reads));
+  const shapeOf = once((content: unknown) =>
+    mediaTypes(content)
+      .map((media) => largerShape(measure(media['schema']), { ...NO_SHAPE, hasExample: showsExample(media) }))
+      .reduce(largerShape, NO_SHAPE),
+  );
+  const holdsList = once((content: unknown) => mediaTypes(content).some((media) => isList(media['schema'])));
+  const readResponses = once((value: unknown) => {
+    const responses = mapOf(value);
+    // Read as generation reads them: `2XX`, or a code from 200 to 299
+    const successCodes = Object.keys(responses).filter((key) => isSuccessStatus(readStatusKey(key)));
+    const contentsOf = (codes: string[]): unknown[] =>
+      codes
+        .map((code) => responses[code])
+        .filter((response): response is SchemaRecord => isSpecObject(response) && !isReferenceObject(response))
+        .map((response) => response['content']);
+    return {
+      describesSuccess: successCodes.length > 0 || Boolean(responses['default']),
+      shape: contentsOf([...successCodes, 'default']).map(shapeOf).reduce(largerShape, NO_SHAPE),
+      // Beside a described success, `default` is the errors
+      isList: contentsOf(successCodes.length > 0 ? successCodes : ['default']).some(holdsList),
     };
-  };
-  const measure = oncePerSchema(measureSchema);
-  const isList = oncePerSchema(returnsList);
+  });
   const parameterSummaries = new WeakMap<object, ParameterSummary>();
   const summarizeParameters = (operation: object, pathLevel: unknown): ParameterSummary => {
     const known = parameterSummaries.get(operation);
     if (known !== undefined && known.pathLevel === pathLevel) return known;
+    const [onPath, own] = [pathLevel, ownProperty(operation, 'parameters')].map((list) => readParameters(list, reads));
+    if (reads.left < 0) return { pathLevel, undescribed: '', paginated: false };
     // The parameters that apply, merged exactly as generation merges them (an operation parameter
     // overrides the path-level one with the same name and location)
-    const parameters = readParameters(
-      analyzeParameters(readParameters(pathLevel), readParameters(ownProperty(operation, 'parameters'))).effective.map(
-        (slot) => slot.parameter,
-      ),
-    );
+    const parameters = analyzeParameters(onPath, own).effective.map((slot) => slot.parameter as ParameterObject);
     const summary: ParameterSummary = {
       pathLevel,
-      undescribed: parameters.filter((param) => !param.description).map((param) => param.name),
+      undescribed: listNames(parameters.filter((param) => !param.description).map((param) => param.name)),
       paginated:
         paginationParameters(
           parameters.filter((param) => param.in === 'query').map(({ name, schema }) => ({ name, schema })),
+          reads,
         ).length > 0,
     };
     parameterSummaries.set(operation, summary);
@@ -405,20 +513,48 @@ export function lintDocument(document: object): LintResult {
   };
 
   const layout = resolveOperationLayout(detectSpecVersion(document));
+  const fixedMethods = { ...layout, additionalOperations: false };
+  // Paths can share a map of additional operations of any size, so each is listed once
+  const additionalOperations = once((map: unknown) => listOperations({ additionalOperations: map }, { layout }).operations);
+  // The operations, and the lists of additional ones, of the paths so far
+  const seen = new WeakSet<object>();
   const paths = ownProperty(document, 'paths');
   for (const [pathStr, pathItem] of Object.entries(isSpecObject(paths) ? paths : {}).sort(([a], [b]) =>
     a < b ? -1 : 1,
   )) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;
+    // Escaped once for all its operations, and cut again in their labels
+    const pathText = messageText(pathStr);
 
     // Path-item-level parameters apply to every operation (the generator
     // merges them the same way) — lint must see them too.
     const pathLevelParameters = ownProperty(pathItem, 'parameters');
 
-    for (const { method, operation } of listOperations(pathItem, { layout }).operations) {
+    const fixed = listOperations(pathItem, { layout: fixedMethods }).operations;
+    const additional = additionalOperations(ownProperty(pathItem, 'additionalOperations'));
+    operations += fixed.length + additional.length;
+    // Past the limit, additional operations an earlier path has too are only counted
+    const linted = reads.left < 0 && seen.has(additional) ? fixed : [...fixed, ...additional];
+    seen.add(additional);
+
+    for (const { method, operation } of linted) {
       const wire = wireMethod(method);
       // Bounded and escaped, as every finding quotes the document's text
-      const label = operationLabel(method, pathStr);
+      const label = operationLabel(method, pathText);
+
+      // Read first, as what was found means nothing once the limit is reached
+      if (seen.has(operation)) reads.left -= REPEATED_OPERATION_READS + LETTER_READS * method.length;
+      else if (reads.left >= 0) reads.left += READS_PER_OPERATION;
+      seen.add(operation);
+      const parameters = summarizeParameters(operation, pathLevelParameters);
+      const responses = readResponses(operation.responses);
+      const body = operation.requestBody;
+      const bodyContent = body && !isReferenceObject(body) ? body.content : undefined;
+      const bodyShape = shapeOf(bodyContent);
+      const { depth, widestObject } = largerShape(responses.shape, bodyShape);
+      const isRead = reads.left >= 0;
+      if (isRead) read++;
+      else firstUnread ||= label;
 
       // operationId presence + duplicates
       const operationId = typeof operation.operationId === 'string' ? operation.operationId : '';
@@ -431,9 +567,11 @@ export function lintDocument(document: object): LintResult {
           hint: 'Add a short, action-oriented operationId (it becomes the tool name).',
         });
       } else {
-        const existing = operationIds.get(operationId) ?? [];
-        existing.push(label);
-        operationIds.set(operationId, existing);
+        if (operationId.length <= LONGEST_KEY) {
+          const existing = operationIds.get(operationId) ?? [];
+          existing.push(label);
+          operationIds.set(operationId, existing);
+        }
         if (operationId.length > 64) {
           findings.push({
             severity: 'info',
@@ -446,8 +584,8 @@ export function lintDocument(document: object): LintResult {
       }
 
       // description quality
-      const prose = `${textOf(operation.summary) ?? ''} ${textOf(operation.description) ?? ''}`.trim();
-      if (prose.length === 0) {
+      const prose = proseOf(operation);
+      if (prose === '') {
         findings.push({
           severity: 'warning',
           code: 'missing-description',
@@ -455,7 +593,7 @@ export function lintDocument(document: object): LintResult {
           path: label,
           hint: 'Describe WHEN to use this operation and what it returns (or patch it in with an overlay).',
         });
-      } else if (prose.length < 20) {
+      } else if (prose !== undefined && prose.length < 20) {
         findings.push({
           severity: 'info',
           code: 'vague-description',
@@ -466,22 +604,18 @@ export function lintDocument(document: object): LintResult {
       }
 
       // parameter descriptions
-      const parameters = summarizeParameters(operation, pathLevelParameters);
-      if (parameters.undescribed.length > 0) {
+      if (isRead && parameters.undescribed) {
         findings.push({
           severity: 'info',
           code: 'missing-parameter-description',
-          message: `Parameter(s) without description: ${listNames(parameters.undescribed)}.`,
+          message: `Parameter(s) without description: ${parameters.undescribed}.`,
           path: label,
           hint: 'Describe each parameter — models mis-fill undocumented arguments.',
         });
       }
 
       // success response presence + list-endpoint pagination
-      const responses = (operation.responses ?? {}) as Record<string, unknown>;
-      // Read as generation reads them: `2XX`, or a code from 200 to 299
-      const successCodes = Object.keys(responses).filter((key) => isSuccessStatus(readStatusKey(key)));
-      if (successCodes.length === 0 && !responses['default']) {
+      if (!responses.describesSuccess) {
         findings.push({
           severity: 'warning',
           code: 'missing-success-response',
@@ -491,27 +625,10 @@ export function lintDocument(document: object): LintResult {
         });
       }
 
-      let responseShape: SchemaShape = { depth: 0, widestObject: 0 };
-      let listReturned = false;
-      for (const code of [...successCodes, 'default']) {
-        const response = responses[code];
-        if (!response || typeof response !== 'object' || isReferenceObject(response)) continue;
-        const content = (response as Record<string, unknown>)['content'] as Record<string, unknown> | undefined;
-        if (!content) continue;
-        for (const media of Object.values(content)) {
-          const schema = media && typeof media === 'object' ? (media as Record<string, unknown>)['schema'] : undefined;
-          const shape = measure(schema);
-          responseShape = {
-            depth: Math.max(responseShape.depth, shape.depth),
-            widestObject: Math.max(responseShape.widestObject, shape.widestObject),
-          };
-          // Beside a described success, `default` is the errors
-          if (code !== 'default' || successCodes.length === 0) listReturned ||= isList(schema);
-        }
-      }
+      if (!isRead) continue;
 
       // GET and QUERY are the safe reads
-      if ((method === 'get' || method === 'query') && listReturned) {
+      if ((method === 'get' || method === 'query') && responses.isList) {
         if (!parameters.paginated) {
           findings.push({
             severity: 'warning',
@@ -524,42 +641,27 @@ export function lintDocument(document: object): LintResult {
       }
 
       // schema size (request + response)
-      const body = operation.requestBody;
-      const bodyContent =
-        body && !isReferenceObject(body) ? (body.content as Record<string, unknown> | undefined) : undefined;
-      let requestShape: SchemaShape = { depth: 0, widestObject: 0 };
-      for (const media of Object.values(bodyContent ?? {})) {
-        const schema = media && typeof media === 'object' ? (media as Record<string, unknown>)['schema'] : undefined;
-        const shape = measure(schema);
-        requestShape = {
-          depth: Math.max(requestShape.depth, shape.depth),
-          widestObject: Math.max(requestShape.widestObject, shape.widestObject),
-        };
-      }
-
-      const maxDepth = Math.max(requestShape.depth, responseShape.depth);
-      if (maxDepth > DEEP_SCHEMA_THRESHOLD) {
+      if (depth > DEEP_SCHEMA_THRESHOLD) {
         findings.push({
           severity: 'warning',
           code: 'deep-schema',
-          message: `Schema nesting reaches depth ${maxDepth} (threshold ${DEEP_SCHEMA_THRESHOLD}) — deep schemas cost tokens and reduce accuracy.`,
+          message: `Schema nesting reaches depth ${depth} (threshold ${DEEP_SCHEMA_THRESHOLD}) — deep schemas cost tokens and reduce accuracy.`,
           path: label,
           hint: 'Flatten the schema, or bound generation with maxSchemaDepth.',
         });
       }
-      const maxWidth = Math.max(requestShape.widestObject, responseShape.widestObject);
-      if (maxWidth > WIDE_SCHEMA_THRESHOLD) {
+      if (widestObject > WIDE_SCHEMA_THRESHOLD) {
         findings.push({
           severity: 'info',
           code: 'wide-schema',
-          message: `An object schema declares ${maxWidth} properties (threshold ${WIDE_SCHEMA_THRESHOLD}).`,
+          message: `An object schema declares ${widestObject} properties (threshold ${WIDE_SCHEMA_THRESHOLD}).`,
           path: label,
           hint: 'Split the payload, or bound generation with maxProperties.',
         });
       }
 
       // request-body examples
-      if (bodyContent && !hasAnyExample(bodyContent)) {
+      if (bodyContent && !bodyShape.hasExample) {
         findings.push({
           severity: 'info',
           code: 'missing-request-example',
@@ -569,6 +671,18 @@ export function lintDocument(document: object): LintResult {
         });
       }
     }
+  }
+
+  if (read < operations) {
+    findings.push({
+      severity: 'warning',
+      code: 'unread-schemas',
+      message:
+        `The parameters and schemas of ${operations - read} of ${operations} operations were not checked, ` +
+        `as reading them all could take minutes. The first is ${firstUnread} (paths are read in alphabetical order).`,
+      path: '',
+      hint: 'Make large schemas and parameter lists smaller, above all those many operations use, or lint the document in parts.',
+    });
   }
 
   for (const [operationId, labels] of operationIds) {
