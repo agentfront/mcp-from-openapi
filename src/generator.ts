@@ -3800,8 +3800,8 @@ export class OpenAPIToolGenerator {
 
     // The servers of the operation, else of its path item, else of the document: the first list holding a server
     const servers = [operation.servers, pathItemServers, document.servers]
-      .map((list) => (Array.isArray(list) ? list.filter(isSpecObject) : []))
-      .find((list) => list.length > 0);
+      .find((list): list is unknown[] => Array.isArray(list) && list.some(isSpecObject))
+      ?.filter(isSpecObject);
     // A request may have a query in the host's URL, and none in a document's
     const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {

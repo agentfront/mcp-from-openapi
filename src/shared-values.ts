@@ -38,7 +38,8 @@ const OPERATION: Reading = {
   operationId: 'all',
   tags: 'all',
   externalDocs: 'all',
-  'x-mcp': 'all',
+  'x-speakeasy-mcp': { name: 'all' },
+  'x-mcp': { name: 'all', meta: 'all', icons: 'all' },
   'x-frontmcp': 'all',
   parameters: PARAMETERS,
   requestBody: { content: CONTENT },
@@ -46,9 +47,12 @@ const OPERATION: Reading = {
   servers: SERVERS,
   security: SECURITY,
 };
-/** What validation reads once, and generation for each operation */
+/** What validation reads of a path item once, and generation for each operation */
 const PATH_ITEM: Reading = { parameters: PARAMETERS, servers: SERVERS };
-const DOCUMENT: Reading = { servers: SERVERS, security: SECURITY };
+/** The lists generation takes from the path item or the document for each operation without its own */
+const ITS_PARAMETERS: Reading = { parameters: PARAMETERS };
+const ITS_SERVERS: Reading = { servers: SERVERS };
+const ITS_SECURITY: Reading = { security: SECURITY };
 
 /**
  * Refuses a document whose operations share more than `MAX_REPEATED_VALUES`
@@ -90,21 +94,29 @@ export function assertBoundedOperations(
   };
 
   const seen = new Set<object>();
-  /** Everything a copy of `value` holds. An object that an earlier copy holds too, at any depth, is copied again */
+  /**
+   * Everything a copy of `value` holds. An object that an earlier copy holds
+   * too, at any depth, is copied again; one inside itself is left out.
+   */
   const sizeOfAll = (value: object): number => {
+    // The objects around the one being read; each is on the stack a second time, below what it holds
+    const around = new Set<object>();
     const objects = [value];
     let size = 0;
     let again = 0;
-    for (const object of objects) {
+    for (let object = objects.pop(); object !== undefined; object = objects.pop()) {
+      if (around.delete(object)) continue;
+      around.add(object);
+      objects.push(object);
       let values = 0;
       for (const entry of Object.values(object)) {
         values += typeof entry === 'string' && Array.isArray(object) ? textSize(entry) : 1;
-        if (typeof entry === 'object' && entry !== null) objects.push(entry);
+        if (typeof entry === 'object' && entry !== null && !around.has(entry)) objects.push(entry);
       }
       size += values;
       if (seen.has(object)) again += values;
       seen.add(object);
-      // A tool copies no more: past that it fails, and not the run
+      // A tool copies no more, unless the caller raises `maxSchemaNodes` for it: past that it fails, and not the run
       if (size > DEFAULT_MAX_SCHEMA_NODES) break;
     }
     repeat(again);
@@ -127,6 +139,15 @@ export function assertBoundedOperations(
     });
   };
 
+  const withServers = new Map<unknown, boolean>();
+  /** Whether `owner` has a server of its own: the lists after the first that has one are not read */
+  const hasServer = (owner: object): boolean => {
+    const servers = ownProperty(owner, 'servers');
+    let has = withServers.get(servers);
+    if (has === undefined) withServers.set(servers, (has = Array.isArray(servers) && servers.some(isSpecObject)));
+    return has;
+  };
+
   for (const [path, pathItem] of Object.entries(document.paths ?? {})) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;
     const { operations } = listOperations(pathItem, { layout });
@@ -134,7 +155,12 @@ export function assertBoundedOperations(
       let size = generating ? 0 : sizeOf(pathItem, PATH_ITEM);
       for (const { operation } of operations) {
         size += TOOL + sizeOf(operation, MEMBERS) + sizeOf(operation, OPERATION);
-        if (generating) size += sizeOf(pathItem, PATH_ITEM) + sizeOf(document, DOCUMENT);
+        if (!generating) continue;
+        size += sizeOf(pathItem, ITS_PARAMETERS);
+        if (!Array.isArray(ownProperty(operation, 'security'))) size += sizeOf(document, ITS_SECURITY);
+        if (hasServer(operation)) continue;
+        size += sizeOf(pathItem, ITS_SERVERS);
+        if (!hasServer(pathItem)) size += sizeOf(document, ITS_SERVERS);
       }
       return size;
     });

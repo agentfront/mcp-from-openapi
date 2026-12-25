@@ -55,6 +55,9 @@ describe('assertBoundedOperations', () => {
     ['a tag that is a map', { tags: [many] }],
     ['its documentation', { externalDocs: many }],
     ['what it says for tools', { 'x-mcp': { meta: many } }],
+    ['the icons of its tool', { 'x-mcp': { icons: list(1000, () => ({})) } }],
+    ['the name of its tool', { 'x-mcp': { name: long } }],
+    ['the name Speakeasy gives its tool', { 'x-speakeasy-mcp': { name: long } }],
     ['what it says for FrontMCP', { 'x-frontmcp': { meta: { deeper: [many] } } }],
     ['its parameters', { parameters: list(1000, () => ({})) }],
     ['the name of a parameter', parameter({ name: long })],
@@ -91,6 +94,10 @@ describe('assertBoundedOperations', () => {
     ['the schema and examples of a request body', body({ schema: many, itemSchema: many, examples: many })],
     ['the headers and links of a response', response({ headers: many, links: many, 'x-more': many })],
     ['callbacks and other extensions', { callbacks: many, 'x-speakeasy-mcp': many, 'x-more': many }],
+    [
+      'what no tool takes from an extension',
+      { 'x-mcp': { ...many, annotations: many, title: long, description: long } },
+    ],
     ['its texts', { summary: long, description: long }],
   ])('does not count what is read once, or has a limit of its own: %s', (_label, operation) => {
     expect(() => check(sharedBy(10_000, { get: operation, 'x-more': many, summary: long }))).not.toThrow();
@@ -125,15 +132,27 @@ describe('assertBoundedOperations', () => {
   it('counts what one tool may copy at most, however much its values expand to', () => {
     let value: unknown = 1;
     for (let level = 0; level < 40; level++) value = { left: value, right: value };
-    const cycle: Values = {};
-    cycle.self = [cycle];
-    for (const endless of [value, cycle]) {
-      expect(() => check(inMeta(10, endless))).not.toThrow();
-      expect(() => check(inMeta(30, endless))).toThrow(ParseError);
-    }
+    expect(() => check(inMeta(10, value))).not.toThrow();
+    expect(() => check(inMeta(30, value))).toThrow(ParseError);
   });
 
-  const additional = (count: number) => ({ additionalOperations: map(count, () => ({ responses }), 'M') });
+  it('leaves out a value inside itself, as a copy does, and counts one that stands beside itself', () => {
+    const small: Values = {};
+    small.self = [small];
+    expect(() => check(inMeta(6000, small))).not.toThrow();
+
+    const root: Values = {};
+    const branch = { ...map(299, () => 1), up: root, down: [root] };
+    // 607 values: 3 of its own, and twice the 301 of the branch and the 1 of the list in it
+    Object.assign(root, { left: branch, right: branch, self: root });
+    // The first use repeats the branch alone: 302 + 823 x 607 is under the limit, one use more is not
+    expect(() => check(inMeta(1 + 823, root))).not.toThrow();
+    expect(() => check(inMeta(1 + 824, root))).toThrow(ParseError);
+  });
+
+  const additional = (count: number, more: Values = {}) => ({
+    additionalOperations: map(count, () => ({ responses, ...more }), 'M'),
+  });
   const entries = list(1000, () => ({}));
 
   it.each<[string, (operations: number) => Values]>([
@@ -145,6 +164,35 @@ describe('assertBoundedOperations', () => {
     expect(() => check(more(600))).toThrow(ParseError);
     expect(() => check(more(400))).not.toThrow();
     expect(() => check(more(600), false)).not.toThrow();
+  });
+
+  it.each<[string, Values, Values]>([
+    ['the security of the document', { security: entries }, { security: [] }],
+    ['the servers of the document', { servers: entries }, { servers: [{}] }],
+    ['the servers of the document, after a list without one', { servers: entries }, { servers: ['no server', {}] }],
+  ])('does not count %s for an operation that has its own', (_label, more, own) => {
+    expect(() => check({ ...more, paths: { '/a': additional(600, own) } })).not.toThrow();
+    expect(() => check({ ...more, paths: { '/a': additional(600) } })).toThrow(ParseError);
+  });
+
+  it.each<[string, Values, Values]>([
+    ['a `security` that is no list', { security: entries }, { security: 'none' }],
+    ['an empty list of servers', { servers: entries }, { servers: [] }],
+    ['a list of servers without one', { servers: entries }, { servers: ['no server'] }],
+  ])('counts what the document has for an operation with %s', (_label, more, own) => {
+    expect(() => check({ ...more, paths: { '/a': additional(600, own) } })).toThrow(ParseError);
+  });
+
+  it('counts the servers of the operation, else of its path item, else of the document', () => {
+    const servers = [{}];
+    const inPathItem = (more: Values, own?: Values) => ({
+      ...more,
+      paths: { '/a': { servers: entries, ...additional(600, own) } },
+    });
+    expect(() => check(inPathItem({}))).toThrow(ParseError);
+    expect(() => check(inPathItem({ servers: entries }, { servers }))).not.toThrow();
+    expect(() => check({ servers: entries, paths: { '/a': { servers, ...additional(600) } } })).not.toThrow();
+    expect(() => check({ servers: entries, paths: { '/a': { servers: [], ...additional(600) } } })).toThrow(ParseError);
   });
 
   it('counts the lists of a path item that many paths have for validation too', () => {
