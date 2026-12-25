@@ -1227,7 +1227,7 @@ After:
 What to check:
 
 - **Code that called `validate()` to check a document without side effects** (before accepting it, say) now reads whatever the document references. Call it only where generation would be acceptable, or load with `dereference: false`, which validates without reading.
-- **It does not throw for an unreadable reference**, so a caller that used `try/catch` around `validate()` to catch a failure should read `result.errors` for `UNREADABLE_REFERENCE`. The one thing that still throws is a document that cannot be copied at all (a YAML alias that makes it contain itself, with a reference to read): the same `ParseError` generation throws.
+- **It does not throw for an unreadable reference**, so a caller that used `try/catch` around `validate()` to catch a failure should read `result.errors` for `UNREADABLE_REFERENCE`. Two documents still throw the `ParseError` generation throws: one that cannot be copied at all (a YAML alias that makes it contain itself, with a reference to read), and one whose operations [share too much](./error-handling.md#parseerror).
 - **The work is shared.** The dereference happens once per generator: `generateTools()` after `validate()` reuses it, the other way round too, and concurrent calls share one set of fetches. After a failure the next call tries again. `getDocument()` returns the dereferenced document after `validate()`, also for a document whose only external-looking references name its own URI (they are made local and read nothing). `validate()` still adds nothing to `getDiagnostics()`.
 
 ### `$self` and schemes named by URI are read

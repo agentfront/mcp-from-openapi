@@ -159,6 +159,7 @@ import {
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
+import { assertBoundedOperations } from './shared-values';
 import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
@@ -1676,6 +1677,12 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
+  /** `document`, or a `ParseError` when its operations share so much that reading it for each one could take minutes */
+  private bounded(document: OpenAPIDocument, generating: boolean): OpenAPIDocument {
+    assertBoundedOperations(document, this.operationLayout, this.readReference, generating);
+    return document;
+  }
+
   /**
    * `DEREFERENCE_REQUIRED`: a Swagger 2.0 document loaded with
    * `dereference: false`, which the converter cannot read. The one error of
@@ -1718,8 +1725,9 @@ export class OpenAPIToolGenerator {
    * `Failed to dereference OpenAPI document:` prefix), bounded and escaped,
    * and `path` the JSON Pointer of the `$ref` when it is in this document.
    * Only a document JSON cannot copy (a YAML alias that makes it contain
-   * itself, or nesting deeper than JSON supports) with such a reference still
-   * throws the `ParseError`, as generation does.
+   * itself, or nesting deeper than JSON supports) with such a reference, and
+   * a document whose operations share more than 500,000 values, still throw
+   * the `ParseError`, as generation does.
    *
    * With `dereference: false` the document is validated as loaded, after
    * overlays, without reading anything, as generation validates it then.
@@ -1737,7 +1745,7 @@ export class OpenAPIToolGenerator {
     if (this.swagger && !this.options.dereference) {
       return { valid: false, errors: [this.dereferenceRequired()] };
     }
-    if (!this.options.dereference) return validator.validate(this.loadedDocument());
+    if (!this.options.dereference) return validator.validate(this.bounded(this.loadedDocument(), false));
     const references =
       this.dereferencedDocument === undefined ? OpenAPIToolGenerator.referencesIn(this.document) : 'none';
     if (references === 'external') {
@@ -1759,7 +1767,7 @@ export class OpenAPIToolGenerator {
       }
     }
     const loaded = references === 'local' ? this.withLocalReferencesRead() : this.document;
-    return validator.validate(this.dereferencedDocument ?? loaded);
+    return validator.validate(this.bounded(this.dereferencedDocument ?? loaded, false));
   }
 
   /**
@@ -2369,7 +2377,9 @@ export class OpenAPIToolGenerator {
     if (this.upgradedDocument !== undefined) return;
     if (this.upgradeError !== undefined) throw this.upgradeError;
     const retrievalUri = this.documentBase?.retrievalUri;
-    const result = upgradeSwagger2(this.dereferencedDocument, { documentUri: retrievalUri });
+    // Each path gets a path item of its own, also where many name one
+    const document = this.bounded(this.declaredDocument(), false);
+    const result = upgradeSwagger2(document, { documentUri: retrievalUri });
     for (const diagnostic of result.diagnostics) this.addDiagnostic(diagnostic);
     if (result.tooLarge) {
       // Abandoned at MAX_CONVERSION_ENTRIES: the document cannot be read, now or on a later call
@@ -2394,7 +2404,7 @@ export class OpenAPIToolGenerator {
    * in its declared version, never its OpenAPI 3.0 conversion.
    */
   private validateOnce(): Promise<ValidationResult> {
-    this.validation ??= new Validator().validate(this.declaredDocument()).then((result) => {
+    this.validation ??= new Validator().validate(this.bounded(this.declaredDocument(), false)).then((result) => {
       for (const warning of result.warnings ?? []) this.addDiagnostic(fromValidationWarning(warning));
       for (const info of validationInfos(result)) this.addDiagnostic(info);
       return result;
@@ -2408,7 +2418,7 @@ export class OpenAPIToolGenerator {
   async generateTools(options: GenerateOptions = {}): Promise<McpOpenAPITool[]> {
     await this.initialize();
 
-    const document = this.getDocument();
+    const document = this.bounded(this.getDocument(), true);
     const tools: McpOpenAPITool[] = [];
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
