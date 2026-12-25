@@ -51,9 +51,11 @@ describe('example: score', () => {
   it('prints nothing of a spec that a terminal or a CI log would obey', () => {
     const folder = mkdtempSync(join(tmpdir(), 'score-example-'));
     try {
-      const evil = '\u001b[2J\u009b2J\n::error::pwned\n';
+      const evil = '\u001b[2J\u009b2J\n::error::pwned\n##[error]pwned##vso[task.complete]';
       const operation = { operationId: evil, summary: evil, parameters: [{ name: evil, in: 'query', schema: {} }], responses: {} };
-      const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 } } } };
+      // The library warns of a tool it cannot make
+      const tooLarge = { ...operation, 'x-mcp': { meta: { list: Array(25001).fill(0) } } };
+      const spec = { openapi: '3.0.3', info: { title: evil, version: '1' }, paths: { [`/${evil}`]: { get: operation, post: { ...operation, servers: 5 }, put: tooLarge } } };
       writeFileSync(join(folder, 'openapi.json'), JSON.stringify(spec));
 
       // The error of one it cannot read quotes it
@@ -62,9 +64,10 @@ describe('example: score', () => {
       const [scored, broken] = ['openapi.json', 'broken.yaml'].map((file) => run(join(folder, file)));
       expect([scored.status, broken.status]).toEqual([0, 2]);
       expect(scored.stdout).toContain('The tools that need it most:');
+      expect(scored.stderr).toMatch(/^Failed to generate tool for PUT /);
       expect(broken.stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
       for (const { stdout, stderr } of [scored, broken]) {
-        expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::/m);
+        expect(stdout + stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|^\s*::|##\w*\[/m);
       }
     } finally {
       rmSync(folder, { recursive: true });

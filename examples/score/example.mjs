@@ -10,6 +10,12 @@
  */
 import { OpenAPIToolGenerator } from 'mcp-from-openapi';
 
+// The library escapes what a terminal obeys. A CI runner also obeys `##[command]` or `##vso[command]`, anywhere in a line
+for (const method of ['log', 'warn', 'error']) {
+  const print = console[method];
+  console[method] = (...texts) => print(...texts.map((text) => String(text).replace(/##(?=\w*\[)/g, '## ')));
+}
+
 const [source, minimum = '0'] = process.argv.slice(2);
 // An empty minimum, from a variable a CI job does not set, must not count as 0
 if (source === undefined || !/^(100|\d{1,2})$/.test(minimum)) {
