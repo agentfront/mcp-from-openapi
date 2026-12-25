@@ -1497,12 +1497,20 @@ describe('lintDocument reads what operations share once', () => {
       expect(path.length).toBe('POST '.length + 1024 + '...'.length);
     });
 
-    it('reads the start of a description', () => {
+    it('reads a description of up to 10,000 characters, however many blanks it starts with', () => {
+      const codes = (summary: string, description = '') =>
+        lint({ '/a': { summary, description, operationId: 'a', responses: { 204: {} } } }).map(({ code }) => code);
+      const blanks = ' '.repeat(9_980);
+      expect(codes(`${blanks}Creates an order for.`)).toEqual([]);
+      expect(codes(blanks, 'Creates an order for a customer.')).toEqual([]);
+      expect(codes(`${blanks}Creates.`)).toEqual(['vague-description']);
+      expect(codes(blanks, blanks)).toEqual(['missing-description']);
+
+      // A longer one says something, and is not read
       const trim = jest.spyOn(String.prototype, 'trim');
       try {
-        const findings = lint({ '/a': { summary: long, description: long, operationId: 'a', responses: { 204: {} } } });
-        expect(findings).toEqual([]);
-        expect(Math.max(...trim.mock.contexts.map((text) => String(text).length))).toBeLessThan(3000);
+        expect([codes(long), codes('', long), codes(' '.repeat(20_000))]).toEqual([[], [], []]);
+        expect(trim.mock.contexts.filter((text) => String(text).length > 10_000)).toEqual([]);
       } finally {
         trim.mockRestore();
       }

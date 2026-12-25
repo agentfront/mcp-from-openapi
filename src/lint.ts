@@ -1,4 +1,4 @@
-import type { ParameterObject } from './types';
+import type { OperationObject, ParameterObject } from './types';
 import { isReferenceObject } from './types';
 import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
@@ -395,8 +395,15 @@ const mapOf = (value: unknown): Record<string, unknown> =>
 /** The media types of a `content` map: what is none in it is skipped */
 const mediaTypes = (content: unknown): SchemaRecord[] => Object.values(mapOf(content)).filter(isSpecObject);
 
-/** The start of a text, which says whether it is blank or short: many operations can share an endless one */
-const startOf = (text: unknown): string => (textOf(text) ?? '').slice(0, 1000);
+/**
+ * What the document says an operation does, or `undefined` when a text is too
+ * long to read for each of the operations that can share it: one that long
+ * says something, whatever it starts with.
+ */
+function proseOf({ summary, description }: OperationObject): string | undefined {
+  const texts = [textOf(summary) ?? '', textOf(description) ?? ''];
+  return texts.some((text) => text.length > LONGEST_KEY) ? undefined : texts.join(' ').trim();
+}
 
 /**
  * How often a schema, a property or a parameter is read in a document, and how
@@ -577,8 +584,8 @@ export function lintDocument(document: object): LintResult {
       }
 
       // description quality
-      const prose = `${startOf(operation.summary)} ${startOf(operation.description)}`.trim();
-      if (prose.length === 0) {
+      const prose = proseOf(operation);
+      if (prose === '') {
         findings.push({
           severity: 'warning',
           code: 'missing-description',
@@ -586,7 +593,7 @@ export function lintDocument(document: object): LintResult {
           path: label,
           hint: 'Describe WHEN to use this operation and what it returns (or patch it in with an overlay).',
         });
-      } else if (prose.length < 20) {
+      } else if (prose !== undefined && prose.length < 20) {
         findings.push({
           severity: 'info',
           code: 'vague-description',
