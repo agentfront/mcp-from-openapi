@@ -282,6 +282,14 @@ describe('what a request cannot say is a warning', () => {
       expect(messages.join()).not.toContain('s3cret');
     });
 
+    it('no server URL where a `baseUrl` is used in its place', async () => {
+      const servers = [{ url: 'https://api.example.test/v1?key=k#top' }];
+      const document = documentWith({ root: { servers }, pathItem: { servers }, operation: { servers } });
+      expect(await found(document, { ...options, baseUrl: 'https://proxy.test/?url=' })).toEqual([]);
+      // An empty one is none
+      expect(await found(document, { ...options, baseUrl: '' })).toHaveLength(3);
+    });
+
     it('a path with a fragment, but not one with a query, which is sent', async () => {
       const get = { operationId: 'p', responses: ok };
       const paths = { '/bucket#acl': { get }, '/feed?format=json': { get: { ...get, operationId: 'q' } } };

@@ -2374,7 +2374,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   /**
    * Validator warning, recorded with `validate: false` too: a server URL has a query or a fragment, which OpenAPI does
    * not allow: the path of an operation is added to the end of the URL, where it would be a part of the query or
-   * fragment. `buildHttpRequest` refuses such a URL (`INVALID_BASE_URL`), and needs a `baseUrl` without one.
+   * fragment. `buildHttpRequest` refuses such a URL (`INVALID_BASE_URL`), and needs a `baseUrl` without one. Not with
+   * `LoadOptions.baseUrl`, as no request uses the document's servers then.
    */
   INVALID_SERVER_URL: 'INVALID_SERVER_URL',
   /**

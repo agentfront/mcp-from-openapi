@@ -180,6 +180,8 @@ interface ValidationContext {
   profile: SpecProfile;
   /** The document is Swagger 2.0, validated with the 2.0 rules. */
   swagger: boolean;
+  /** Requests go to the document's `servers`: Swagger 2.0 has none, and a `LoadOptions.baseUrl` takes their place. */
+  usesServers: boolean;
   /** The operation fields read: the declared version's (`resolveOperationLayout`). */
   layout: OperationLayout;
   /** The map local parameter references point into: `components.parameters` (2.0: `parameters`). */
@@ -512,6 +514,11 @@ export class Validator {
    * factories.
    */
   async validate(document: object): Promise<ValidationResult> {
+    return this.validateFor(document, true);
+  }
+
+  /** `validate`, for requests that go to the document's servers or not */
+  private async validateFor(document: object, usesServers: boolean): Promise<ValidationResult> {
     // Any object is accepted; read it as an OpenAPI document
     const doc = document as OpenAPIDocument;
     const version = detectSpecVersion(document);
@@ -520,6 +527,7 @@ export class Validator {
       version,
       profile: getSpecProfile(version.family) ?? SPEC_PROFILES[LATEST_SPEC_FAMILY],
       swagger,
+      usesServers: usesServers && !swagger,
       layout: resolveOperationLayout(version),
       componentParameters: swagger ? ownProperty(doc, 'parameters') : ownProperty(doc.components, 'parameters'),
       parameterRef: swagger ? /^#\/parameters\/(.+)$/ : /^#\/components\/parameters\/(.+)$/,
@@ -705,7 +713,7 @@ export class Validator {
     const servers = ownProperty(owner, 'servers');
     const listPointer = appendPointer(pointer, 'servers');
     this.validateEntries(servers, listPointer, context, SERVER_FIELD_TYPES, describeServer);
-    if (!context.swagger) context.warnings.push(...serverUrlDiagnostics(servers, listPointer).map(toFinding));
+    if (context.usesServers) context.warnings.push(...serverUrlDiagnostics(servers, listPointer).map(toFinding));
   }
 
   /**

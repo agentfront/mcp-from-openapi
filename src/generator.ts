@@ -327,8 +327,7 @@ function pathKey(path: string): string {
 
 /**
  * Errors thrown for an operation that is skipped on purpose, with a
- * diagnostic already recorded: `generateTools` leaves them out silently
- * instead of warning.
+ * diagnostic already recorded: `generateTools` records no second one.
  */
 const skippedOperations = new WeakSet<object>();
 
@@ -1442,7 +1441,8 @@ export class OpenAPIToolGenerator {
    *      query next to a whole query string that is not form-encoded);
    *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, where
    *      the path of an operation has no place: `buildHttpRequest` refuses
-   *      it, and needs a `baseUrl` without one. `PATH_FRAGMENT_IGNORED`: a
+   *      it, and needs a `baseUrl` without one (none is recorded with
+   *      `LoadOptions.baseUrl`). `PATH_FRAGMENT_IGNORED`: a
    *      path has a fragment, which a request never sends. Both are also
    *      validator warnings;
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
@@ -1692,6 +1692,11 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
+  /** Validates `document`. With `LoadOptions.baseUrl` no request goes to its servers, so their URLs give no warning */
+  private validated(document: OpenAPIDocument): Promise<ValidationResult> {
+    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl);
+  }
+
   /**
    * `DEREFERENCE_REQUIRED`: a Swagger 2.0 document loaded with
    * `dereference: false`, which the converter cannot read. The one error of
@@ -1750,11 +1755,10 @@ export class OpenAPIToolGenerator {
    * Does not add to `getDiagnostics()`.
    */
   async validate(): Promise<ValidationResult> {
-    const validator = new Validator();
     if (this.swagger && !this.options.dereference) {
       return { valid: false, errors: [this.dereferenceRequired()] };
     }
-    if (!this.options.dereference) return validator.validate(this.bounded(this.loadedDocument(), false));
+    if (!this.options.dereference) return this.validated(this.loadedDocument());
     const references =
       this.dereferencedDocument === undefined ? OpenAPIToolGenerator.referencesIn(this.document) : 'none';
     if (references === 'external') {
@@ -1776,7 +1780,7 @@ export class OpenAPIToolGenerator {
       }
     }
     const loaded = references === 'local' ? this.withLocalReferencesRead() : this.document;
-    return validator.validate(this.bounded(this.dereferencedDocument ?? loaded, false));
+    return this.validated(this.dereferencedDocument ?? loaded);
   }
 
   /**
@@ -1828,7 +1832,7 @@ export class OpenAPIToolGenerator {
     // With `validate: false` the warnings stay out of `getDiagnostics()`, as in generation
     const validation = this.options.validate
       ? await this.validateOnce()
-      : await new Validator().validate(this.bounded(this.declaredDocument(), false));
+      : await this.validated(this.declaredDocument());
     return scoreOperations([...this.generateOperations(options)], validation.errors ?? [], options, this.swagger);
   }
 
@@ -2436,7 +2440,7 @@ export class OpenAPIToolGenerator {
    * in its declared version, never its OpenAPI 3.0 conversion.
    */
   private validateOnce(): Promise<ValidationResult> {
-    this.validation ??= new Validator().validate(this.bounded(this.declaredDocument(), false)).then((result) => {
+    this.validation ??= this.validated(this.declaredDocument()).then((result) => {
       for (const warning of result.warnings ?? []) this.addDiagnostic(fromValidationWarning(warning));
       for (const info of validationInfos(result)) this.addDiagnostic(info);
       return result;
@@ -2552,13 +2556,16 @@ export class OpenAPIToolGenerator {
           // It can quote the document: nothing a terminal or a log obeys is printed, and no more than this
           /* c8 ignore next */
           const reason = messageText(error instanceof Error ? error.message : String(error), DEREFERENCE_ERROR_MAX_LENGTH);
+          const label = operationLabel(method, pathStr);
+          // The reason of one skipped on purpose starts with the operation too
+          const said = reason.startsWith(`${label}: `) ? reason.slice(label.length + 2) : reason;
+          console.warn(`Failed to generate tool for ${label}:`, said);
           // One skipped on purpose has its reason in a diagnostic already
           if (!skippedOperations.has(error as object)) {
-            console.warn(`Failed to generate tool for ${operationLabel(method, pathStr)}:`, reason);
             this.addDiagnostic({
               severity: 'warning',
               code: DIAGNOSTIC_CODES.TOOL_GENERATION_FAILED,
-              message: `${operationLabel(method, pathStr)} makes no tool: ${reason}`,
+              message: `${label} makes no tool: ${reason}`,
               path: operationPointer(pathStr, entry),
             });
           }
@@ -2597,6 +2604,7 @@ export class OpenAPIToolGenerator {
 
   /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
   private checkServers(owner: unknown, pointer: string): void {
+    if (this.options.baseUrl) return;
     for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
       this.addDiagnostic(diagnostic);
     }
@@ -2813,7 +2821,7 @@ export class OpenAPIToolGenerator {
 
   /**
    * Records `diagnostic` and returns the `GenerationError` for an operation
-   * skipped on purpose (`generateTools` drops it without warning).
+   * skipped on purpose.
    */
   private skipOperation(diagnostic: SpecDiagnostic, context: Record<string, unknown>): GenerationError {
     this.addDiagnostic(diagnostic);
@@ -3838,7 +3846,8 @@ export class OpenAPIToolGenerator {
       operationId: operation.operationId,
       operationSummary: textOf(operation.summary),
       operationDescription: textOf(operation.description),
-      tags: operation.tags,
+      // `null` (an empty `tags:` in YAML) is no tags
+      tags: operation.tags ?? undefined,
       deprecated: operation.deprecated,
     };
 

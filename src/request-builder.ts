@@ -1743,8 +1743,17 @@ function writeMultipart(parts: MultipartPart[], declared: string): WrittenBody {
   return { body, mediaType, contentType: undefined };
 }
 
-/** Refuse a resolved path that leaves the origin, holds a dot segment, or loses a segment its template has */
-function assertPathNamesTemplateResource(template: string, path: string): void {
+/**
+ * A segment that starts, before any value, with `;` or `.;` (as `%3B` and `%2e` too), or with a parameter of style
+ * matrix. What a server reads of it without its parameters is the template's own, whatever the values are.
+ */
+const STARTS_WITH_PARAMETERS = /^(?:(?:\.|%2e)?(?:;|%3b)|\};)/i;
+
+/**
+ * Refuse a resolved path that leaves the origin, holds a dot segment, or loses a segment its template has. `outline` is
+ * the template with a mark for each value: `*`, or `};` for one of style matrix, which starts with a `;` of its own.
+ */
+function assertPathNamesTemplateResource(template: string, outline: string, path: string): void {
   if (!/^\/(?![/\\])/.test(path)) {
     throw new RequestBuildError(
       `The request path must start with a single '/': ${describeValue(path)}`,
@@ -1760,14 +1769,15 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
       'INVALID_PATH',
     );
   }
-  const templateSegments = template.split('/');
+  // A value holds no `/`, so both have the same segments
+  const outlined = outline.split('/');
   const pathSegments = path.split('/');
   pathSegments.forEach((segment, index) => {
+    if (STARTS_WITH_PARAMETERS.test(outlined[index])) return;
     const lastIndex = pathSegments.length - 1;
-    const emptyAllowed = index === lastIndex && templateSegments[index] === '';
-    // `;id=7` is a matrix parameter; a `;` that starts a value is encoded
-    const empty = segment === '' || /^%3b/i.test(segment);
-    if (isDotSegment(withoutParameters(segment)) || (empty && index > 0 && !emptyAllowed)) {
+    const emptyAllowed = index === 0 || (index === lastIndex && outlined[index] === '');
+    const name = withoutParameters(segment);
+    if (isDotSegment(name) || (name === '' && !emptyAllowed)) {
       throw new RequestBuildError(
         `The request path ${describeValue(path)} has an empty or dot segment where its template ${describeValue(template)} names a resource`,
         { path: describeValue(path), template: describeValue(template) },
@@ -1834,6 +1844,7 @@ export function buildHttpRequest(
 
   const allowPathSlashes = options.allowPathSlashes === true;
   let path = template.path;
+  let outline = template.path;
   // The query the document wrote behind the path, sent as it stands there
   let fixedQuery = template.query;
   const fixed = new Map<string, string>();
@@ -1926,6 +1937,8 @@ export function buildHttpRequest(
             : encodePathText(serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper)), mapper, allowPathSlashes);
         // a function replacement: `$&`, `$1`, ... in a value are literal text
         path = path.replaceAll(`{${mapper.key}}`, () => replacement);
+        // Only style matrix writes a `;`: that of a value is encoded
+        outline = outline.replaceAll(`{${mapper.key}}`, replacement.startsWith(';') ? '};' : '*');
         fixedQuery = fixedQuery.replaceAll(`{${mapper.key}}`, () => replacement);
         break;
       }
@@ -2063,7 +2076,7 @@ export function buildHttpRequest(
       'UNRESOLVED_PATH_PARAMETER',
     );
   }
-  assertPathNamesTemplateResource(template.path, path);
+  assertPathNamesTemplateResource(template.path, outline, path);
 
   if (bodyObject !== undefined) rawBody = bodyObject;
   // A form body's fields: each one's mapper entry (a flattened body) or the

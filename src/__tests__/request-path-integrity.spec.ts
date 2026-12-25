@@ -60,6 +60,63 @@ describe('a path value cannot change which resource a request names', () => {
     expect(buildHttpRequest(tool, { name: ';v=1' }).url).toBe('https://api.example.com/v1/files/;name=%3Bv%3D1');
   });
 
+  it.each<[path: string, sent: string]>([
+    ['/files/;v={id}', '/files/;v=..'],
+    ['/files/%3Bv={id}', '/files/%3Bv=..'],
+    ['/files/%3b{id}/notes', '/files/%3b../notes'],
+    ['/files/.;v={id}', '/files/.;v=..'],
+    ['/files/.%3Bv={id}', '/files/.%3Bv=..'],
+    ['/files/%2e;v={id}', '/files/%2e;v=..'],
+    ['/files/%2E%3b{id}?raw=1', '/files/%2E%3b..?raw=1'],
+  ])('fills %s as it is written: the `;` is of the document, not of a value', (path, sent) => {
+    const tool = toolFor(path, [pathParameter('id')]);
+    expect(buildHttpRequest(tool, { id: '..' }).url).toBe(`https://api.example.com${sent}`);
+    expect(buildHttpRequest(tool, { id: '7' }).url).toBe(`https://api.example.com${sent.replace('..', '7')}`);
+  });
+
+  it.each(['/files/%3B', '/files/;/notes', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
+    'keeps %s, which has no value',
+    (path) => {
+      expect(buildHttpRequest(toolFor(path, []), {}).url).toBe(`https://api.example.com${path}`);
+    },
+  );
+
+  it.each(['/files/..;v={id}', '/files/..%3Bv={id}', '/files/%2e.;v={id}'])(
+    'refuses %s, which leaves the path',
+    (path) => {
+      expect(() => buildHttpRequest(toolFor(path, [pathParameter('id')]), { id: '7' })).toThrow(
+        /has an empty or dot segment/,
+      );
+    },
+  );
+
+  it.each<[path: string, input: Record<string, unknown>, styles?: Record<string, string>]>([
+    ['/files/.{id}', { id: '7' }, { id: 'matrix' }],
+    ['/files/.{id}', { id: ';v=1' }],
+    ['/files/{id}', { id: ';v=1' }, { id: 'label' }],
+    ['/files/{id};v={v}', { id: '.', v: '1' }],
+    ['/files/{id};v={v}', { id: '', v: '1' }],
+    ['/files/{id}%3Bv={v}', { id: '', v: '1' }],
+    ['/files/{id}{v}', { id: '', v: ';1' }],
+    ['/files/{id}{v}', { id: '.', v: ';1' }],
+    ['/files/{id}{v}', { id: '.', v: '.' }],
+    ['/files/{id}{v}', { id: '', v: '1' }, { v: 'matrix' }],
+    ['/files/{id}{v}', { id: '.', v: '1' }, { v: 'matrix' }],
+  ])('refuses %s with %j %j, whose values leave a segment without a name', (path, input, styles = {}) => {
+    const tool = toolFor(
+      path,
+      Object.keys(input).map((key) => pathParameter(key, styles[key])),
+    );
+    expect(() => buildHttpRequest(tool, input)).toThrow(/has an empty or dot segment/);
+  });
+
+  it('reads the segments of the template right, whatever the names of its parameters hold', () => {
+    const tool = toolFor('/{a/b}/;v=1/{id}', [pathParameter('a/b'), pathParameter('id')]);
+    expect(buildHttpRequest(tool, { 'a/b': 'x', id: '7' }).url).toBe('https://api.example.com/x/;v=1/7');
+    expect(() => buildHttpRequest(tool, { 'a/b': 'x', id: '..' })).toThrow(/has an empty or dot segment/);
+    expect(() => buildHttpRequest(tool, { 'a/b': '.', id: '7' })).toThrow(/has an empty or dot segment/);
+  });
+
   it.each(['', []])('refuses a value that removes the segment (%p)', (memberId) => {
     expect(() => buildHttpRequest(memberTool, { projectId: '42', memberId })).toThrow(RequestBuildError);
   });

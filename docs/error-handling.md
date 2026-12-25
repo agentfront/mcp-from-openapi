@@ -225,7 +225,7 @@ try {
 
 ### Non-fatal generation errors
 
-`generateTools()` catches individual operation failures and logs a warning. It will still return tools for operations that succeeded. Use `generateTool()` for strict per-operation error handling:
+`generateTools()` catches individual operation failures and logs a warning (`console.warn`) for each operation that makes no tool. `getDiagnostics()` has the reason too. It will still return tools for operations that succeeded. Use `generateTool()` for strict per-operation error handling:
 
 ```typescript
 try {

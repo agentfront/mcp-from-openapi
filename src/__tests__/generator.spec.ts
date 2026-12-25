@@ -6881,7 +6881,12 @@ describe('OpenAPI 3.2 operations, versions and diagnostics (issue #55)', () => {
         [hostile]: { get: op({ operationId: 'a', parameters: [{ name: 'q', in: 'querystring', content: {} }] }) },
       });
       const generator = await OpenAPIToolGenerator.fromJSON(spec, { validate: false });
+      const warn = silenceWarnings();
       expect(await generator.generateTools()).toEqual([]);
+      const line = warn.mock.calls.map((texts) => texts.join(' ')).join('\n');
+      warn.mockRestore();
+      expect(line.length).toBeLessThan(1300);
+      expect(line).not.toMatch(/[\n\u001b]/);
       const [diagnostic] = generator.getDiagnostics();
       expect(diagnostic.code).toBe('QUERYSTRING_PARAMETER_WITHOUT_CONTENT');
       expect(diagnostic.message.length).toBeLessThan(1300);
@@ -7011,7 +7016,7 @@ describe('OpenAPI 3.2 operations, versions and diagnostics (issue #55)', () => {
     });
 
     it('validates once per generator', async () => {
-      const spy = jest.spyOn(Validator.prototype, 'validate');
+      const spy = jest.spyOn(Validator.prototype as unknown as { validateFor(): Promise<unknown> }, 'validateFor');
       try {
         const generator = await OpenAPIToolGenerator.fromJSON(
           clean('3.0.3', { '/a': { get: op({ operationId: 'a' }), post: op({ operationId: 'b' }) } }),
@@ -7128,12 +7133,17 @@ describe('OpenAPI 3.2 operations, versions and diagnostics (issue #55)', () => {
           ['INVALID_SECURITY_REQUIREMENT', '/paths/~1pets/put/security/2'],
         ],
       ],
-    ])('makes no tool for %s, without a console warning', async (_label, security, findings) => {
+    ])('makes no tool for %s, with one console warning', async (_label, security, findings) => {
       const warn = silenceWarnings();
       try {
         const generator = await OpenAPIToolGenerator.fromJSON(securedSpec(security), { validate: false });
         expect(await names(generator)).toEqual([]);
-        expect(warn).not.toHaveBeenCalled();
+        expect(warn.mock.calls).toEqual([
+          [
+            'Failed to generate tool for PUT /pets:',
+            expect.stringMatching(/^none of its Security Requirements can be satisfied/),
+          ],
+        ]);
         expect(generator.getDiagnostics().map((d) => [d.code, d.path])).toEqual([
           ...findings,
           ['UNSATISFIABLE_SECURITY', '/paths/~1pets/put'],
@@ -7229,7 +7239,9 @@ describe('OpenAPI 3.2 operations, versions and diagnostics (issue #55)', () => {
       try {
         const generator = await OpenAPIToolGenerator.fromJSON(spec, { validate: false });
         expect(await names(generator)).toEqual(['plain']);
-        expect(warn).not.toHaveBeenCalled();
+        expect(warn.mock.calls).toEqual([
+          ['Failed to generate tool for QUERY /search:', expect.stringMatching(/^parameter "filter" has location/)],
+        ]);
         expect(generator.getDiagnostics()).toEqual([
           {
             severity: 'warning',
@@ -10553,11 +10565,13 @@ describe('Swagger 2.0 documents', () => {
         { openapi: '3.2.0', info, components: { securitySchemes: {} }, paths: { '/x': { additionalOperations } } },
         { validate: false },
       );
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
       await generator.generateTools();
       const first = generator.getDiagnostics().at(-1)?.message;
       // Generated again: the findings are made again; the 10,000 remembered are not counted again, the rest are
       await generator.generateTools();
       const second = generator.getDiagnostics().at(-1)?.message;
+      warn.mockRestore();
       expect([first, second].map((message) => /; (\d+) warnings/.exec(message!)?.[1])).toEqual(['21020', '32040']);
     }, 60_000);
   });
@@ -11064,7 +11078,7 @@ describe('parameter names that are not strings', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       expect(await generator.generateTools()).toEqual([]);
-      expect(warn).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       warn.mockRestore();
     }
