@@ -154,11 +154,13 @@ describe('assertBoundedOperations', () => {
     additionalOperations: map(count, () => ({ responses, ...more }), 'M'),
   });
   const entries = list(1000, () => ({}));
+  /** They count as 1,000 values too, where a tool takes them from its path item or the document */
+  const servers = list(5000, () => ({}));
 
   it.each<[string, (operations: number) => Values]>([
-    ['the servers of the document', (count) => ({ servers: entries, paths: { '/a': additional(count) } })],
+    ['the servers of the document', (count) => ({ servers, paths: { '/a': additional(count) } })],
     ['the security of the document', (count) => ({ security: entries, paths: { '/a': additional(count) } })],
-    ['the servers of a path item', (count) => ({ paths: { '/a': { servers: entries, ...additional(count) } } })],
+    ['the servers of a path item', (count) => ({ paths: { '/a': { servers, ...additional(count) } } })],
     ['the parameters of a path item', (count) => ({ paths: { '/a': { parameters: entries, ...additional(count) } } })],
   ])('counts %s for each operation where tools are made: validation reads them once', (_label, more) => {
     expect(() => check(more(600))).toThrow(ParseError);
@@ -166,10 +168,19 @@ describe('assertBoundedOperations', () => {
     expect(() => check(more(600), false)).not.toThrow();
   });
 
+  it('counts servers a fifth, from 101 values on', () => {
+    const at = (length: number, operations: number) =>
+      check({ servers: list(length, () => ({})), paths: { '/a': additional(operations) } });
+    expect(() => at(100, 30_000)).not.toThrow();
+    // 500,000 is 24,752 times a fifth of 101
+    expect(() => at(101, 1 + 24_752)).not.toThrow();
+    expect(() => at(101, 1 + 24_753)).toThrow(ParseError);
+  });
+
   it.each<[string, Values, Values]>([
     ['the security of the document', { security: entries }, { security: [] }],
-    ['the servers of the document', { servers: entries }, { servers: [{}] }],
-    ['the servers of the document, after a list without one', { servers: entries }, { servers: ['no server', {}] }],
+    ['the servers of the document', { servers }, { servers: [{}] }],
+    ['the servers of the document, after a list without one', { servers }, { servers: ['no server', {}] }],
   ])('does not count %s for an operation that has its own', (_label, more, own) => {
     expect(() => check({ ...more, paths: { '/a': additional(600, own) } })).not.toThrow();
     expect(() => check({ ...more, paths: { '/a': additional(600) } })).toThrow(ParseError);
@@ -177,22 +188,22 @@ describe('assertBoundedOperations', () => {
 
   it.each<[string, Values, Values]>([
     ['a `security` that is no list', { security: entries }, { security: 'none' }],
-    ['an empty list of servers', { servers: entries }, { servers: [] }],
-    ['a list of servers without one', { servers: entries }, { servers: ['no server'] }],
+    ['an empty list of servers', { servers }, { servers: [] }],
+    ['a list of servers without one', { servers }, { servers: ['no server'] }],
   ])('counts what the document has for an operation with %s', (_label, more, own) => {
     expect(() => check({ ...more, paths: { '/a': additional(600, own) } })).toThrow(ParseError);
   });
 
   it('counts the servers of the operation, else of its path item, else of the document', () => {
-    const servers = [{}];
-    const inPathItem = (more: Values, own?: Values) => ({
+    const own = { servers: [{}] };
+    const inPathItem = (more: Values, inOperation?: Values) => ({
       ...more,
-      paths: { '/a': { servers: entries, ...additional(600, own) } },
+      paths: { '/a': { servers, ...additional(600, inOperation) } },
     });
     expect(() => check(inPathItem({}))).toThrow(ParseError);
-    expect(() => check(inPathItem({ servers: entries }, { servers }))).not.toThrow();
-    expect(() => check({ servers: entries, paths: { '/a': { servers, ...additional(600) } } })).not.toThrow();
-    expect(() => check({ servers: entries, paths: { '/a': { servers: [], ...additional(600) } } })).toThrow(ParseError);
+    expect(() => check(inPathItem({ servers }, own))).not.toThrow();
+    expect(() => check({ servers, paths: { '/a': { ...own, ...additional(600) } } })).not.toThrow();
+    expect(() => check({ servers, paths: { '/a': { servers: [], ...additional(600) } } })).toThrow(ParseError);
   });
 
   it('counts the lists of a path item that many paths have for validation too', () => {
@@ -271,12 +282,20 @@ describe('a document whose operations share too much', () => {
   });
 
   it('is refused by generateTools() alone when validation reads the shared lists once', async () => {
-    const servers = list(600, (index) => ({ url: `https://shop${index}.example` }));
+    const servers = list(3000, (index) => ({ url: `https://shop${index}.example` }));
     const more = document({ servers, paths: map(1000, () => ({ get: { responses } })) });
     const generator = await OpenAPIToolGenerator.fromJSON(more);
     expect((await generator.validate()).valid).toBe(true);
-    expect((await generator.generateTool('/p1', 'get')).metadata.servers).toHaveLength(600);
+    expect((await generator.generateTool('/p1', 'get')).metadata.servers).toHaveLength(3000);
     expect(await errorOf(generator.generateTools())).toMatchObject(refusal);
+  });
+
+  it('is no document of many regional servers, which each tool copies in no time', async () => {
+    const variables = map(3, () => ({ default: 'eu', enum: ['eu', 'us', 'ap'], description: 'Where it runs.' }), 'v');
+    const servers = list(30, (index) => ({ url: `https://shop${index}.example/{v0}/{v1}/{v2}`, variables }));
+    const more = document({ servers, paths: map(3000, () => ({ get: { responses } })) });
+    const generator = await OpenAPIToolGenerator.fromJSON(more);
+    expect(await generator.generateTools()).toHaveLength(3000);
   });
 
   it('is refused before it is converted from Swagger 2.0, which makes a path item for each path', async () => {

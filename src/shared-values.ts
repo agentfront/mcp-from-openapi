@@ -18,6 +18,9 @@ const SMALL = 100;
 /** Making a tool costs as much as reading this many values */
 const TOOL = 50;
 
+/** Copying the servers a tool takes from its path item or the document costs this much of reading as many other values */
+const OF_SERVERS = 1 / 5;
+
 /** Reading 100 characters of text, each one with its quotes and comma, costs as much as reading a value */
 const textSize = (text: string): number => (text.length + 3) / 100;
 
@@ -70,8 +73,8 @@ export function assertBoundedOperations(
   generating: boolean,
 ): void {
   let repeated = 0;
-  const repeat = (values: number): void => {
-    if (values > SMALL) repeated += values;
+  const repeat = (values: number, cost = 1): void => {
+    if (values > SMALL) repeated += values * cost;
     if (repeated <= MAX_REPEATED_VALUES) return;
     throw new ParseError(
       `The operations of the document share more than ${MAX_REPEATED_VALUES} values, which are read again for each of ` +
@@ -87,7 +90,7 @@ export function assertBoundedOperations(
     let sizes = readings.get(reading);
     if (sizes === undefined) readings.set(reading, (sizes = new Map()));
     const known = sizes.get(object);
-    if (known !== undefined) repeat(known);
+    if (known !== undefined) repeat(known, reading === ITS_SERVERS ? OF_SERVERS : 1);
     const size = known ?? count();
     sizes.set(object, size);
     return size;
