@@ -48,22 +48,33 @@ export interface AnalyzeToolSetOptions {
   perToolWarning?: number;
 }
 
+/** Before an object on the stack of `estimateJsonTokens`: all it holds has been read */
+const END = Symbol('end');
+
 /**
  * `ceil(chars / 4)` of a value as JSON, without what escapes add: under 1%
  * for all tools of a real API. It asks a text for its length and does not read
  * it: one endless text of a document can be in every property of every tool,
- * and takes minutes to read. For a tree of any depth. Internal.
+ * and takes minutes to read. For a tree of any depth; a value that holds
+ * itself is a `TypeError`, as for `JSON.stringify`. Internal.
  */
 export function estimateJsonTokens(root: unknown): number {
   let length = 0;
   const pending: unknown[] = [root];
+  /** The objects that hold the value read now */
+  const holders = new Set<unknown>();
   while (pending.length > 0) {
     const value = pending.pop();
-    if (typeof value === 'string') {
+    if (value === END) {
+      holders.delete(pending.pop());
+    } else if (typeof value === 'string') {
       length += value.length + 2;
     } else if (typeof value !== 'object' || value === null) {
       length += String(value).length;
     } else {
+      if (holders.has(value)) throw new TypeError('A value that holds itself cannot be written as JSON');
+      holders.add(value);
+      pending.push(value, END);
       // `[1,2]` and `{"a":1}`: one character to open, and one after each part
       const isList = Array.isArray(value);
       let parts = 0;

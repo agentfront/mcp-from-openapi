@@ -35,6 +35,15 @@ describe('estimateJsonTokens', () => {
     expect(estimateJsonTokens('\n'.repeat(98))).toBe(25);
   });
 
+  it('counts a part as often as it is there, and refuses one that holds itself', () => {
+    const part = { type: 'string' };
+    expect(estimateJsonTokens([part, part, { part }])).toBe(Math.ceil(JSON.stringify([part, part, { part }]).length / 4));
+
+    const node: Record<string, unknown> = { part };
+    node['next'] = [part, { node }];
+    expect(() => estimateJsonTokens({ node })).toThrow(new TypeError('A value that holds itself cannot be written as JSON'));
+  });
+
   it('counts a value nested 100,000 levels deep', () => {
     let value: unknown = 'the end';
     for (let i = 0; i < 100_000; i++) value = [value];
@@ -71,6 +80,13 @@ describe('estimateToolTokens', () => {
   it('does not take another failure for a long string', () => {
     const cyclic: any = { type: 'object' };
     cyclic.properties = { self: cyclic };
+    expect(() => estimateToolTokens(makeTool('t', { inputSchema: cyclic }))).toThrow(TypeError);
+
+    // One that holds itself so far down that JSON.stringify runs out of stack before it sees that
+    let deep = cyclic.properties;
+    for (let i = 0; i < 100_000; i++) deep = deep.self = { self: undefined };
+    deep.self = cyclic;
+    expect(() => JSON.stringify(cyclic)).toThrow(RangeError);
     expect(() => estimateToolTokens(makeTool('t', { inputSchema: cyclic }))).toThrow(TypeError);
   });
 
