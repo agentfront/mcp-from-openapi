@@ -109,7 +109,6 @@ import {
   messageText,
   operationLabel,
   operationPointer,
-  operationTextDiagnostics,
   parameterContentDiagnostics,
   skippedOperationDiagnostics,
   versionError,
@@ -153,6 +152,13 @@ import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { schemaTargets, setAside, type Place } from './schema-resources';
 import { classifyMediaType } from './media-type';
+import {
+  fieldTypeDiagnostic,
+  readOperationFields,
+  readScopes,
+  scalarText,
+  unreadableParameters,
+} from './operation-fields';
 
 /** MCP hard limit for tool name length (spec revision 2025-11-25, SEP-986) */
 const MCP_MAX_TOOL_NAME_LENGTH = 128;
@@ -1407,8 +1413,13 @@ export class OpenAPIToolGenerator {
    *      query next to a whole query string that is not form-encoded);
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
    *      `itemSchema` (a streamed upload); the tool takes no body input;
-   *    - `INVALID_FIELD_TYPE`: an operation's `summary` or `description` is
-   *      not text, so the tool is made without it (a validator warning too).
+   *    - `INVALID_FIELD_TYPE`: a field has another type than the
+   *      specification gives it. The tool is made without it (an operation's
+   *      `operationId`, `summary`, `description` or a response, the `scheme`
+   *      of an `http` security scheme) or with what can be read of it (the
+   *      operation's `tags`, the scopes of a Security Requirement); for the
+   *      `parameters` of an operation or a path item it makes no tool, and
+   *      for `paths` there are none.
    *
    * At most `MAX_DIAGNOSTICS` entries are kept, warnings in preference to
    * infos: once the list is full, a new warning takes the place of the most
@@ -2333,7 +2344,9 @@ export class OpenAPIToolGenerator {
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
 
-    if (!isSpecObject(document.paths)) {
+    const paths: unknown = document.paths;
+    if (!isSpecObject(paths)) {
+      if (paths !== undefined) this.addDiagnostic(fieldTypeDiagnostic('paths must be an object', paths, '/paths'));
       return tools;
     }
 
@@ -2343,7 +2356,7 @@ export class OpenAPIToolGenerator {
     // OpenAPI 3.2, `query` and `additionalOperations` sorted by method. Stable
     // output across spec re-serializations keeps clients' prompt caches
     // effective. (object keys are unique, so the comparator never sees equal paths)
-    const sortedPaths = Object.entries(document.paths).sort(([a], [b]) => (a < b ? -1 : 1));
+    const sortedPaths = Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
 
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
@@ -2360,10 +2373,13 @@ export class OpenAPIToolGenerator {
       for (const entry of this.walkPathItem(pathStr, pathItem, true)) {
         // Fixed methods are lowercase field names (names and dedup hashes are
         // seeded with them); an additional method is its key as written
-        const { method, operation } = entry;
+        const { method } = entry;
+        const { operation } = readOperationFields(entry.operation, operationPointer(pathStr, entry));
 
         // Apply filters
-        if (!this.shouldIncludeOperation(operation, pathStr, method, options, document, pathItem as PathItemObject)) {
+        const writtenId = ownProperty(entry.operation, 'operationId');
+        const item = pathItem as PathItemObject;
+        if (!this.shouldIncludeOperation(operation, writtenId, pathStr, method, options, document, item)) {
           continue;
         }
 
@@ -2998,7 +3014,15 @@ export class OpenAPIToolGenerator {
     options: GenerateOptions,
   ): McpOpenAPITool {
     const document = this.getDocument();
-    const { pathItem, entry } = this.withReferencesRead(loadedPathItem, loadedEntry);
+    const { pathItem, entry: readEntry } = this.withReferencesRead(loadedPathItem, loadedEntry);
+    const unreadable =
+      unreadableParameters(pathItem, jsonPointer('paths', pathStr)) ??
+      unreadableParameters(readEntry.operation, operationPointer(pathStr, readEntry));
+    if (unreadable !== undefined) {
+      throw this.skipOperation(unreadable, { path: pathStr, method: readEntry.method });
+    }
+    const fields = readOperationFields(readEntry.operation, operationPointer(pathStr, readEntry));
+    const entry = { ...readEntry, operation: fields.operation };
     // The canonical method from here on: lowercase for a fixed field, the
     // additionalOperations key as written
     const { method, operation } = entry;
@@ -3010,9 +3034,13 @@ export class OpenAPIToolGenerator {
     this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);
     if (ignoredBody !== undefined) this.addDiagnostic(ignoredBody);
-    for (const diagnostic of operationTextDiagnostics(operation, operationPointer(pathStr, entry))) {
-      this.addDiagnostic(diagnostic);
+    const pathParameterList = ownProperty(pathItem, 'parameters') ?? [];
+    if (!Array.isArray(pathParameterList)) {
+      fields.diagnostics.push(
+        fieldTypeDiagnostic('parameters must be an array', pathParameterList, jsonPointer('paths', pathStr, 'parameters')),
+      );
     }
+    for (const diagnostic of fields.diagnostics) this.addDiagnostic(diagnostic);
 
     // Extract security requirements, once: both the mapper and the metadata
     // read them (an operation's own `security` list replaces the document's)
@@ -3041,7 +3069,7 @@ export class OpenAPIToolGenerator {
             code: DIAGNOSTIC_CODES.UNSATISFIABLE_SECURITY,
             message:
               `${operationLabel(method, pathStr)}: none of its Security Requirements can be satisfied (each names a ` +
-              `scheme components.securitySchemes does not define, or is not an object), so no way to authenticate ` +
+              `scheme components.securitySchemes does not define, or cannot be read), so no way to authenticate ` +
               `is known; the operation makes no tool`,
             path: operationPointer(pathStr, entry),
           },
@@ -3133,13 +3161,9 @@ export class OpenAPIToolGenerator {
     // Filter out ReferenceObjects from parameters (an operation was found, so
     // the path item is an object)
     // The lists as checked: a number or boolean `name` read as its text
-    let pathParameters: ParameterObject[] | undefined = undefined;
-    if (pathItem.parameters) {
-      const list = Array.isArray(pathItem.parameters)
-        ? (parameterCheck.pathLevel as typeof pathItem.parameters)
-        : pathItem.parameters;
-      pathParameters = list.filter((p): p is ParameterObject => !isReferenceObject(p));
-    }
+    const pathParameters = (parameterCheck.pathLevel as Array<ParameterObject | ReferenceObject>).filter(
+      (p): p is ParameterObject => !isReferenceObject(p),
+    );
     const checkedOperation =
       Array.isArray(operation.parameters) && parameterCheck.operationLevel !== operation.parameters
         ? { ...operation, parameters: parameterCheck.operationLevel as typeof operation.parameters }
@@ -3482,10 +3506,14 @@ export class OpenAPIToolGenerator {
   }
 
   /**
-   * Check if an operation should be included
+   * Check if an operation should be included. `operation` is as
+   * `readOperationFields` reads it, `writtenId` its `operationId` as the
+   * document has it: a number or a boolean names no tool, but what takes
+   * operations out still sees it.
    */
   private shouldIncludeOperation(
     operation: OperationObject,
+    writtenId: unknown,
     path: string,
     method: string,
     options: GenerateOptions,
@@ -3539,6 +3567,12 @@ export class OpenAPIToolGenerator {
         return false;
       }
     }
+    const writtenText = scalarText(writtenId);
+    if (options.excludeOperations && writtenText !== undefined) {
+      // YAML reads `007` as 7 and `True` as true
+      const isWritten = (id: string) => String(id).toLowerCase() === writtenText || Number(id) === writtenId;
+      if (options.excludeOperations.some(isWritten)) return false;
+    }
 
     // Read-only safety switch: the method must be safe, and an extension can only take an operation out
     if (
@@ -3553,6 +3587,7 @@ export class OpenAPIToolGenerator {
     if (options.filterFn) {
       return options.filterFn({
         ...operation,
+        ...(writtenText !== undefined && { operationId: writtenText }),
         path,
         method,
       } as OperationWithContext);
@@ -3680,8 +3715,9 @@ export class OpenAPIToolGenerator {
    * twice in one object it counts once, with the scopes of both). An object
    * naming a scheme that is not found (a typo, another document's scheme)
    * cannot be satisfied, so the whole object is dropped, with one
-   * `UNRESOLVED_SECURITY_SCHEME` per missing scheme; an object that is not an
-   * object is dropped with `INVALID_SECURITY_REQUIREMENT`. An empty object
+   * `UNRESOLVED_SECURITY_SCHEME` per missing scheme; one that is not an
+   * object, or whose scopes cannot be read (`readScopes`), is dropped with
+   * `INVALID_SECURITY_REQUIREMENT`. An empty object
    * (`{}`, no authentication) is kept. The kept objects' schemes are
    * returned, flattened as before.
    *
@@ -3723,9 +3759,26 @@ export class OpenAPIToolGenerator {
       // The component each scheme resolved to: a URI and a name can both name one
       const byComponent = new Map<string, SecurityRequirement>();
       let satisfiable = true;
-      for (const [scheme, scopes] of Object.entries(requirement)) {
+      for (const [scheme, value] of Object.entries(requirement)) {
         const found = this.findSecurityScheme(scheme, schemes);
         if ('scheme' in found) {
+          const scopes = readScopes(value);
+          const rule = `The scopes of security scheme ${describeValue(scheme)} must be an array`;
+          if (scopes === undefined) {
+            satisfiable = false;
+            this.addDiagnostic({
+              severity: 'warning',
+              code: DIAGNOSTIC_CODES.INVALID_SECURITY_REQUIREMENT,
+              message: `${rule}, found ${describeValue(value)}; the requirement is dropped with every scheme it combines`,
+              path: appendPointer(pointer, index, scheme),
+            });
+            continue;
+          }
+          // `null` is the empty list of `- key:` in YAML
+          if ((value ?? scopes) !== scopes) {
+            const reading = scopes.length > 0 ? 'it is read as one scope' : 'it is read as none';
+            this.addDiagnostic(fieldTypeDiagnostic(rule, value, appendPointer(pointer, index, scheme), reading));
+          }
           const seen = byComponent.get(found.name);
           if (seen === undefined && found.scheme['type'] === 'mutualTLS') {
             this.addDiagnostic({
@@ -3738,14 +3791,12 @@ export class OpenAPIToolGenerator {
             });
           }
           if (seen === undefined) {
-            const entry = this.toSecurityRequirement(found.name, scopes as string[], found.scheme);
+            const entry = this.toSecurityRequirement(found.name, scopes, found.scheme);
             byComponent.set(found.name, entry);
             resolved.push(entry);
-          } else if (Array.isArray(scopes)) {
+          } else {
             // Both are required together, so the scopes of both are
-            const merged = new Set(Array.isArray(seen.scopes) ? seen.scopes : []);
-            for (const scope of scopes as string[]) merged.add(scope);
-            seen.scopes = [...merged];
+            seen.scopes = [...new Set([...(seen.scopes as string[]), ...scopes])];
           }
           continue;
         }
@@ -3849,7 +3900,13 @@ export class OpenAPIToolGenerator {
 
     // Add HTTP-specific metadata
     if (securityScheme.type === 'http') {
-      result.httpScheme = 'scheme' in securityScheme ? securityScheme.scheme : undefined;
+      const httpScheme: unknown = ownProperty(found, 'scheme');
+      result.httpScheme = textOf(httpScheme);
+      if (httpScheme !== undefined && result.httpScheme === undefined) {
+        const rule = `The scheme of security scheme ${describeValue(scheme)} must be a string`;
+        const path = jsonPointer('components', 'securitySchemes', scheme, 'scheme');
+        this.addDiagnostic(fieldTypeDiagnostic(rule, httpScheme, path, 'it is read as bearer'));
+      }
       result.bearerFormat = 'bearerFormat' in securityScheme ? securityScheme.bearerFormat : undefined;
     }
 

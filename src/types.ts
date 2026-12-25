@@ -1813,12 +1813,15 @@ export interface GenerateOptions {
   includeOperations?: string[];
 
   /**
-   * Exclude these operation IDs
+   * Exclude these operation IDs. One that is a number or a boolean in the
+   * document (`operationId: 007`) is matched by its text or its value.
    */
   excludeOperations?: string[];
 
   /**
-   * Custom filter function
+   * Custom filter function. It receives the operation as generation reads it,
+   * so a field has its declared type; an `operationId` that is a number or a
+   * boolean in the document arrives as its text.
    */
   filterFn?: (operation: OperationWithContext) => boolean;
 
@@ -2322,7 +2325,10 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    * `generator.lint()` throw. Never a `getDiagnostics()` entry.
    */
   DEREFERENCE_REQUIRED: 'DEREFERENCE_REQUIRED',
-  /** A Security Requirement is not an object; it is dropped. */
+  /**
+   * A Security Requirement is not an object, or gives a scheme scopes that
+   * cannot be read (`{ read: true }`); it is dropped.
+   */
   INVALID_SECURITY_REQUIREMENT: 'INVALID_SECURITY_REQUIREMENT',
   /**
    * A parameter's `name` cannot be a name: absent, `null`, `''`, an object or
@@ -2332,8 +2338,10 @@ export const DIAGNOSTIC_CODES = Object.freeze({
    */
   INVALID_PARAMETER_NAME: 'INVALID_PARAMETER_NAME',
   /**
-   * An operation's `summary` or `description` is not text (`summary: 2024` or an empty `summary:` in YAML): the tool
-   * is made as if it were absent. A validator warning too; for every other field the code is a validation error only.
+   * A field has another type than the specification gives it, such as an `operationId`, `summary` or `description`
+   * that is not text (`2024` or an empty line in YAML): generation makes the tool as if it were absent, or with what
+   * can be read of it (`tags`, scopes), and makes none for `parameters` that are not a list. A validator warning too
+   * for `summary` and `description`; for the other fields `validate()` checks, the code is an error there.
    */
   INVALID_FIELD_TYPE: 'INVALID_FIELD_TYPE',
   /**

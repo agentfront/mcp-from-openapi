@@ -110,7 +110,12 @@ describe('an operation that cannot become a tool leaves a diagnostic', () => {
   });
 
   it('records TOOL_GENERATION_FAILED for a tool that fails to build', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(document({ operationId: {} }), { validate: false });
+    // Read as absent, this `security` would make a tool that asks for no credential
+    const secured = {
+      security: { key: [] },
+      components: { securitySchemes: { key: { type: 'apiKey', in: 'header', name: 'X-Key' } } },
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON(document({}, secured), { validate: false });
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       await expect(generator.generateTools()).resolves.toEqual([]);
@@ -122,14 +127,14 @@ describe('an operation that cannot become a tool leaves a diagnostic', () => {
     );
   });
 
-  it('a tags value that is not a list never aborts the whole run', async () => {
+  it('a tags value that is not a list never aborts the whole run: a text is one tag', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON({
       openapi: '3.0.3',
       info: { title: 't', version: '1' },
       paths: { '/a': { get: { operationId: 'a', tags: 'x', responses: ok } }, '/b': { get: { operationId: 'b', tags: ['x'], responses: ok } } },
     });
     const tools = await generator.generateTools({ includeTags: ['x'] });
-    expect(tools.map((tool) => tool.name)).toEqual(['b']);
+    expect(tools.map((tool) => tool.name)).toEqual(['a', 'b']);
   });
 
   it('generateTool throws library errors for a missing operation or document paths', async () => {

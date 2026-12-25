@@ -1835,19 +1835,25 @@ describe('OpenAPIToolGenerator - Additional Coverage', () => {
         components: { securitySchemes: { token: { type: 'http', scheme: 'bearer' } } },
         paths: {
           '/users': {
-            // An operationId must be a string: this tool fails
-            get: { operationId: { name: 'getUsers' }, responses: { '200': { description: 'OK' } } },
+            get: { operationId: 'getUsers', responses: { '200': { description: 'OK' } } },
             post: { operationId: 'createUser', responses: { '200': { description: 'OK' } } },
           },
         },
       };
 
-      // Validation refuses an operationId that is not a string (INVALID_FIELD_TYPE): read with validate: false
-      const generator = await OpenAPIToolGenerator.fromJSON(openapi, { validate: false });
-      const tools = await generator.generateTools();
+      const generator = await OpenAPIToolGenerator.fromJSON(openapi);
+      const tools = await generator.generateTools({
+        namingStrategy: {
+          conflictResolver: (name) => name,
+          toolNameGenerator: (_path, _method, operationId) => {
+            if (operationId === 'getUsers') throw new Error('No name for it');
+            return operationId as string;
+          },
+        },
+      });
 
       expect(tools.map((t) => t.name)).toEqual(['createUser']);
-      expect(consoleSpy).toHaveBeenCalledWith('Failed to generate tool for GET /users:', expect.any(String));
+      expect(consoleSpy).toHaveBeenCalledWith('Failed to generate tool for GET /users:', 'No name for it');
 
       consoleSpy.mockRestore();
     });
@@ -5992,7 +5998,6 @@ describe('Values copied from the spec into a tool (issue #50)', () => {
     ['default', 'The input schema of POST /item exceeds the node budget of 25000 (maxSchemaNodes) even cut at depth 1'],
     ['example', 'The input schema of POST /item exceeds the node budget of 25000 (maxSchemaNodes) even cut at depth 1'],
     ['x-frontmcp', 'The metadata of POST /item exceeds the node budget of 25000 (maxSchemaNodes)'],
-    ['tags', 'The metadata of POST /item exceeds the node budget of 25000 (maxSchemaNodes)'],
   ])('fails just the tool whose %s $refs a value expanding past maxSchemaNodes', async (place, message) => {
     // v2.9.2 returned this tool, sharing the value: serializing it took 2^41 values
     const generator = await OpenAPIToolGenerator.fromJSON(specWithSharedValue(place, 40));
@@ -6005,6 +6010,12 @@ describe('Values copied from the spec into a tool (issue #50)', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('copies only the names a tag holds that is a map, so none expands past maxSchemaNodes', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(specWithSharedValue('tags', 40));
+    const tool = await generator.generateTool('/item', 'post', { emitMeta: true });
+    expect(tool.metadata.tags).toEqual(['items', 'left', 'right']);
   });
 
   it('copies a shared value per occurrence within the budget', async () => {
@@ -9138,15 +9149,15 @@ describe('Base URI, $self and references to other documents', () => {
       expect(tool.mapper.filter((m) => m.security).map((m) => m.inputKey)).toEqual(['oauth', 'bearer']);
     });
 
-    it('keeps the first scopes when a repeated scheme lists none, or the first are not a list', async () => {
+    it('requires the scopes of both when a repeated scheme gives one of them as text', async () => {
       const generator = await OpenAPIToolGenerator.fromJSON(
         secured([{ oauth: 'x', '#/components/securitySchemes/oauth': ['b'], bearer: ['r'], '#/components/securitySchemes/bearer': 'y' }]),
         { validate: false },
       );
       const [tool] = await generator.generateTools();
       expect(tool.metadata.security?.map((s) => [s.scheme, s.scopes])).toEqual([
-        ['oauth', ['b']],
-        ['bearer', ['r']],
+        ['oauth', ['x', 'b']],
+        ['bearer', ['r', 'y']],
       ]);
     });
 
@@ -11069,25 +11080,5 @@ describe('credentials in references read as local paths', () => {
     // `$RefParser` resolved it to `<cwd>/user:secret@host/pet.json`: the credential is removed there too
     expect(String(error.context?.['resolved'])).toMatch(/\/\*\*\*@host\/pet\.json$/);
     expect(JSON.stringify({ message: error.message, context: error.context })).not.toContain('secret');
-  });
-});
-
-describe('path-level parameters that are not a list', () => {
-  it('fail the tool as before (validate: false), with the warning generateTools gives', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(
-      {
-        openapi: '3.0.3',
-        info: { title: 'T', version: '1' },
-        paths: { '/a': { parameters: { a: 1 }, get: { operationId: 'a', responses: { 200: { description: 'ok' } } } } },
-      },
-      { validate: false },
-    );
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      expect(await generator.generateTools()).toEqual([]);
-      expect(warn).toHaveBeenCalledWith('Failed to generate tool for GET /a:', expect.stringContaining('filter'));
-    } finally {
-      warn.mockRestore();
-    }
   });
 });

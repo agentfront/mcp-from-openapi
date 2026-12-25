@@ -251,6 +251,58 @@ describe('story: one operation does not take the other tools away', () => {
     expect(codes).toEqual(['INVALID_FIELD_TYPE']);
   });
 
+  // The same mistakes in fields `validate()` refuses the document for (issue #144)
+  it('lists the tool of an operation whose other fields are no text and no list, unless it would ask for less', async () => {
+    const generator = await OpenAPIToolGenerator.fromYAML(
+      `
+openapi: 3.1.0
+info: { title: Pets, version: '1' }
+servers: [{ url: 'http://127.0.0.1' }]
+paths:
+  /pets:
+    get:
+      operationId: 2024
+      tags: pets
+      responses: { '204': }
+  /pets/count:
+    get:
+      operationId: 2024
+      security: [{ login: read }]
+      responses: { '204': { description: None } }
+  /pets/search:
+    get:
+      operationId: searchPets
+      parameters: { limit: 10 }
+      responses: { '204': { description: None } }
+  /pets/purge:
+    get:
+      operationId: 007
+      responses: { '204': { description: None } }
+  /pets/audit:
+    get:
+      operationId: auditPets
+      tags: { internal: }
+      responses: { '204': { description: None } }
+components:
+  securitySchemes: { login: { type: http, scheme: 1 } }
+`,
+      { validate: false },
+    );
+    const tools = await generator.generateTools({ excludeOperations: ['007'], excludeTags: ['internal'] });
+
+    expect(await listed(tools)).toEqual(['get_pets', 'get_pets_count']);
+    expect(tools[1].metadata.security).toMatchObject([{ scheme: 'login', scopes: ['read'] }]);
+    expect(generator.getDiagnostics().map(({ code, path }) => `${code} ${path}`)).toEqual([
+      'INVALID_FIELD_TYPE /paths/~1pets/get/operationId',
+      'INVALID_FIELD_TYPE /paths/~1pets/get/tags',
+      'INVALID_FIELD_TYPE /paths/~1pets/get/responses/204',
+      'INVALID_FIELD_TYPE /paths/~1pets~1count/get/operationId',
+      'INVALID_FIELD_TYPE /paths/~1pets~1count/get/security/0/login',
+      'INVALID_FIELD_TYPE /components/securitySchemes/login/scheme',
+      'INVALID_FIELD_TYPE /paths/~1pets~1search/get/parameters',
+    ]);
+  });
+
   // A value JSON Schema does not allow is left out, where the client would refuse the whole list over it
   it.each([
     { type: 'int' },
