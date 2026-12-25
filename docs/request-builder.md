@@ -47,16 +47,16 @@ It has `buildHttpRequest`, `toSdkTool`, `RequestBuildError`, `OpenAPIToolError` 
 | `content`       | A parameter defined with `content` instead of `schema`, in a path, query, header or cookie, serialized in its media type         |
 | Path styles     | `simple`, `label`, `matrix` — primitives, arrays, and objects, explode both ways                                                 |
 | Headers         | `simple` serialization, RFC 7230 name check, value check (tab, space, visible ASCII, U+0080 to U+00FF; CR/LF/NUL named as injection)  |
-| Cookies         | Folded `Cookie` header with verbatim values, RFC 6265 name/value validation; `form` (the default) and the OpenAPI 3.2 `cookie` style |
-| Reserved names  | A name the input chooses (a form whole query, an exploded `form` object in the query, an exploded `style: cookie` object) never adds or replaces a credential or a sibling parameter. It is compared as common servers read it: `api_key[]` and `api_key[x]` are `api_key`, and a credential's name is matched in any case (`API_KEY`) |
+| Cookies         | Folded `Cookie` header; `form` (the default), whose value is sent as it is or, when the header cannot carry it, percent-encoded, and the OpenAPI 3.2 `cookie` style, whose value is never encoded; RFC 6265 name/value validation |
+| Reserved names  | A name the input chooses (a form whole query, an exploded `form` object in the query, an exploded `style: cookie` object) never adds or replaces a credential or a sibling parameter. It is compared as common servers read it: `api_key[]` and `api_key[x]` are `api_key`, a space and a dot are `_`, and a credential's name is matched in any case (`API_KEY`) |
 | `allowReserved` | `: / ? @ ! $ ' ( ) * , ;` left as they are in a query value or a form field; `& = + # [ ]` always encoded ([`allowReserved`](#allowreserved)) |
-| Bodies          | JSON (incl. `+json`), `x-www-form-urlencoded` (`null` properties left out), `multipart/form-data` (`FormData`, or a `Blob` when a part needs a header), raw binary pass-through, text. JSON text goes through the same check as a parameter's (at most 1000 levels deep), and the body media type, a key of the document's `content` map, through the header value check |
+| Bodies          | JSON (incl. `+json`), `x-www-form-urlencoded` (`null` properties left out), `multipart/form-data` (`FormData`, or a `Blob` when a part needs a header), JSON lines, raw binary pass-through, text; a media type with parameters or a range too ([Body media types](#body-media-types)). JSON text goes through the same check as a parameter's (at most 1000 levels deep), and the body media type, a key of the document's `content` map, through the header value check |
 | Encoding Objects | Per-field `style`, `explode` and `allowReserved` in a form body, a form whole query and a form `content` parameter; those and `contentType` and `headers` for the parts of a multipart body ([Encoding Objects](#encoding-objects)) |
 | `wholeBody`     | Non-object/union bodies sent as the entire body (never wrapped)                                                                  |
 | `requiredBody`  | A required flattened body is sent empty (`{}`, or an empty form) when the input gives none of its properties                     |
 | Security        | Values applied only when present in `input`, and only a string, number or boolean; `bearer`/`basic` get prefixes, structured schemes (digest) pass through verbatim |
 | Methods         | A standard method is sent upper-case (`GET`, `QUERY`); an OpenAPI 3.2 `additionalOperations` method is sent exactly as written in the document (`LINK`, `M-SEARCH`) because HTTP methods are case-sensitive. The method must be an RFC 9110 token, and `CONNECT` is refused                                    |
-| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template (`.`, `..`, empty values and values with a `/` or `\` are refused, see [Path values](#path-values)), http(s)-only base URLs, unresolved path/server-template detection |
+| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template (`.`, `..`, empty values and values with a `/` or `\` are refused, see [Path values](#path-values)), http(s)-only base URLs with a host and without a fragment (a server URL of the document also without a query), unresolved path/server-template detection |
 
 ## Result shape
 
@@ -65,10 +65,10 @@ interface BuiltHttpRequest {
   url: string; // base + expanded path + encoded query; always authoritative
   method: string; // standard methods upper-case ('GET', 'QUERY'); additionalOperations methods as written ('LINK')
   headers: Record<string, string>; // incl. content-type and Cookie when applicable
-  query: Record<string, string[]>; // query pairs as sent (unencoded values); {} for a non-form whole query
+  query: Record<string, string[]>; // query pairs as sent (unencoded values), those of the path key first; {} for a non-form whole query
   queryString?: string; // the query exactly as in `url` after the `?`; only for a non-form whole query
   cookies: Record<string, string>; // one value per cookie name (the first, for an exploded array)
-  contentType?: string;
+  contentType?: string; // the media type of the body; for a range, the one the value is sent in
   body?: unknown; // string | FormData | Blob (a multipart body the builder wrote) | raw binary | undefined
   rawBody?: unknown; // structured body before serialization
 }
@@ -78,12 +78,41 @@ Things to know:
 
 - **`url` is authoritative.** Send it as it is. `query` and `queryString` describe it for logging and inspection; re-encoding them yourself can change what the server receives (see [Do not rebuild the query string](#do-not-rebuild-the-query-string)).
 - **Multipart bodies** come back as `FormData` and the `content-type` header is deliberately _not_ set — your HTTP client must add the boundary itself. `contentType` still reports `multipart/form-data` for routing. The exception is a body with a part `FormData` cannot write (a text part with a `Content-Type`, or a part header from an Encoding Object): the builder writes the body itself as a `Blob` and sets `content-type: multipart/form-data; boundary=...` in `headers`, which you send as it is ([Multipart parts](#multipart-parts)).
-- **Binary bodies** (`serialization.binary`) pass through untouched (string, `Uint8Array`, `Blob`, ...); everything else serializes per the content type.
+- **Binary bodies** (`serialization.binary`) pass through untouched (string, `Uint8Array`, `Blob`, ...), and so do bytes in a media type that is no form and no JSON; everything else serializes per the content type.
 - **The records are ordinary objects.** `headers`, `query` and `cookies` have `Object.prototype` and every key is an own property, so a parameter named `constructor` or `toString` is a key like any other. Input values are read as own properties too: an inherited member such as `toString` is never a value, and neither is a value held only on a prototype (a class instance's getter).
 
 ## Server URLs
 
 The tool's first server URL is used as the base, with `{variable}` templates substituted from their spec-declared defaults. Templates without defaults throw a `RequestBuildError` — pass an explicit `baseUrl` in that case (it always wins over the spec's servers).
+
+The path is added to the end of the base URL. A server URL of the document with a query (`https://api.example.com/v1?key=k`) is a `RequestBuildError`, because the path would become a part of the query, and OpenAPI 3.2 forbids such a server URL. So is a fragment (`https://api.example.com/#top`), in a server URL and in a `baseUrl`: it is never sent, and the path with it.
+
+A `baseUrl` of yours (the option here, or that of `fromURL` and the other loaders) can have a query, and the path and the query of the request stand behind it as text. `https://api.example.com/v1?key=k` sends `GET /v1?key=k/items`, which is no request the API knows. A proxy that takes the URL in a parameter (`https://proxy.example.com/?url=`) gets the path, but with two or more query parameters all but the first go to the proxy. This form is right for every request:
+
+```typescript
+const request = buildHttpRequest(tool, input, { baseUrl: "https://api.example.com/v1" });
+const url = `https://proxy.example.com/?url=${encodeURIComponent(request.url)}`;
+```
+
+A name the input chooses cannot be one of the names in the query of a `baseUrl`, as it cannot be one of a path key ([Names the input chooses](#names-the-input-chooses)).
+
+A base without a host (`https://`) is refused too: a request needs a host. A message shows the URL only up to its `?` or `#`, and `***` for a user name and a password in it.
+
+## The key of a path
+
+A key of `paths` is a path, and some documents write more in it. The builder sends what the document means:
+
+| In the key | What is sent |
+| --- | --- |
+| A query (`/feed?format=json`) | The query as it is written, before the inputs: `/feed?format=json&q=news`. Its pairs are the first in `request.query`. A path parameter can stand in it (`/feed?id={id}`) |
+| A fragment (`/bucket#acl`) | Not sent. Documents use it to tell two operations of one path apart |
+| A `%` that begins no escape (`/sale/100%`) | `%25`. An escape (`%20`) stays as it is |
+
+The names of such a query belong to the operation:
+
+- **A parameter or a credential with the same name** takes the place of the pair when it has a value, so the name is sent once. Without a value the pair of the document is sent.
+- **A name the input chooses** (a property of an exploded object or of a form whole query) cannot be one of them ([Names the input chooses](#names-the-input-chooses)). A path parameter that stands for a name (`/feed?{field}=1`) is such an input too: it cannot give the name of a credential, of another query parameter or of another pair.
+- **A whole query that is one value** (JSON) cannot stand beside it and is a `RequestBuildError`.
 
 ## Path values
 
@@ -102,7 +131,7 @@ buildHttpRequest(tool, { id: "group/project" }, { allowPathSlashes: true }).url;
 - The option applies to every path parameter of the call, so pass it only for the tools that need it.
 - JSON text writes `"`, `\` and control characters inside a string with a `\`, so a path parameter with `content: application/json` cannot carry them. It cannot carry a URL such as `https://host/x` either, because `//` holds an empty segment.
 
-The base URL, the literal segments of the path template, and query, header, cookie and body values are not affected.
+The base URL, the literal segments of the path template, and query, header, cookie and body values are not affected. A path parameter in the query of a path key (`/a?ref={id}`) follows the same rules.
 
 ## Explode defaults
 
@@ -169,7 +198,7 @@ Each of these cases, and three more, records an `INVALID_PARAMETER_CONTENT` warn
 | `path` | The text, percent-encoded, in place of `{name}`. It cannot contain `/` or `\` ([Path values](#path-values)) |
 | `query` | One `name=value` pair with the text percent-encoded; `query[name]` holds the unencoded text |
 | `header` | The text unchanged (no percent-encoding), which must be a valid header value ([Header and cookie values](#header-and-cookie-values)). JSON text is written in ASCII: every character from U+007F up becomes `\uXXXX`, so JSON is always sendable |
-| `cookie` | The text unchanged, which must hold only RFC 6265 cookie-octets. JSON strings and objects are refused (they contain `"`), and so is any text with whitespace, a comma, `;`, `\` or a non-ASCII character. A JSON number or boolean passes. The generator warns about a JSON cookie whose schema allows a string, object or array (`COOKIE_CONTENT_NOT_SENDABLE`) |
+| `cookie` | A form string percent-encoded as a whole (`c=a%3D1%26b%3Dx`), as in a query. Any other text unchanged, which must hold only RFC 6265 cookie-octets. JSON strings and objects are refused (they contain `"`), and so is any text with whitespace, a comma, `;`, `\` or a non-ASCII character. A JSON number or boolean passes. The generator warns about a JSON cookie whose schema allows a string, object or array (`COOKIE_CONTENT_NOT_SENDABLE`) |
 
 ```typescript
 import { OpenAPIToolGenerator, buildHttpRequest } from "mcp-from-openapi";
@@ -217,6 +246,8 @@ request.headers; // { 'X-Filter': '{"tag":"news"}' }
 ```
 
 The value is the structured value, not its text: pass the object, not a JSON string. A string given to an `application/json` parameter is a JSON string, so it is quoted and escaped once more.
+
+`null` is a JSON value, so a **required** JSON parameter sends it (`filter=null`). For an optional one, and in any other media type, `null` means that the parameter is not given, as it does for a parameter with a `schema`: some clients send `null` for each input they leave out.
 
 ## Whole-query parameters
 
@@ -306,7 +337,7 @@ This is correct for every other query (and for a form whole query), where `url` 
 
 ## Form serialization
 
-One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike, but for the comma that joins a list, which is raw only in a query string ([Delimiters](#encoding-objects)). A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (each item a primitive), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
+One serializer writes every `application/x-www-form-urlencoded` object: a form request body, a form whole query and a form `content` parameter, so all three behave alike, but for the comma that joins a list, which is raw only in a query string ([Delimiters](#encoding-objects)). A field without an Encoding Object is written by the Encoding Object defaults: an array property is one pair per item (an item that is an object or an array is its JSON text), an object property is its JSON text, and any other value is its string form. A property that is `undefined` **or `null`** is left out, as an absent parameter is, because a form has no way to write null (before, a `null` in a form body was sent as the text `null`). A `null` array item is still a `RequestBuildError`. A field with an Encoding Object follows it ([below](#encoding-objects)).
 
 Only the form serializers drop `null`. A JSON body keeps it (`{"a":"1","z":null}`), and a `multipart/form-data` part without an Encoding Object with a `null` value is still sent as the text `null`, as is a `null` item of a list there (a field with an Encoding Object leaves `null` out, like a form).
 
@@ -314,6 +345,33 @@ Only the form serializers drop `null`. A JSON body keeps it (`{"a":"1","z":null}
 // a form body { a: '1', z: null }
 buildHttpRequest(tool, { a: "1", z: null }).body; // 'a=1'
 ```
+
+## Body media types
+
+The media type of a body is a key of the document's `content` map. The builder reads it without its parameters and in any case, so `application/x-www-form-urlencoded; charset=utf-8` is a form and `application/json; charset=utf-8` is JSON:
+
+| Media type | Body | `content-type` |
+| --- | --- | --- |
+| `application/json`, `application/*+json` | JSON text; a string is quoted | As the document writes it, parameters included |
+| `application/x-www-form-urlencoded` | A form string ([Form serialization](#form-serialization)) | As the document writes it, parameters included |
+| `multipart/form-data` | A `FormData`, or a `Blob` the builder wrote ([Multipart parts](#multipart-parts)) | Not set, or with the boundary of the `Blob`. A `boundary` in the document is not used: each body has its own |
+| JSON lines: `application/jsonl`, `application/x-ndjson` (each with and without `x-`, and `jsonlines`) | A list is one JSON text per item, each ended by a line feed | As the document writes it |
+| `application/json-seq`, `application/*+json-seq` | A list is one JSON text per item, each after a record separator (U+001E) and ended by a line feed (RFC 7464) | As the document writes it |
+| A range (`*/*`, `application/*`, `application/*+json`, `image/*`) | See below | One media type, never the range |
+| Any other | A string, a number or a boolean as text, an object or a list as JSON text, bytes as they are | As the document writes it |
+
+A form or multipart body in a media type **with parameters** also takes a string, which is sent as it is: a form you wrote yourself. A JSON body does not: a string you wrote with `JSON.stringify` is quoted a second time, in `application/json; charset=utf-8` as in `application/json`. Pass the value itself, or, to send your own text, replace `body` in the request the builder returns.
+
+**A range** says what the API accepts, so the value decides what is sent:
+
+| Value | `content-type` |
+| --- | --- |
+| Bytes (a `Blob`, a `Uint8Array`, ...), or a body marked `serialization.binary` | As they are. The type of the `Blob`, whatever it is, else `application/octet-stream` |
+| A string, in `*/*` or `text/*` | `text/plain`, as it is |
+| A string, in a range of files (`image/*`, `audio/*`, `multipart/*`) | `application/octet-stream`, as it is |
+| Anything else (a string in `application/*` too, which is quoted) | `application/json` |
+
+**A file or bytes inside a value.** JSON has no form for a `Blob`, a `File`, a `Uint8Array`, an `ArrayBuffer` or a stream: `JSON.stringify` writes `{}` or a map of numbers. The builder refuses them wherever it writes JSON text, in a body, a part, a form field or a parameter, and wherever a value has to be text. Send them as a part of a multipart body or as the whole body, or as text (base64) where the API takes that. A Node `Buffer` inside a value is written as `JSON.stringify` writes it (`{"type":"Buffer","data":[...]}`), because it has a JSON form of its own.
 
 ## Encoding Objects
 
@@ -328,8 +386,8 @@ The `encoding` map of a form media type gives each field its own serialization. 
 | none | `ids=1&ids=2&ids=3`, `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts `1`, `2` and `3`; `filter`: one part `{"a":1,"b":2}` with `Content-Type: application/json` |
 | `style: form` (exploded by default) | `ids=1&ids=2&ids=3`, `a=1&b=2` | `ids`: three parts; `a` and `b`: one part each |
 | `style: form`, `explode: false` | `ids=1%2C2%2C3`, `filter=a%2C1%2Cb%2C2` (in a query: `ids=1,2,3`, `filter=a,1,b,2`) | `ids`: one part `1,2,3`; `filter`: one part `a,1,b,2` |
-| `style: spaceDelimited` | `ids=1+2+3`; an object is comma-joined: `filter=a%2C1%2Cb%2C2` | `ids`: one part `1 2 3` |
-| `style: pipeDelimited` | `ids=1%7C2%7C3`; an object is comma-joined | `ids`: one part `1\|2\|3` |
+| `style: spaceDelimited` | `ids=1+2+3`, `filter=a+1+b+2` (in a query: `ids=1%202%203`, `filter=a%201%20b%202`) | `ids`: one part `1 2 3`; `filter`: one part `a 1 b 2` |
+| `style: pipeDelimited` | `ids=1%7C2%7C3`, `filter=a%7C1%7Cb%7C2` | `ids`: one part `1\|2\|3`; `filter`: one part `a\|1\|b\|2` |
 | `style: deepObject` | `filter%5Ba%5D=1&filter%5Bb%5D=2`; an array is `ids=1&ids=2&ids=3` | `filter[a]` and `filter[b]`: one part each |
 | `contentType: application/json` | `ids=1&ids=2&ids=3` (each item JSON text: `"a"` for the string `a`), `filter=%7B%22a%22%3A1%2C%22b%22%3A2%7D` | `ids`: three parts and `filter`: one, each with `Content-Type: application/json` |
 | `contentType: text/plain` | `ids=1&ids=2&ids=3`; an object is refused | `ids`: three parts with `Content-Type: text/plain`; an object is refused |
@@ -337,8 +395,8 @@ The `encoding` map of a form media type gives each field its own serialization. 
 
 Each cell was produced by `buildHttpRequest`. More rules:
 
-- **`deepObject`** writes one pair per property with the bracket name `filter[a]`, whose brackets are percent-encoded in a form body and in a query (`filter%5Ba%5D`). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style.
-- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`. In the query string (a query parameter or a form whole query) the comma that joins the items of a list, or the names and values of an object, is raw, and a comma inside one of them is `%2C`: `['a,b', 'c']` is `ids=a%2Cb,c`, which a server can split before it decodes. A space and a `|` are not allowed in a query, so these delimiters are always percent-encoded (`%20`, `%7C`) and cannot be told from the same character in an item. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`). An object under `spaceDelimited` or `pipeDelimited` is comma-joined, with the commas percent-encoded in a query too (`filter=a%2C1%2Cb%2C2`).
+- **`deepObject`** writes one pair per property with the bracket name `filter[a]`, whose brackets are percent-encoded in a form body and in a query (`filter%5Ba%5D`). A nested object nests the brackets (`deep[a][b]=1`: OpenAPI leaves nested objects to the implementation), and an array property repeats the name (`deep[a][c]=1&deep[a][c]=2`). An array of objects, as the value or under a property, has no form servers agree on (`items[0][key]`, `items[][key]`) and is a `RequestBuildError`; so is an array item that is an object under any other style. Without an Encoding Object each such item is its JSON text.
+- **Delimiters.** An array with `explode: false`, `spaceDelimited` or `pipeDelimited` is one value with its items joined by `,`, a space or `|`, and an object one with its names and values joined the same way. In the query string (a query parameter or a form whole query) the comma that joins the items of a list, or the names and values of an object, is raw, and a comma inside one of them is `%2C`: `['a,b', 'c']` is `ids=a%2Cb,c`, which a server can split before it decodes. A space and a `|` are not allowed in a query, so these delimiters are always percent-encoded (`%20`, `%7C`) and cannot be told from the same character in an item. In a form body the delimiter is percent-encoded like any other character (`%2C`, `+`, `%7C`; see the known gap in [OpenAPI Versions](./openapi-versions.md#known-gaps)), unless the field sets `allowReserved`, which keeps the comma raw (`ids=1,2,3`).
 - **`allowReserved`** follows [the table above](#allowreserved) in a form body and form whole query; a multipart part is never percent-encoded.
 - **Names the input chooses.** The names `deepObject` brackets and an exploded object put on the wire come from the input, so they are checked against the other fields of the body, the query pairs of the tool and its credentials like any other ([Names the input chooses](#names-the-input-chooses)): an exploded `meta` object with a property `token` in a form that also has a `token` field is a `RequestBuildError`, in a form body, a form whole query and a multipart body alike.
 - **`null`** is left out of a field that has an Encoding Object, in a multipart body as in a form (a field without one keeps `null` as the text `null` in multipart). A `null` item of a list with an Encoding Object is a `RequestBuildError`, unless its `contentType` is JSON.
@@ -476,7 +534,7 @@ An input that names a property `api_key` would add a query pair or a cookie of t
 - **a credential** (a security entry in the query or a cookie), whether or not this call supplies it, because a framework may add the credential after the request is built;
 - **a sibling parameter** (another `query` or `cookie` entry), whether or not it has a value, so one parameter's input cannot override another.
 
-An entry's own name is allowed (the exploded object `filter` may have a property `filter`). Names are compared exactly, as query and cookie names are on the wire (`API_KEY` is not `api_key`). For cookies, two exploded objects that name the same cookie are refused as well, instead of one replacing the other. `context` holds `param`, `inputKey`, `location`, `name` and `reservedBy` (the input key of the entry that holds the name). The `deepObject` names are checked like the others: a query parameter `filter` with `style: deepObject` and a property `a` next to a sibling query parameter literally named `filter[a]` is refused (the input key `filter` names `filter[a]`, which `filter[a]` holds), and in a form body or multipart body a field named `meta[a]` next to a `deepObject` field `meta` that has a property `a` is refused the same way. Only a JSON whole query has no names to check, because its value is one serialized text.
+An entry's own name is allowed (the exploded object `filter` may have a property `filter`). Names are compared as common servers read them: a space and a dot are `_` (`page.size` is `page_size`), what follows the first `[` does not count (`page[]` is `page`), and upper and lower case differ, but for the name of a credential. The names of a query in the path key are compared too ([The key of a path](#the-key-of-a-path)), and those of a query in your `baseUrl`. For cookies, two exploded objects that name the same cookie are refused as well, instead of one replacing the other. `context` holds `param`, `inputKey`, `location`, `name` and `reservedBy` (the input key of the entry that holds the name). The `deepObject` names are checked like the others: a query parameter `filter` with `style: deepObject` and a property `a` next to a sibling query parameter literally named `filter[a]` is refused (the input key `filter` names `filter[a]`, which `filter[a]` holds), and in a form body or multipart body a field named `meta[a]` next to a `deepObject` field `meta` that has a property `a` is refused the same way. Only a JSON whole query has no names to check, because its value is one serialized text.
 
 ```typescript
 // An `apiKey` scheme `key` in the query (named api_key) and an exploded `filter` object in the query
@@ -490,9 +548,11 @@ buildHttpRequest(tool, { filter: { color: "blue", api_key: "ATTACKER" } });
 
 Before, the second call built `https://api.example.com/items?color=blue&api_key=ATTACKER` when the credential was not supplied, and `?api_key=ATTACKER&api_key=S3CRET` when it was.
 
+**A mapper written by hand.** Names are compared the same way for mappers written by hand: an entry with the location and name of a security entry (a header in any case, a query parameter or a cookie as it is written) is left out, as the generator leaves such a parameter out of a tool.
+
 ## Header and cookie values
 
-Values are sent as they are, so the builder refuses what a client would refuse later, naming the parameter.
+Values are sent as they are, but for a cookie in the default style, so the builder refuses what a client would refuse later, naming the parameter.
 
 **Header values** may hold tab, space, visible ASCII (U+0020 to U+007E) and U+0080 to U+00FF. CR, LF and NUL keep their injection error. Any other control character, DEL, and any character above U+00FF (a lone surrogate included) is a `RequestBuildError` that names the character and its index. Before, such a value was built and failed inside the HTTP client (`new Headers({ 'X-Note': '€5' })` throws `TypeError: Cannot convert argument to a ByteString because the character at index 0 has a value of 8364 which is greater than 255`). A JSON `content` header is written in ASCII, so it always passes: `{ city: 'München €' }` is sent as `{"city":"M\u00fcnchen \u20ac"}`.
 
@@ -500,14 +560,20 @@ Values are sent as they are, so the builder refuses what a client would refuse l
 
 | Cookie | Allowed in a value |
 | --- | --- |
-| A cookie parameter without `style: cookie` or `content` (including a credential) | Anything except control characters, whitespace (U+00A0 included), `"`, `;`, `\` and characters above U+00FF. A comma and U+0080 to U+00FF are tolerated, because arrays have always been comma-joined |
-| `style: cookie` and a `content` cookie | RFC 6265 cookie-octets only: printable ASCII except space, `"`, `,`, `;` and `\`. No non-ASCII character |
+| A credential | Anything except control characters, whitespace (U+00A0 included), `"`, `;`, `\` and characters above U+00FF. A comma and U+0080 to U+00FF are tolerated |
+| A cookie parameter without `style: cookie` or `content` | Any text. One with a character a credential cannot have is percent-encoded ([Cookies](#cookies-and-style-cookie)) |
+| A form as `content` | Any object: its text is percent-encoded as a whole |
+| `style: cookie` and any other `content` cookie | RFC 6265 cookie-octets only: printable ASCII except space, `"`, `,`, `;` and `\`. No non-ASCII character |
 
 **Lone surrogates.** A lone surrogate (an unpaired UTF-16 code unit) has no UTF-8 encoding. Every encoder the builder runs refuses it with a `RequestBuildError` naming the parameter, instead of throwing a bare `URIError` (`encodeURIComponent`) or silently writing U+FFFD (`URLSearchParams`): path, query names and values, a whole query, and form-encoded bodies and parameters. A JSON body writes it as the escape `\ud800`, which is valid JSON, and a multipart part is not checked (`FormData` writes U+FFFD).
 
 ## Cookies and `style: cookie`
 
-A cookie parameter without `style: cookie` is serialized as it always was (the default style is `form`): a primitive is `name=value`, an array is comma-joined into one cookie (`color=blue,black,brown`), an empty array is `color=`, and an object is a `RequestBuildError`. A comma in such a value is tolerated; the rules for the value are in [Header and cookie values](#header-and-cookie-values).
+A cookie parameter without `style: cookie` is serialized as it always was (the default style is `form`): a primitive is `name=value`, an array is comma-joined into one cookie (`color=blue,black,brown`), an empty array is `color=`, and an object is a `RequestBuildError`.
+
+- **A value the `Cookie` header can carry is sent as it is**, `%`, `=`, a comma and U+0080 to U+00FF included: `100%` is `note=100%`.
+- **Any other value is percent-encoded** (one with a space, `;`, `"`, `\`, a control character or a character above U+00FF), a `%` in it as `%25`, and each item of an array on its own, joined with raw commas: `a b;c` is `note=a%20b%3Bc`, `50% off` is `note=50%25%20off` and `["a,b", "c d"]` is `note=a%2Cb,c%20d`. Decoded once, it is the value again.
+- **A server that decodes its cookies** also decodes a value that was sent as it is: it reads `%41` as `A`. Give such a server a value with a `%` already encoded (`%2541`).
 
 `style: cookie` (OpenAPI 3.2) writes name/value pairs separated by `; ` in the `Cookie` header, with each value as given (no percent-encoding). `explode` defaults to `true`:
 
@@ -556,7 +622,44 @@ request.cookies; // { id: 'abc', color: 'blue', R: '100', G: '200', B: '150' }
 
 ## Errors
 
-All failures throw `RequestBuildError` (with a `context` object): missing required parameters, `null` where a primitive is needed, objects in plain query slots, header injection attempts, invalid cookie names, non-http base URLs, unresolved path placeholders, and the cases below.
+Every failure is a `RequestBuildError` with a `code`, so a program need not read the message, and a `context` object. A code keeps its meaning; a later release can add one, so treat a code you do not know like any other refusal. The type is `RequestBuildErrorCode`.
+
+```typescript
+import { RequestBuildError, buildHttpRequest } from "mcp-from-openapi";
+
+try {
+  buildHttpRequest(tool, input);
+} catch (error) {
+  if (error instanceof RequestBuildError && error.code === "MISSING_PARAMETER") {
+    askFor(error.context?.["inputKey"]);
+  } else throw error;
+}
+```
+
+| `code` | What was refused |
+| --- | --- |
+| `INVALID_TOOL` | The tool is not of the shape the generator makes: its metadata, its path, or an entry of its mapper |
+| `INVALID_METHOD` | The method is no HTTP token, or is `CONNECT` |
+| `INVALID_BASE_URL` | The base URL is not http(s), has no host, or has a fragment; or it is a server URL of the document with a query |
+| `UNRESOLVED_SERVER_VARIABLE` | A variable of the server URL has no default |
+| `INVALID_MEDIA_TYPE` | The `contentType` of a mapper entry names no media type |
+| `INVALID_ENCODING_OBJECT` | An Encoding Object that cannot be read |
+| `INVALID_HEADER_NAME`, `INVALID_COOKIE_NAME` | A name that is no token |
+| `UNSUPPORTED_RUNTIME` | The runtime has no `FormData` or `Blob` |
+| `INVALID_INPUT` | The input is not an object |
+| `MISSING_PARAMETER` | A required parameter has no value |
+| `UNRESOLVED_PATH_PARAMETER` | A `{name}` of the path has no value |
+| `INVALID_PATH` | The path would name another resource: a value that is empty, `.` or `..`, or holds a `/` or `\` |
+| `UNSUPPORTED_VALUE` | A value its place, `style` or media type has no form for, such as an object where a text goes |
+| `UNSUPPORTED_FILE` | A file or bytes where only a text or JSON can be sent |
+| `INVALID_JSON` | A value JSON has no text for: a cycle, a BigInt, too deep or too long |
+| `INVALID_TEXT` | A text with a lone surrogate |
+| `INVALID_HEADER_VALUE`, `INVALID_COOKIE_VALUE` | A character a header or a cookie cannot carry |
+| `RESERVED_NAME` | A name in the input that another parameter, field or credential of the tool has, or the query of the path key or of a `baseUrl` |
+| `WHOLE_QUERY_CONFLICT` | A credential, or a query in the path key, beside a whole query that is one value |
+| `REQUEST_BUILD_FAILED` | An error you made without a code; the library makes none |
+
+Among the refusals: a missing required parameter, `null` where a primitive is needed, objects in plain query slots, header injection attempts, invalid cookie names, non-http base URLs, unresolved path placeholders, and the cases below.
 
 - **A method that is not an RFC 9110 token** (empty, or containing a space, CR or LF): `context.method` holds the value. The method comes from a document, so nothing that could end a request line reaches the wire.
 - **`CONNECT`**, in any case: it opens a tunnel instead of sending a request, so the builder never sends it. The generator already ignores a `CONNECT` operation (`REFUSED_METHOD`); this guards tools built by hand.
@@ -565,12 +668,14 @@ All failures throw `RequestBuildError` (with a `context` object): missing requir
 - **A path value that is not one segment**: one with a `/` (unless `allowPathSlashes` is set) or a `\`, or, with `allowPathSlashes`, one with an empty, `.` or `..` segment (also written with `%2e`, or with something after a `;`). The message names the parameter, not the value; `context` holds `param`, `inputKey` and `location`. See [Path values](#path-values).
 - **A whole-query entry that is not allowed** (checked first, whatever the input): `wholeQuery` on an entry that is not a non-security `query` entry, a second whole-query entry, one without a media type, or a whole-query entry next to another non-security `query` entry. `context` holds `param`, `inputKey` and `location` (`conflictsWith` for the last).
 - **A missing or invalid media type**: a whole-query entry whose `serialization.contentType` is missing or is not a non-empty string (reported whatever the input holds), or a `content` entry whose `serialization.contentType` is not a non-empty string (reported when its value is given). `context` holds `param`, `inputKey` and `location`.
-- **A value its media type cannot carry**: an `application/x-www-form-urlencoded` parameter that is not an object, or any other media type given something that is not a string, number, boolean or bigint (`context.contentType` holds the media type); an array item in a form that is not a primitive.
+- **A value its media type cannot carry**: an `application/x-www-form-urlencoded` parameter that is not an object, or any other media type given something that is not a string, number, boolean or bigint (`context.contentType` holds the media type).
+- **A file or bytes** where a text or JSON is written ([Body media types](#body-media-types)).
+- **A base URL that is refused**: `context.baseUrl` holds it as the message shows it, up to its `?` or `#` and with `***` for a user name and a password.
 - **A value that is not JSON**: a cycle, a nesting deeper than 1,000 levels, a JSON text longer than V8's maximum string length, a BigInt, a function, or whatever a throwing `toJSON`, getter or proxy raises while the value is read (a getter that throws used to escape as its own error; it is a `RequestBuildError` now). `context` holds `param` and `location`.
 - **A credential added to a whole query that has no pairs** (JSON or other media type): `context` holds `param`, `location` and `wholeQuery` (the whole-query parameter's name).
 - **A name the input chooses that the tool reserves**: a form whole query, an exploded form object in the query, an exploded `style: cookie` object or a form or multipart field with an Encoding Object that names a credential or a sibling parameter or field, or two cookie objects naming one cookie (`context` holds `param`, `inputKey`, `location`, `name`, `reservedBy`; see [Names the input chooses](#names-the-input-chooses)).
 - **An Encoding Object that cannot be applied**: a map or an entry that is not an object, a `style` that is not a string, an `explode` or `allowReserved` that is not a boolean, a `contentType` that names no media type, or `headers` that is not an object (for these, `context` holds `param`, `inputKey`, `location` and `field`); a `deepObject` field that holds an array of objects, or an array item that is an object under any other style; an object under a `contentType` that needs a string (`text/plain`); a part header with an invalid name or value (see [Encoding Objects](#encoding-objects)).
-- **A cookie that cannot be sent**: `style: cookie` with `explode: false` for an array or an object (`context.style` is `cookie`), a cookie name that is not an RFC 6265 token, or a value with a character its kind of cookie cannot carry (including a JSON string or object in a `content` cookie; see [Header and cookie values](#header-and-cookie-values)).
+- **A cookie that cannot be sent**: `style: cookie` with `explode: false` for an array or an object (`context.style` is `cookie`), a cookie name that is not an RFC 6265 token, or, for a credential, `style: cookie` and `content` other than a form, a value with a character that kind of cookie cannot carry (including a JSON string or object in a `content` cookie; see [Header and cookie values](#header-and-cookie-values)).
 - **A header that cannot be sent**: a name that is not an RFC 7230 token, CR, LF or NUL in the value, or any other character a header value cannot hold (`context.header`).
 - **A lone surrogate** in a value or name that is percent-encoded or form-encoded (`context` holds `param` and `location`).
 

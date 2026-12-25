@@ -253,7 +253,7 @@ Warnings:
 | `INVALID_FIELD_TYPE` | An operation's `summary` or `description` is not text, such as `summary: 2024` or an empty `summary:` in YAML (`null`). It is read as absent: the tool has no `title` from it, and its description comes from what is left. Or its `requestBody`, or the `content` of one, is not an object: the tool takes no body input. For the other fields the code is an error (see above) |
 | `INVALID_SCHEMA` | A schema holds a mistake. Either a keyword has a value JSON Schema does not allow (`type: int`, `required: true` on a property, `minLength: '1'`, a `pattern` no validator can compile), or one a validator refuses all the same (`enum: []`): it is left out of the tool ([what is left out](./openapi-versions.md#a-mistake-in-a-schema-costs-its-keyword-not-the-tools)). Or where a schema belongs there is something else, such as `null` for an empty `name:` in YAML: it is read as `{}`, which accepts any value. The message says what the value is and what was made of it. Reported once for each place, also when many operations use the schema, at the place it is written (`/components/schemas/Pet/properties/name`), for the schemas generation reads: parameters, the media type used of each request body and response, and `itemSchema` |
 | `UNRESOLVED_REFERENCE` | A `$ref` within the document leads to nothing: `#/components/schemas/Nope`, or `#size` where no schema has that `$anchor` ([names of a schema](./openapi-versions.md#a-ref-to-a-name-of-a-schema)). A schema there is read as `{}`, which accepts any value, and a parameter, request body, response, media type or path item as an empty object. Reported at the place of the `$ref`, for what generation reads |
-| `INVALID_SERVER_URL` | A server URL (of the document, a path item or an operation) has a query or a fragment, which OpenAPI does not allow: the path of an operation belongs at the end of the URL, where it would be a part of the query or fragment and not go where the document means it. Pass a `baseUrl` without one |
+| `INVALID_SERVER_URL` | A server URL (of the document, a path item or an operation) has a query or a fragment, which OpenAPI does not allow: the path of an operation is added to its end. `buildHttpRequest` refuses it (`INVALID_BASE_URL`): pass a `baseUrl` without one |
 | `PATH_FRAGMENT_IGNORED` | The key of a path has a fragment (`/bucket#acl`), which a request never sends |
 | `PATH_ITEM_NOT_OBJECT` | A path item is not an object; it holds no operations |
 | `METHOD_CASE_VARIANT` | An `additionalOperations` key is another case of a method that has its own field (`post`, `Get`); the library sends such a method upper-cased, so the key is ignored |
@@ -282,7 +282,7 @@ interface BuiltHttpRequest {
   url: string; // base + expanded path + encoded query; authoritative: send this
   method: string; // standard methods upper-case; additionalOperations methods as written
   headers: Record<string, string>;
-  query: Record<string, string[]>; // pairs as sent (unencoded); {} for a non-form whole query
+  query: Record<string, string[]>; // pairs as sent (unencoded), those of the path key first; {} for a non-form whole query
   queryString?: string; // the query exactly as in `url`; set only for a non-form whole query ('' when empty)
   cookies: Record<string, string>; // one value per name; the Cookie header carries every pair
   contentType?: string;
@@ -291,7 +291,7 @@ interface BuiltHttpRequest {
 }
 ```
 
-Input values are read as own properties. It refuses a name the input chooses that the tool reserves for a credential or a sibling parameter, a header value or cookie value that cannot be sent, and a lone surrogate; it leaves a `null` property out of a form. It applies the Encoding Objects of form and multipart bodies and the `allowReserved` rules (`& = + # [ ]` are never left raw in a query value). A list in a multipart body is one part per item, and an object a part with `Content-Type: application/json`. A multipart body is a `FormData`, or a `Blob` the builder writes (with `content-type` and its boundary in `headers`) when a part needs a `Content-Type` or a header `FormData` cannot write. For `content` parameters, whole-query parameters (`wholeQuery`) and `style: cookie`, see [Request Builder](./request-builder.md). A `queryString` is never to be re-parsed as name/value pairs: [Do not rebuild the query string](./request-builder.md#do-not-rebuild-the-query-string).
+Input values are read as own properties. It refuses a name the input chooses that the tool reserves for a credential or a sibling parameter, a header value or cookie value that cannot be sent, a file or bytes inside JSON, and a lone surrogate; it leaves a `null` property out of a form. A refusal is a `RequestBuildError`, whose `code` (`RequestBuildErrorCode`) says [which kind it is](./request-builder.md#errors). It applies the Encoding Objects of form and multipart bodies and the `allowReserved` rules (`& = + # [ ]` are never left raw in a query value). A list in a multipart body is one part per item, and an object a part with `Content-Type: application/json`. A multipart body is a `FormData`, or a `Blob` the builder writes (with `content-type` and its boundary in `headers`) when a part needs a `Content-Type` or a header `FormData` cannot write. For `content` parameters, whole-query parameters (`wholeQuery`) and `style: cookie`, see [Request Builder](./request-builder.md). A `queryString` is never to be re-parsed as name/value pairs: [Do not rebuild the query string](./request-builder.md#do-not-rebuild-the-query-string).
 
 ### applyClientTarget
 
@@ -788,6 +788,7 @@ interface ServerInfo {
   name?: string; // OpenAPI 3.2 Server Object `name`, when the document gives a string; kept when `baseUrl` replaces the URL
   description?: string;
   variables?: Record<string, ServerVariableObject>;
+  fromBaseUrl?: boolean; // `true` when `url` is a `LoadOptions.baseUrl` with a query, which `buildHttpRequest` then allows; only the generator sets it
 }
 ```
 

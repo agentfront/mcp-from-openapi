@@ -17,6 +17,7 @@ import {
   pointerTargetProblem,
   readSelfField,
   redactUserInfo,
+  shownUrl,
   refParserScopesIds,
   userInfoOf,
   resolveDocumentBase,
@@ -128,6 +129,14 @@ describe('parseDocumentUri', () => {
     expect(() => parseDocumentUri('a\nb')).toThrow('found "a\\nb"');
   });
 
+  it('shows no query, in the message or the context', () => {
+    const shown = 'https://example.com/x.json?...#/info';
+    const parse = () => parseDocumentUri('https://example.com/x.json?token=hunter2#/info');
+
+    expect(parse).toThrow(`LoadOptions.documentUri must not contain a fragment, found "${shown}"`);
+    expect(parse).toThrow(expect.objectContaining({ context: { documentUri: `"${shown}"` } }));
+  });
+
   it('never quotes user information, in the message or the context', () => {
     for (const value of [
       'https://admin:hunter2@example.com/x',
@@ -138,6 +147,9 @@ describe('parseDocumentUri', () => {
       'https:admin:hunter2@example.com/spec.yaml',
       'https:\\\\admin:hunter2@example.com\\spec.yaml',
       'https://admin:hunter 2@example.com/spec.yaml',
+      'https://admin:x/hunter2@example.com/spec.yaml',
+      'https://admin:12/hunter2@example.com/spec.yaml#',
+      'admin:hunter2@example.com/spec.yaml',
     ]) {
       try {
         parseDocumentUri(value);
@@ -192,6 +204,37 @@ describe('redactUserInfo', () => {
     ['/a@b', '/a@b'],
   ])('redacts %p', (value, shown) => {
     expect(redactUserInfo(value)).toBe(shown);
+  });
+});
+
+describe('shownUrl', () => {
+  it.each([
+    // The query, which can hold a key or a signature
+    ['https://example.com/a.json?api_key=s3cr3t&x=a@b', 'https://example.com/a.json?...'],
+    ['https://example.com/a.json?api_key=s3cr3t#/info', 'https://example.com/a.json?...#/info'],
+    ['https://u:s3cr3t@example.com/a.json?k=s3cr3t', 'https://***@example.com/a.json?...'],
+    ['https://example.com:99999/?k=s3cr3t', 'https://example.com:99999/?...'],
+    // An `@` in the path of a URL a parser reads
+    ['https://cdn.example.com/npm/@scope/pkg@2/openapi.json', 'https://cdn.example.com/npm/@scope/pkg@2/openapi.json'],
+    ['https://[::1]/pkg@2/x.json', 'https://[::1]/pkg@2/x.json'],
+    ['file:///C:/specs/pkg@2/openapi.json', 'file:///C:/specs/pkg@2/openapi.json'],
+    // Behind a port it can be the end of a password that starts with digits
+    ['https://user:12/s3cr3t@example.com/x.json?k=a@b', 'https://***@example.com/x.json?...'],
+    ['https://user:/s3cr3t@example.com', 'https://***@example.com'],
+    ['https://user:1\t2/s3cr3t@example.com', 'https://***@example.com'],
+    ['https://user@corp.test:12/s3cr3t@example.com/x', 'https://***@example.com/x'],
+    ['https:\\\\user:12\\s3cr3t@example.com', 'https:\\\\***@example.com'],
+    ['http://localhost:4873/pkg@2/x.json', 'http://***@2/x.json'],
+    ['http://localhost:4873/x.json?mail=a@b', 'http://localhost:4873/x.json?...'],
+    // No URL, or one without a host: a password with a `/` or a `?`, or a user name in the place of the scheme
+    ['https://user:p/s3cr3t@example.com/x', 'https://***@example.com/x'],
+    ['https://user:p?s3cr3t@example.com/x?k=s3cr3t', 'https://***@example.com/x?...'],
+    ['user:s3cr3t@example.com/x', '***@example.com/x'],
+    ['file://u:s3cr3t@h/x', 'file://***@h/x'],
+    ['openapi.json', 'openapi.json'],
+    ['a\nb', 'a\nb'],
+  ])('shows %p as %p', (value, shown) => {
+    expect(shownUrl(value)).toBe(shown);
   });
 });
 

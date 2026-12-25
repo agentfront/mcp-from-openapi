@@ -17,6 +17,7 @@ export type { BuildHttpRequestOptions, BuiltHttpRequest } from './request-builde
 export { toSdkTool } from './sdk';
 export type { SdkToolConfig, SdkSchemaWrapper } from './sdk';
 export { OpenAPIToolError, RequestBuildError } from './errors';
+export type { RequestBuildErrorCode } from './errors';
 export type {
   JsonSchema,
   McpOpenAPITool,

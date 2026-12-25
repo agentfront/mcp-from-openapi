@@ -153,6 +153,8 @@ import {
   resolveDocumentBase,
   resolveSecuritySchemeUri,
   retrievalUriOf,
+  shownUrl,
+  withoutQuery,
   type DocumentBase,
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
@@ -525,14 +527,6 @@ function parseUrl(url: string): URL | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * `url` with its query shown as `?...`: a spec URL can carry a token there,
- * and a relative reference never inherits it. The fragment is kept.
- */
-function withoutQuery(url: string): string {
-  return url.replace(/\?[^#]*/s, '?...');
 }
 
 /** The URL a document's own `$id` names, as `$RefParser` scopes it: absolute, or resolved against `base` */
@@ -1439,9 +1433,10 @@ export class OpenAPIToolGenerator {
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
    *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, where
-   *      the path of an operation has no place; requests need a `baseUrl`
-   *      without one. `PATH_FRAGMENT_IGNORED`: a path has a fragment, which a
-   *      request never sends. Both are also validator warnings;
+   *      the path of an operation has no place: `buildHttpRequest` refuses
+   *      it, and needs a `baseUrl` without one. `PATH_FRAGMENT_IGNORED`: a
+   *      path has a fragment, which a request never sends. Both are also
+   *      validator warnings;
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
    *      `itemSchema` (a streamed upload); the tool takes no body input;
    *    - `INVALID_FIELD_TYPE`: a field has another type than the
@@ -1535,7 +1530,7 @@ export class OpenAPIToolGenerator {
 
       if (!response.ok) {
         throw new LoadError(`Failed to fetch OpenAPI spec from URL: ${response.status} ${response.statusText}`, {
-          url,
+          url: shownUrl(url),
           status: response.status,
         });
       }
@@ -1556,7 +1551,7 @@ export class OpenAPIToolGenerator {
         throw error;
       }
       throw new LoadError(`Failed to load OpenAPI spec from URL: ${parserMessage(error)}`, {
-        url,
+        url: shownUrl(url),
         originalError: error,
       });
     }
@@ -3797,6 +3792,8 @@ export class OpenAPIToolGenerator {
     const servers = [operation.servers, pathItemServers, document.servers]
       .map((list) => (Array.isArray(list) ? list.filter(isSpecObject) : []))
       .find((list) => list.length > 0);
+    // A request may have a query in the host's URL, and none in a document's
+    const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {
       metadata.servers = servers.map((server) => {
         // OpenAPI 3.2 `name`, when the document gives a string
@@ -3807,10 +3804,11 @@ export class OpenAPIToolGenerator {
           description: server['description'] as string | undefined,
           // A parsed document's maps hold no `undefined` values
           variables: server['variables'] as ServerInfo['variables'],
+          ...mark,
         };
       });
     } else if (this.options.baseUrl) {
-      metadata.servers = [{ url: this.options.baseUrl }];
+      metadata.servers = [{ url: this.options.baseUrl, ...mark }];
     }
 
     // Response status codes (0 for `default`); a range (`'2XX'`) is a string, listed apart

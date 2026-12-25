@@ -275,8 +275,8 @@ describe('what a request cannot say is a warning', () => {
       await generator.generateTools();
       const messages = generator.getDiagnostics().map(({ message }) => message);
       expect(messages[0]).toBe(
-        'A server URL must not have a query: the path of an operation belongs at the end of the URL, where it would ' +
-          'be a part of the query and not go where the document means it; pass a baseUrl without one',
+        'A server URL must not have a query: the path of an operation is added to its end, where it would be a part ' +
+          'of the query, so buildHttpRequest refuses the URL; pass a baseUrl without one',
       );
       expect(messages[1]).toContain('must not have a fragment');
       expect(messages.join()).not.toContain('s3cret');

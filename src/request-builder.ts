@@ -1,10 +1,11 @@
 import type { McpOpenAPITool, ParameterLocation, ParameterMapper } from './types';
-import { RequestBuildError } from './errors';
+import { RequestBuildError, type RequestBuildErrorCode } from './errors';
+import { queryOf, readBaseUrl, readPairs, readPathKey } from './request-url';
 import { describeValue, isDotSegment, isHttpToken, isRefusedMethod, setOwnProperty, wireMethod } from 'openapi-spec';
 import {
   FORM_URLENCODED,
-  JSON_MEDIA_TYPE,
   classifyMediaType,
+  classifySequentialJson,
   isMediaRange,
   mediaTypeEssence,
   mediaTypeList,
@@ -16,7 +17,8 @@ import {
 export interface BuildHttpRequestOptions {
   /**
    * Base URL for the request. Overrides the tool's `metadata.servers[0].url`.
-   * Must be empty (relative request) or an http/https URL.
+   * Must be empty (relative request) or an http/https URL without a fragment.
+   * The path is added to its end, also behind a query (`?url=` of a proxy).
    */
   baseUrl?: string;
 
@@ -60,7 +62,8 @@ export interface BuiltHttpRequest {
   headers: Record<string, string>;
 
   /**
-   * Query parameters as sent: unencoded values, one array per name.
+   * Query parameters as sent: unencoded values, one array per name. Those the
+   * document wrote behind the path (`/feed?format=json`) are the first.
    *
    * A whole-query parameter (`mapper.wholeQuery`, OpenAPI 3.2
    * `in: querystring`) in `application/x-www-form-urlencoded` contributes its
@@ -89,12 +92,16 @@ export interface BuiltHttpRequest {
    */
   cookies: Record<string, string>;
 
-  /** Selected request body content type (also in headers, except multipart) */
+  /**
+   * Selected request body content type (also in headers, except multipart):
+   * the document's, or, where that is a range, the one the value is sent in
+   */
   contentType?: string;
 
   /**
    * Serialized body ready for fetch: a JSON/form-urlencoded/text string, a
-   * `FormData` for multipart, the raw value for binary bodies, or undefined.
+   * `FormData` for multipart, the raw value for binary bodies and for bytes
+   * in a media type that is no form and no JSON, or undefined.
    * A multipart body with a part header `FormData` cannot write (a text
    * part's `Content-Type`, as that of an object, or a header from an
    * Encoding Object) is a `Blob` written by the builder, whose type and
@@ -120,6 +127,7 @@ function assertWellFormed(text: string, param: string, location: string): void {
     throw new RequestBuildError(
       `${location} parameter '${param}' contains a lone surrogate (an unpaired UTF-16 code unit), which has no UTF-8 encoding`,
       { param, location },
+      'INVALID_TEXT',
     );
   }
 }
@@ -259,8 +267,27 @@ function formEncode(pairs: ReadonlyArray<FormPair>, location: string, isQueryStr
   return params.toString();
 }
 
+/** A value whose properties are read: an object that is no list, and no file or bytes */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !isBytes(value);
+}
+
+/** Whether a value is a file (a `File` is a `Blob`) */
+function isBlob(value: unknown): value is Blob {
+  return typeof Blob !== 'undefined' && value instanceof Blob;
+}
+
+/**
+ * Whether a value is a file or bytes. `JSON.stringify` writes `{}` for most of them, or one property for each byte, so
+ * they are sent only where bytes can be: as a part of a multipart body, or as a whole body.
+ */
+function isBytes(value: unknown): boolean {
+  return (
+    isBlob(value) ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value) ||
+    (typeof ReadableStream !== 'undefined' && value instanceof ReadableStream)
+  );
 }
 
 /**
@@ -272,11 +299,18 @@ type ErrorContext = { inputKey?: string };
 
 function primitiveString(value: unknown, paramName: string, location: string, context: ErrorContext = {}): string {
   if (value === null || value === undefined || typeof value === 'object') {
+    const isFile = isBytes(value);
+    const received = isFile
+      ? 'a file or bytes'
+      : Array.isArray(value)
+        ? 'an array'
+        : value === null
+          ? 'null'
+          : typeof value;
     throw new RequestBuildError(
-      `${location} parameter '${paramName}' must serialize to a primitive; received ${
-        value === null ? 'null' : Array.isArray(value) ? 'an array' : typeof value
-      }`,
+      `${location} parameter '${paramName}' must serialize to a primitive; received ${received}`,
       { param: paramName, location, ...context },
+      isFile ? 'UNSUPPORTED_FILE' : 'UNSUPPORTED_VALUE',
     );
   }
   return String(value);
@@ -374,11 +408,11 @@ function withoutParameters(segment: string): string {
  */
 function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boolean): string {
   const fail = (reason: string): never => {
-    throw new RequestBuildError(`path parameter '${mapper.key}' (input key '${mapper.inputKey}') ${reason}`, {
-      param: mapper.key,
-      inputKey: mapper.inputKey,
-      location: 'path',
-    });
+    throw new RequestBuildError(
+      `path parameter '${mapper.key}' (input key '${mapper.inputKey}') ${reason}`,
+      { param: mapper.key, inputKey: mapper.inputKey, location: 'path' },
+      'INVALID_PATH',
+    );
   };
   if (text.includes('\\') || (!allowSlashes && text.includes('/'))) {
     fail(
@@ -455,9 +489,7 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
  * query string, the form body, or not at all (multipart parts). Names may
  * gain deepObject brackets. A value joined with commas comes with the texts
  * it was joined from, which {@link queryText} encodes one by one; a value
- * joined with a space or `|` does not, nor does an object of those two
- * styles, which is joined with commas, not with the delimiter the table gives
- * (a known gap, kept as it is on the wire).
+ * joined with a space or `|` does not.
  *
  * Where the OpenAPI style table gives a value, this is it. Its _n/a_ cells
  * are undefined by the specification; what this writes for them predates
@@ -502,6 +534,7 @@ function serializeQueryPairs(
       throw new RequestBuildError(
         `${location} parameter '${name}' has style deepObject, which has no form for an array of objects: OpenAPI defines deepObject for an object with primitive properties, and servers write the items of an array differently (${name}[0][key]=value, ${name}[][key]=value)`,
         { param: name, location, style: 'deepObject', ...context },
+        'UNSUPPORTED_VALUE',
       );
     }
     return str(v);
@@ -551,7 +584,7 @@ function serializeQueryPairs(
       });
     }
     const texts = entries.flatMap(([k, v]) => [k, str(v)]);
-    return [[name, texts.join(','), delimiter === ',' ? texts : undefined]];
+    return [[name, texts.join(delimiter), delimiter === ',' ? texts : undefined]];
   }
 
   return [[name, str(value)]];
@@ -603,6 +636,7 @@ function serializeCookieStyle(
         Array.isArray(value) ? 'an array' : 'an object'
       } (n/a in the OpenAPI style table: it would need commas, which the Cookie header forbids)`,
       { param: name, location: 'cookie', style: 'cookie' },
+      'UNSUPPORTED_VALUE',
     );
   }
   if (Array.isArray(value)) {
@@ -623,14 +657,19 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
   // Header NAMES come from the spec (mapper.key) — untrusted under
   // secureDefaults, so they get the RFC 7230 token check too.
   if (!/^[\w!#$%&'*+\-.^`|~]+$/.test(name)) {
-    throw new RequestBuildError(`Invalid header name '${name}' (RFC 7230 token required)`, { header: name, ...context });
+    throw new RequestBuildError(
+      `Invalid header name '${name}' (RFC 7230 token required)`,
+      { header: name, ...context },
+      'INVALID_HEADER_NAME',
+    );
   }
   // eslint-disable-next-line no-control-regex
   if (/[\r\n\x00]/.test(value)) {
-    throw new RequestBuildError(`Header '${name}' value contains control characters (possible header injection)`, {
-      header: name,
-      ...context,
-    });
+    throw new RequestBuildError(
+      `Header '${name}' value contains control characters (possible header injection)`,
+      { header: name, ...context },
+      'INVALID_HEADER_VALUE',
+    );
   }
   // RFC 9110 field-value: tab, space, visible ASCII and obs-text (0x80-0xFF).
   // Anything else (another control, DEL, a character above U+00FF) is
@@ -643,40 +682,58 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
     throw new RequestBuildError(
       `Header '${name}' value contains U+${codePoint} at index ${invalid.index}, which a header value cannot hold (only tab, space, visible ASCII and U+0080 to U+00FF)`,
       { header: name, ...context },
+      'INVALID_HEADER_VALUE',
     );
   }
 }
 
 export function assertCookieName(name: string): void {
   if (!/^[\w!#$%&'*+\-.^`|~]+$/.test(name)) {
-    throw new RequestBuildError(`Invalid cookie name '${name}' (RFC 6265 token required)`, { cookie: name });
+    throw new RequestBuildError(
+      `Invalid cookie name '${name}' (RFC 6265 token required)`,
+      { cookie: name },
+      'INVALID_COOKIE_NAME',
+    );
   }
 }
 
 /**
- * Values are sent VERBATIM (no percent-encoding — '=' etc. are legal
- * cookie-octets and servers compare raw values), so characters that break the
- * Cookie header structure must fail loudly.
+ * What breaks the Cookie header: a CTL, whitespace, DQUOTE, semicolon or backslash, and a character above U+00FF, which
+ * no header can carry. Comma and the bytes 0x80-0xFF are tolerated, because arrays have always been comma-joined.
+ */
+// eslint-disable-next-line no-control-regex
+const BREAKS_COOKIE = /[\x00-\x1f\x7f\s";\\]|[^\x00-\xff]/;
+
+/**
+ * A value is sent as it is ('=' etc. are legal cookie-octets and servers
+ * compare raw values), so characters that break the Cookie header structure
+ * must fail loudly.
  *
- * - `strict` (`style: cookie` and `content` cookies, new in this form): only
- *   RFC 6265 cookie-octets, `%x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E`.
- * - Otherwise (cookie parameters without `style: cookie`, as they have always
- *   been checked): no CTL, whitespace, DQUOTE, semicolon or backslash, and no
- *   character above U+00FF, which no header can carry. Comma and the bytes
- *   0x80-0xFF are tolerated, because arrays have always been comma-joined.
+ * - `strict` (`style: cookie` and `content` cookies): only RFC 6265
+ *   cookie-octets, `%x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E`.
+ * - Otherwise (a credential, and the texts {@link formCookieValue} gives):
+ *   nothing that {@link BREAKS_COOKIE}.
  */
 export function assertCookieValue(name: string, value: string, strict = false): void {
-  if (
-    strict
-      ? !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$/.test(value)
-      : // eslint-disable-next-line no-control-regex
-        /[\x00-\x1f\x7f\s";\\]|[^\x00-\xff]/.test(value)
-  ) {
+  if (strict ? !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$/.test(value) : BREAKS_COOKIE.test(value)) {
     throw new RequestBuildError(
       `Cookie '${name}' value contains characters that break the Cookie header (RFC 6265 cookie-octet violation)`,
       { cookie: name },
+      'INVALID_COOKIE_VALUE',
     );
   }
+}
+
+/**
+ * The value of a cookie parameter with the default style `form`, a list joined with commas. A value the header can carry
+ * is sent as it is. Any other is percent-encoded (OpenAPI 3.2.0 Appendix D.1: "If automatic percent-encoding is desired,
+ * `style: "form"` ... provides this behavior"), each item of a list by itself, a `%` as `%25`: decoded once, it is the
+ * value that was given. In a value sent as it is a `%` stays one, so a server that decodes its cookies reads `%41` as `A`.
+ */
+function formCookieValue(name: string, value: unknown): string {
+  const texts = (Array.isArray(value) ? value : [value]).map((item) => primitiveString(item, name, 'cookie'));
+  const plain = texts.join(',');
+  return BREAKS_COOKIE.test(plain) ? texts.map((text) => percentEncode(text, name, 'cookie')).join(',') : plain;
 }
 
 /**
@@ -706,30 +763,6 @@ function formatSecurityValue(mapper: ParameterMapper, value: string): string {
 }
 
 /**
- * Resolve the tool's first server URL, substituting `{variable}` templates
- * with their spec-declared defaults. Variables without defaults are left in
- * place and caught by the unresolved-template guard in buildHttpRequest.
- */
-function resolveServerUrl(tool: McpOpenAPITool): string {
-  const server = tool.metadata.servers?.[0];
-  if (!server) return '';
-  if (typeof server.url !== 'string') {
-    throw new RequestBuildError(`Server URL must be a string; received ${describeValue(server.url)}`, {
-      baseUrl: server.url,
-    });
-  }
-  let url = server.url;
-  if (server.variables) {
-    for (const [name, variable] of Object.entries(server.variables)) {
-      if (variable && typeof variable.default === 'string') {
-        url = url.replaceAll(`{${name}}`, variable.default);
-      }
-    }
-  }
-  return url;
-}
-
-/**
  * Deepest nesting {@link jsonText} serializes: the limit `copyJsonValue`
  * applies to spec values. Far beyond any real parameter, and far below the
  * depth at which `JSON.stringify` exhausts the stack.
@@ -755,6 +788,9 @@ const MAX_JSON_TEXT_LENGTH = 2 ** 29 - 24;
  * object reached again through another reference (shared, not cyclic) is not
  * walked again: its height and length bound are remembered, so the walk is
  * linear in the distinct objects and their slots.
+ *
+ * Returns whether the text can hold a file or bytes: the walk met one, whose
+ * bytes it does not read, or an object with a `toJSON`, which can give one.
  */
 function assertJsonTree(
   root: unknown,
@@ -762,15 +798,17 @@ function assertJsonTree(
   location: string,
   context: ErrorContext = {},
   serialization = 'as JSON',
-): void {
-  if (root === null || typeof root !== 'object') return;
+): boolean {
+  if (root === null || typeof root !== 'object') return false;
+  if (isBytes(root)) return true;
   const fail = (reason: string): never => {
-    throw new RequestBuildError(`${location} parameter '${param}' cannot be serialized ${serialization}: ${reason}`, {
-      param,
-      location,
-      ...context,
-    });
+    throw new RequestBuildError(
+      `${location} parameter '${param}' cannot be serialized ${serialization}: ${reason}`,
+      { param, location, ...context },
+      'INVALID_JSON',
+    );
   };
+  let canHoldBytes = false;
   const tooDeep = `it nests deeper than ${MAX_JSON_DEPTH} levels`;
   const tooLong = `its JSON text would be longer than ${MAX_JSON_TEXT_LENGTH} characters`;
   const done = new Map<object, { height: number; length: number }>();
@@ -789,6 +827,7 @@ function assertJsonTree(
   const enter = (node: object): void => {
     if (stack.length >= MAX_JSON_DEPTH) fail(tooDeep);
     onPath.add(node);
+    if (typeof (node as { toJSON?: unknown }).toJSON === 'function') canHoldBytes = true;
     const keys = Array.isArray(node) ? undefined : Object.keys(node);
     const slots = keys === undefined ? (node as unknown[]).length : keys.length;
     stack.push({ node, keys, slots, next: 0, members: 0, height: 1, length: 2 });
@@ -808,6 +847,8 @@ function assertJsonTree(
       if (frame.members++ > 0) frame.length += 1;
       if (child === null || typeof child !== 'object') {
         frame.length += typeof child === 'string' ? child.length + 2 : 1;
+      } else if (isBytes(child)) {
+        canHoldBytes = true;
       } else {
         if (onPath.has(child)) fail('it contains itself (a cycle)');
         const known = done.get(child);
@@ -832,34 +873,55 @@ function assertJsonTree(
       if (parent.length > MAX_JSON_TEXT_LENGTH) fail(tooLong);
     }
   }
+  return canHoldBytes;
 }
+
+/** `JSON.stringify`, with a replacer that sees every value written */
+type JsonReplacer = ((key: string, value: unknown) => unknown) | undefined;
 
 /**
  * The JSON text of a parameter value (minimal whitespace, as `JSON.stringify`
- * writes it). A cyclic or too deeply nested value, and anything
- * `JSON.stringify` refuses (a BigInt, a throwing `toJSON`) or cannot represent
- * (a function), is a {@link RequestBuildError}.
+ * writes it, or the texts `write` gives). A cyclic or too deeply nested value,
+ * anything `JSON.stringify` refuses (a BigInt, a throwing `toJSON`) or cannot
+ * represent (a function), and a file or bytes in it, which it would write as
+ * `{}`, is a {@link RequestBuildError}. Bytes with a JSON form of their own
+ * (the `toJSON` of a Node `Buffer`) are written as that.
  */
-function jsonText(value: unknown, param: string, location: string, context: ErrorContext = {}): string {
+function jsonText(
+  value: unknown,
+  param: string,
+  location: string,
+  context: ErrorContext = {},
+  write: (value: unknown, replacer: JsonReplacer) => string | undefined = (tree, replacer) =>
+    JSON.stringify(tree, replacer),
+): string {
+  const refuseBytes = (_key: string, member: unknown): unknown => {
+    if (!isBytes(member)) return member;
+    throw new RequestBuildError(
+      `${location} parameter '${param}' cannot be serialized as JSON: it holds a file or bytes, which JSON has no form for (send the bytes as a text, such as base64, where the API takes one)`,
+      { param, location, ...context },
+      'UNSUPPORTED_FILE',
+    );
+  };
   let text: string | undefined;
   try {
     // The check reads the value too (a getter, a proxy), so it fails inside
     // the same boundary as JSON.stringify
-    assertJsonTree(value, param, location, context);
-    text = JSON.stringify(value);
+    text = write(value, assertJsonTree(value, param, location, context) ? refuseBytes : undefined);
   } catch (error) {
     if (error instanceof RequestBuildError) throw error;
     const reason = error instanceof Error ? error.message.split('\n', 1)[0] : describeValue(error);
-    throw new RequestBuildError(`${location} parameter '${param}' cannot be serialized as JSON: ${reason}`, {
-      param,
-      location,
-      ...context,
-    });
+    throw new RequestBuildError(
+      `${location} parameter '${param}' cannot be serialized as JSON: ${reason}`,
+      { param, location, ...context },
+      'INVALID_JSON',
+    );
   }
   if (text === undefined) {
     throw new RequestBuildError(
       `${location} parameter '${param}' has no JSON representation; received ${describeValue(value)}`,
       { param, location, ...context },
+      'INVALID_JSON',
     );
   }
   return text;
@@ -906,6 +968,7 @@ function fieldEncoding(owner: ParameterMapper, field: string): FieldEncoding | u
     throw new RequestBuildError(
       `${owner.type} parameter '${owner.key}' (input key '${owner.inputKey}') has an invalid Encoding Object for '${field}' in serialization.encoding: ${problem}`,
       { param: owner.key, inputKey: owner.inputKey, location: owner.type, field },
+      'INVALID_ENCODING_OBJECT',
     );
   };
   const map: unknown = owner.serialization?.encoding;
@@ -955,23 +1018,27 @@ interface FormContext {
   claim?: (field: string, name: string) => void;
 }
 
+/** The text of one value by the Encoding Object defaults: JSON for an object or an array, the string form of a primitive */
+function defaultText(value: unknown, field: string, location: string, context?: ErrorContext): string {
+  return value !== null && typeof value === 'object' && !isBytes(value)
+    ? jsonText(value, field, location, context)
+    : primitiveString(value, field, location, context);
+}
+
 /**
  * The text of one value serialized by content type (OpenAPI 3.2.1 "the
  * absence of all three of those fields is the equivalent of using `content`,
  * but with the media type specified in `contentType`"): the first media type
  * of an explicit `contentType`, read as a `content` parameter's is (JSON
- * text, a form string, or a primitive as it is); without one, the default
- * for the value's type: JSON text for an object or an array
- * (`application/json`), the string form of a primitive (`text/plain`).
+ * text, a form string, or a primitive as it is); without one, its
+ * {@link defaultText}.
  */
 function contentText(value: unknown, encoding: FieldEncoding, field: string, location: string, context: ErrorContext): string {
   if (encoding.contentTypes !== undefined) {
     // A form nested in a field is written without Encoding Objects or name checks
     return serializeContent(field, value, encoding.contentTypes[0], location, undefined, context);
   }
-  return value !== null && typeof value === 'object'
-    ? jsonText(value, field, location, context)
-    : primitiveString(value, field, location, context);
+  return defaultText(value, field, location, context);
 }
 
 /**
@@ -981,11 +1048,11 @@ function contentText(value: unknown, encoding: FieldEncoding, field: string, loc
  * property is left out, as for an absent parameter (a form has no way to
  * write null).
  *
- * A field without an Encoding Object is written as it always has been, by
- * the Encoding Object defaults (OpenAPI "Encoding Object" default
- * `contentType` table, "Encoding By Name"): an array gives one pair per item,
- * each item a primitive; an object is its JSON text (`application/json`);
- * any other value its string form (`text/plain`).
+ * A field without an Encoding Object is written by the Encoding Object
+ * defaults (OpenAPI "Encoding Object" default `contentType` table, "Encoding
+ * By Name"): an array gives one pair per item, and an object, or an array in
+ * an array, is its JSON text (`application/json`), any other value its string
+ * form (`text/plain`).
  *
  * A field with an Encoding Object follows it:
  *
@@ -1009,11 +1076,7 @@ function formPairs(value: Record<string, unknown>, location: string, context?: F
     const encoding = owner === undefined ? undefined : fieldEncoding(owner, k);
     const fieldPairs: FormPair[] = [];
     if (encoding === undefined) {
-      if (Array.isArray(v)) {
-        for (const item of v) fieldPairs.push([k, primitiveString(item, k, location)]);
-      } else {
-        fieldPairs.push([k, isPlainObject(v) ? jsonText(v, k, location) : String(v)]);
-      }
+      for (const item of Array.isArray(v) ? v : [v]) fieldPairs.push([k, defaultText(item, k, location)]);
     } else {
       const errorContext: ErrorContext = { inputKey: owner!.inputKey };
       if (encoding.styled) {
@@ -1068,9 +1131,11 @@ function serializeContent(
   }
   if (mediaClass === 'form') {
     if (!isPlainObject(value)) {
+      const [received, code] = refusedValue(value);
       throw new RequestBuildError(
-        `${location} parameter '${param}' is sent as ${FORM_URLENCODED}, which needs an object; received ${describeValue(value)}`,
+        `${location} parameter '${param}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
         { param, location, contentType, ...context },
+        code,
       );
     }
     return formEncode(formPairs(value, location, form), location);
@@ -1078,10 +1143,17 @@ function serializeContent(
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
     return String(value);
   }
+  const [received, code] = refusedValue(value);
   throw new RequestBuildError(
-    `${location} parameter '${param}' is sent as ${contentType}, which needs a string or another primitive; received ${describeValue(value)}`,
+    `${location} parameter '${param}' is sent as ${contentType}, which needs a string or another primitive; received ${received}`,
     { param, location, contentType, ...context },
+    code,
   );
+}
+
+/** A value its media type has no form for, as the message names it, and the code of the refusal */
+function refusedValue(value: unknown): [received: string, code: RequestBuildErrorCode] {
+  return isBytes(value) ? ['a file or bytes', 'UNSUPPORTED_FILE'] : [describeValue(value), 'UNSUPPORTED_VALUE'];
 }
 
 /** The form context of a parameter whose value is one form: every field is its own */
@@ -1101,9 +1173,9 @@ interface MultipartPart {
   headers: Array<[string, string]>;
 }
 
-/** A value sent as a file part: a Blob (a File included) or bytes */
-function isBinary(value: unknown): value is Blob | Uint8Array {
-  return (typeof Blob !== 'undefined' && value instanceof Blob) || value instanceof Uint8Array;
+/** A value sent as a file part: a Blob (a File included), an `ArrayBuffer`, or a view of one (a `Uint8Array`) */
+function isBinary(value: unknown): value is Blob | ArrayBuffer | ArrayBufferView {
+  return isBlob(value) || value instanceof ArrayBuffer || ArrayBuffer.isView(value);
 }
 
 /**
@@ -1111,9 +1183,13 @@ function isBinary(value: unknown): value is Blob | Uint8Array {
  * that has no type of its own takes `contentType` (one media type the
  * Encoding Object names), a File keeping its name.
  */
-function fileBlob(value: Blob | Uint8Array, contentType: string | undefined): Blob {
-  if (value instanceof Uint8Array) {
-    return new Blob([new Uint8Array(value)], contentType === undefined ? undefined : { type: contentType });
+function fileBlob(value: Blob | ArrayBuffer | ArrayBufferView, contentType: string | undefined): Blob {
+  if (!isBlob(value)) {
+    const bytes =
+      value instanceof ArrayBuffer
+        ? new Uint8Array(value)
+        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Blob([new Uint8Array(bytes)], contentType === undefined ? undefined : { type: contentType });
   }
   if (contentType === undefined || value.type !== '') return value;
   return typeof File !== 'undefined' && value instanceof File
@@ -1124,11 +1200,13 @@ function fileBlob(value: Blob | Uint8Array, contentType: string | undefined): Bl
 /**
  * The `Content-Type` an Encoding Object's `contentType` gives a part: its
  * first media type, unless that is a range (`image/*`), which names no one
- * type. It comes from the document, so it must be a sendable header value.
+ * type, but for a range of JSON types (`application/*+json`), whose value is
+ * JSON. It comes from the document, so it must be a sendable header value.
  */
 function partContentType(encoding: FieldEncoding, owner: ParameterMapper, field: string): string | undefined {
   const first = encoding.contentTypes?.[0];
-  if (first === undefined || isMediaRange(first)) return undefined;
+  if (first === undefined) return undefined;
+  if (isMediaRange(first)) return classifyMediaType(first) === 'json' ? 'application/json' : undefined;
   assertHeaderSafe('Content-Type', first, { param: owner.key, inputKey: owner.inputKey, location: 'body', field });
   return first;
 }
@@ -1170,6 +1248,7 @@ function partHeaders(encoding: FieldEncoding, owner: ParameterMapper, field: str
     throw new RequestBuildError(
       `body parameter '${owner.key}' (input key '${owner.inputKey}') has an invalid Encoding Object for '${field}' in serialization.encoding: headers must be an object; received ${describeValue(encoding.headers)}`,
       context,
+      'INVALID_ENCODING_OBJECT',
     );
   }
   const headers: Array<[string, string]> = [];
@@ -1290,9 +1369,13 @@ function crlfLines(text: string): string {
  * with its extra headers, separated by a random boundary.
  */
 function multipartBody(parts: MultipartPart[]): { body: Blob; boundary: string } {
-  /* c8 ignore next 3 -- Blob and crypto.randomUUID exist on Node >= 19; guard for exotic runtimes */
+  /* c8 ignore next 7 -- Blob and crypto.randomUUID exist on Node >= 19; guard for exotic runtimes */
   if (typeof Blob === 'undefined' || typeof globalThis.crypto?.randomUUID !== 'function') {
-    throw new RequestBuildError('A multipart/form-data body with part headers needs Blob and crypto.randomUUID in this runtime', {});
+    throw new RequestBuildError(
+      'A multipart/form-data body with part headers needs Blob and crypto.randomUUID in this runtime',
+      {},
+      'UNSUPPORTED_RUNTIME',
+    );
   }
   const boundary = `mcp-from-openapi-${globalThis.crypto.randomUUID().replaceAll('-', '')}`;
   const chunks: Array<string | Blob> = [];
@@ -1304,7 +1387,9 @@ function multipartBody(parts: MultipartPart[]): { body: Blob; boundary: string }
     } else {
       const filename = typeof File !== 'undefined' && part.value instanceof File ? part.value.name : 'blob';
       if (filename !== '') head += `; filename="${dispositionName(filename)}"`;
-      head += `\r\nContent-Type: ${part.value.type || 'application/octet-stream'}\r\n`;
+      const type = part.value.type || 'application/octet-stream';
+      assertHeaderSafe('Content-Type', type, { field: part.name });
+      head += `\r\nContent-Type: ${type}\r\n`;
     }
     for (const [name, value] of part.headers) head += `${name}: ${value}\r\n`;
     chunks.push(`${head}\r\n`, typeof part.value === 'string' ? crlfLines(part.value) : part.value, '\r\n');
@@ -1325,6 +1410,7 @@ function parameterMediaType(mapper: ParameterMapper): string | undefined {
     throw new RequestBuildError(
       `${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') has an invalid media type ${describeValue(contentType)} in serialization.contentType`,
       { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+      'INVALID_MEDIA_TYPE',
     );
   }
   return contentType;
@@ -1344,14 +1430,17 @@ const SECURITY_LOCATIONS: ReadonlySet<ParameterLocation> = new Set(['header', 'q
  */
 function resolveWireMethod(method: unknown): string {
   if (!isHttpToken(method)) {
-    throw new RequestBuildError(`HTTP method ${describeValue(method)} is not a valid method (an RFC 9110 token)`, {
-      method,
-    });
+    throw new RequestBuildError(
+      `HTTP method ${describeValue(method)} is not a valid method (an RFC 9110 token)`,
+      { method },
+      'INVALID_METHOD',
+    );
   }
   if (isRefusedMethod(method)) {
     throw new RequestBuildError(
       `HTTP method ${describeValue(method)} is not sent: CONNECT opens a tunnel rather than sending a request`,
       { method },
+      'INVALID_METHOD',
     );
   }
   return wireMethod(method);
@@ -1376,20 +1465,28 @@ interface ReservedNames {
  * MUST NOT appear more than once, nor with any `in: query` parameter; it
  * MUST use `content`, so the entry needs `serialization.contentType`). These
  * are structural, so they fail whatever values the input holds. Returns the
- * whole-query entry, if any, and the names the tool reserves.
+ * whole-query entry, if any, the names the tool reserves, and where each of
+ * its credentials is sent ({@link wireName}).
  */
-function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined; reserved: ReservedNames } {
+function checkMapper(mapper: unknown): {
+  wholeQuery: ParameterMapper | undefined;
+  reserved: ReservedNames;
+  credentialNames: ReadonlySet<string>;
+} {
   if (!Array.isArray(mapper)) {
-    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {});
+    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
   }
   let wholeQuery: ParameterMapper | undefined;
   let otherQuery: ParameterMapper | undefined;
   const reserved: ReservedNames = { query: new Map(), cookie: new Map(), body: new Map() };
+  const credentialNames = new Set<string>();
   for (const [index, entry] of (mapper as unknown[]).entries()) {
     if (entry === null || typeof entry !== 'object') {
-      throw new RequestBuildError(`Mapper entry ${index} must be an object; received ${describeValue(entry)}`, {
-        index,
-      });
+      throw new RequestBuildError(
+        `Mapper entry ${index} must be an object; received ${describeValue(entry)}`,
+        { index },
+        'INVALID_TOOL',
+      );
     }
     const typed = entry as ParameterMapper;
     const { key, inputKey, type } = typed;
@@ -1397,6 +1494,7 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
       throw new RequestBuildError(
         `Mapper entry ${index} must have a string key and inputKey; received key ${describeValue(key)} and inputKey ${describeValue(inputKey)}`,
         { index },
+        'INVALID_TOOL',
       );
     }
     if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) {
@@ -1404,23 +1502,27 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
       if (owners === undefined) reserved[type].set(key, [typed]);
       else owners.push(typed);
     }
+    if (typed.security) credentialNames.add(wireName(typed));
     if (typed.wholeQuery) {
       if (type !== 'query' || typed.security) {
         throw new RequestBuildError(
           `Mapper entry '${key}' (input key '${inputKey}') is marked wholeQuery, which only a non-security query parameter can be`,
           { param: key, inputKey, location: type },
+          'INVALID_TOOL',
         );
       }
       if (wholeQuery) {
         throw new RequestBuildError(
           `A tool has at most one whole-query parameter; found '${wholeQuery.key}' and '${key}'`,
           { param: key, inputKey, location: 'query' },
+          'INVALID_TOOL',
         );
       }
       if (parameterMediaType(typed) === undefined) {
         throw new RequestBuildError(
           `Whole-query parameter '${key}' (input key '${inputKey}') needs serialization.contentType: the media type its value is serialized in`,
           { param: key, inputKey, location: 'query' },
+          'INVALID_MEDIA_TYPE',
         );
       }
       wholeQuery = typed;
@@ -1432,9 +1534,20 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
     throw new RequestBuildError(
       `Whole-query parameter '${wholeQuery.key}' (input key '${wholeQuery.inputKey}') is the entire query string, so it cannot be combined with the query parameter '${otherQuery.key}' (input key '${otherQuery.inputKey}')`,
       { param: wholeQuery.key, inputKey: wholeQuery.inputKey, location: 'query', conflictsWith: otherQuery.key },
+      'INVALID_TOOL',
     );
   }
-  return { wholeQuery, reserved };
+  return { wholeQuery, reserved, credentialNames };
+}
+
+/** Where the value of an entry is sent, and under which name: a header's in any case, as `ParameterResolver` compares them */
+function wireName({ type, key }: ParameterMapper): string {
+  return `${type}:${type === 'header' ? key.toLowerCase() : key}`;
+}
+
+/** A name as a server reads it that makes `_` of a space and a dot */
+function nameAsRead(name: string): string {
+  return name.trim().replace(/[ .]/g, '_');
 }
 
 /**
@@ -1453,10 +1566,16 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
  *
  * Names are compared unencoded; percent-encoding and form-encoding are both
  * one-to-one, so names that differ here differ on the wire too. They are
- * compared as common servers read them: a name whose part before its first
- * `[` is reserved is refused (`api_key[]` and `api_key[x]` are read as
- * `api_key`), and so is a credential's name in another case (`API_KEY`; some
- * servers read names in any case, and a credential is the one to protect).
+ * compared as common servers read them: a space and a dot are `_`
+ * ({@link nameAsRead}), a name whose part before its first `[` is reserved is
+ * refused (`api_key[]` and `api_key[x]` are read as `api_key`), and so is a
+ * credential's name in another case (`API_KEY`; some servers read names in any
+ * case, and a credential is the one to protect).
+ *
+ * `fixed` holds the names nobody gives a value for in the call, and where they
+ * are from: those of the query the document wrote behind the path, which say
+ * which operation it is, and those of a query in the host's `baseUrl` (the key
+ * and the target of a proxy). The input cannot choose one either.
  *
  * Cookies also hold one value per name, so with `claimed` (shared by the
  * whole request) two inputs naming the same cookie are refused too, instead
@@ -1465,24 +1584,24 @@ function checkMapper(mapper: unknown): { wholeQuery: ParameterMapper | undefined
 function nameClaimer(
   owner: ParameterMapper,
   reserved: Map<string, ParameterMapper[]>,
-  claimed?: Map<string, ParameterMapper>,
+  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: ReadonlyMap<string, string> } = {},
 ): (name: string) => void {
   const kind = owner.type === 'cookie' ? 'cookie' : owner.type === 'body' ? 'form field' : 'query parameter';
   const source = `The input of ${owner.type} parameter '${owner.key}' (input key '${owner.inputKey}')`;
+  const holders = new Map<string, ParameterMapper>();
   const credentialsInAnyCase = new Map<string, ParameterMapper>();
-  for (const holders of reserved.values()) {
-    for (const holder of holders) if (holder.security && holder !== owner) credentialsInAnyCase.set(holder.key.toLowerCase(), holder);
+  for (const holder of [...reserved.values()].flat()) {
+    if (holder === owner) continue;
+    const name = nameAsRead(holder.key);
+    if (!holders.has(name)) holders.set(name, holder);
+    if (holder.security) credentialsInAnyCase.set(name.toLowerCase(), holder);
   }
-  const holderOf = (name: string): ParameterMapper | undefined => {
-    const bracket = name.indexOf('[');
-    for (const reservedName of bracket > 0 ? [name, name.slice(0, bracket)] : [name]) {
-      const holder = reserved.get(reservedName)?.find((other) => other !== owner);
-      if (holder !== undefined) return holder;
-    }
-    return credentialsInAnyCase.get(name.toLowerCase());
-  };
   return (name) => {
-    const holder = holderOf(name);
+    const bracket = name.indexOf('[');
+    const readings = (bracket > 0 ? [name, name.slice(0, bracket)] : [name]).map(nameAsRead);
+    const holder =
+      readings.map((reading) => holders.get(reading)).find((found) => found !== undefined) ??
+      readings.map((reading) => credentialsInAnyCase.get(reading.toLowerCase())).find((found) => found !== undefined);
     if (holder !== undefined) {
       throw new RequestBuildError(
         `${source} names the ${kind} '${name}', which this tool reserves for ${
@@ -1491,6 +1610,15 @@ function nameClaimer(
             : `the ${holder.type} parameter '${holder.key}' (input key '${holder.inputKey}')`
         }`,
         { param: owner.key, inputKey: owner.inputKey, location: owner.type, name, reservedBy: holder.inputKey },
+        'RESERVED_NAME',
+      );
+    }
+    const place = readings.map((reading) => fixed?.get(reading)).find((found) => found !== undefined);
+    if (place !== undefined) {
+      throw new RequestBuildError(
+        `${source} names the ${kind} '${name}', which ${place} has a value for`,
+        { param: owner.key, inputKey: owner.inputKey, location: owner.type, name },
+        'RESERVED_NAME',
       );
     }
     if (claimed === undefined) return;
@@ -1499,6 +1627,7 @@ function nameClaimer(
       throw new RequestBuildError(
         `${source} names the ${kind} '${name}', which the input of ${previous.type} parameter '${previous.key}' (input key '${previous.inputKey}') names too`,
         { param: owner.key, inputKey: owner.inputKey, location: owner.type, name, reservedBy: previous.inputKey },
+        'RESERVED_NAME',
       );
     }
     claimed.set(name, owner);
@@ -1512,23 +1641,124 @@ function bodyMediaType(mapper: ParameterMapper): string {
     throw new RequestBuildError(
       `body parameter '${mapper.key}' (input key '${mapper.inputKey}') has an invalid media type ${describeValue(declared)} in serialization.contentType`,
       { param: mapper.key, inputKey: mapper.inputKey, location: 'body' },
+      'INVALID_MEDIA_TYPE',
     );
   }
   return (declared as string | null | undefined) ?? 'application/json';
 }
 
+/**
+ * The media type a body is sent in: the declared one, or, where the document gives a range (`*\/*`,
+ * `application/*+json`), which names no one type, the type of the value: a file's own (bytes: octet-stream), `text/plain`
+ * for a text where the range takes it, octet-stream for a text in a range of files (`image/*`: base64, or bytes read as
+ * text), and JSON for everything else.
+ */
+function sentMediaType(declared: string, value: unknown, isBinaryBody: boolean): string {
+  const essence = mediaTypeEssence(declared);
+  if (!essence.includes('*')) return declared;
+  if (isBinaryBody || isBytes(value)) return (isBlob(value) && value.type) || 'application/octet-stream';
+  if (typeof value !== 'string') return 'application/json';
+  if (/^(\*|text)\/\*$/.test(essence)) return 'text/plain';
+  return /^(\*|text|application)\//.test(essence) ? 'application/json' : 'application/octet-stream';
+}
+
+/** A request body as it is sent */
+interface WrittenBody {
+  body: unknown;
+  /** The media type it is written in: the declared one, or the one chosen for a range; without a `boundary` for a multipart body */
+  mediaType: string;
+  /** The `content-type` to send, `undefined` for a `FormData`, whose boundary the HTTP client adds */
+  contentType: string | undefined;
+  /** It is sent untouched, as bytes or a text of the caller */
+  isRaw?: boolean;
+}
+
+/**
+ * Write a body in the media type `declared` names, read without its parameters: a form or a multipart body with the
+ * Encoding Objects `form` knows, JSON text, one JSON text per item of a list in a sequential JSON type, or the text the
+ * caller gives. Bytes are sent as they are in a range, whatever type a file has, and where the media type is no form and
+ * no JSON.
+ */
+function writeBody(value: unknown, declared: string, form: FormContext, isBinaryBody: boolean): WrittenBody {
+  const mediaType = sentMediaType(declared, value, isBinaryBody);
+  const written = { mediaType, contentType: mediaType };
+  if (isBinaryBody || (mediaType !== declared && isBytes(value))) {
+    // In a range this is the type a file names itself: a class of the caller's can name any
+    assertHeaderSafe('content-type', mediaType);
+    return { ...written, body: value, isRaw: true };
+  }
+  const mediaClass = classifyMediaType(mediaType);
+  const isMultipart = mediaTypeEssence(mediaType) === 'multipart/form-data';
+  if (mediaClass === 'form' || isMultipart) {
+    // A form the caller wrote as text: a type with parameters (a `boundary`) has always taken one
+    if (typeof value === 'string' && mediaType.includes(';')) return { ...written, body: value };
+    if (!isPlainObject(value)) {
+      throw new RequestBuildError(
+        `${isMultipart ? 'multipart' : 'form-urlencoded'} bodies must be objects; received ${isBytes(value) ? 'a file or bytes' : typeof value}`,
+        { contentType: mediaType },
+        isBytes(value) ? 'UNSUPPORTED_FILE' : 'UNSUPPORTED_VALUE',
+      );
+    }
+    return isMultipart
+      ? writeMultipart(multipartParts(value, form), mediaType)
+      : { ...written, body: formEncode(formPairs(value, 'body', form), 'body') };
+  }
+  if (mediaClass === 'json') return { ...written, body: jsonText(value, 'body', 'body') };
+  if (isBytes(value)) return { ...written, body: value, isRaw: true };
+
+  const sequence = classifySequentialJson(mediaType);
+  if (sequence !== undefined && Array.isArray(value)) {
+    // RFC 7464: a record separator before each text; both forms end each one with a line feed
+    const separator = sequence === 'json-seq' ? '\x1e' : '';
+    const body = jsonText(value, 'body', 'body', {}, (list, replacer) =>
+      (list as unknown[]).map((item) => `${separator}${JSON.stringify(item, replacer) ?? 'null'}\n`).join(''),
+    );
+    return { ...written, body };
+  }
+  // text/plain, application/xml, ... : caller-provided string content
+  return {
+    ...written,
+    body: typeof value === 'object' && value !== null ? jsonText(value, 'body', 'body') : String(value),
+  };
+}
+
+/** A multipart body as `FormData`, or, with a part header FormData cannot write, as the builder writes it, with its boundary */
+function writeMultipart(parts: MultipartPart[], declared: string): WrittenBody {
+  // A `boundary` in the document is of no body: the one that separates the parts is chosen for each body
+  const mediaType = declared.split(';', 1)[0].trim();
+  if (parts.some((part) => part.headers.length > 0 || part.contentType !== undefined)) {
+    const { body, boundary } = multipartBody(parts);
+    return { body, mediaType, contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+  /* c8 ignore next 7 -- FormData exists on Node >= 18; guard for exotic runtimes */
+  if (typeof FormData === 'undefined') {
+    throw new RequestBuildError(
+      'multipart/form-data requires a FormData implementation in this runtime',
+      {},
+      'UNSUPPORTED_RUNTIME',
+    );
+  }
+  const body = new FormData();
+  for (const part of parts) body.append(part.name, part.value);
+  return { body, mediaType, contentType: undefined };
+}
+
 /** Refuse a resolved path that leaves the origin, holds a dot segment, or loses a segment its template has */
 function assertPathNamesTemplateResource(template: string, path: string): void {
   if (!/^\/(?![/\\])/.test(path)) {
-    throw new RequestBuildError(`The request path must start with a single '/': ${describeValue(path)}`, {
-      path: describeValue(path),
-    });
+    throw new RequestBuildError(
+      `The request path must start with a single '/': ${describeValue(path)}`,
+      { path: describeValue(path) },
+      'INVALID_PATH',
+    );
   }
   // A URL parser reads a backslash in an http(s) path as `/`; only a template can hold one (a value with one is refused)
   if (path.includes('\\')) {
-    throw new RequestBuildError(`The request path ${describeValue(path)} holds a backslash, which a URL reads as '/'`, {
-      path: describeValue(path),
-    });
+    throw new RequestBuildError(
+      `The request path ${describeValue(path)} holds a backslash, which a URL reads as '/'`,
+      { path: describeValue(path) },
+      'INVALID_PATH',
+    );
   }
   const templateSegments = template.split('/');
   const pathSegments = path.split('/');
@@ -1541,6 +1771,7 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
       throw new RequestBuildError(
         `The request path ${describeValue(path)} has an empty or dot segment where its template ${describeValue(template)} names a resource`,
         { path: describeValue(path), template: describeValue(template) },
+        'INVALID_PATH',
       );
     }
   });
@@ -1565,9 +1796,15 @@ function assertPathNamesTemplateResource(template: string, path: string): void {
  * A path parameter's value is one path segment: `/` and `\` in it are refused,
  * unless `options.allowPathSlashes` lets a `/` through as `%2F`.
  *
+ * A query the document wrote behind the path is sent as it stands there,
+ * before the inputs; one of its names that a parameter or a credential gives a
+ * value for is sent with that value only. A fragment is not sent.
+ *
  * Input values are read as own properties only, so an inherited member such
  * as `toString` is never a value. `input` may be `undefined` or `null` (no
  * values); any other non-object is a {@link RequestBuildError}.
+ *
+ * @throws RequestBuildError when no request can be built; its `code` says why
  */
 export function buildHttpRequest(
   tool: McpOpenAPITool,
@@ -1575,37 +1812,33 @@ export function buildHttpRequest(
   options: BuildHttpRequestOptions = {},
 ): BuiltHttpRequest {
   if (tool === null || typeof tool !== 'object' || tool.metadata === null || typeof tool.metadata !== 'object') {
-    throw new RequestBuildError('Tool must be an object with a metadata object', {});
+    throw new RequestBuildError('Tool must be an object with a metadata object', {}, 'INVALID_TOOL');
   }
   const method = resolveWireMethod(tool.metadata.method);
-  const rawBase = options.baseUrl ?? resolveServerUrl(tool);
-  if (typeof rawBase !== 'string') {
-    throw new RequestBuildError(`Base URL must be a string; received ${describeValue(rawBase)}`, { baseUrl: rawBase });
-  }
-  if (rawBase.includes('{')) {
-    throw new RequestBuildError(
-      `Base URL '${rawBase}' contains unresolved server template variables (no default value in the spec); pass an explicit baseUrl`,
-      { baseUrl: rawBase },
-    );
-  }
-  if (rawBase !== '' && !/^https?:\/\//i.test(rawBase)) {
-    throw new RequestBuildError(`Base URL must be http(s) or empty; received '${rawBase}'`, { baseUrl: rawBase });
-  }
-  let base = rawBase;
-  while (base.endsWith('/')) base = base.slice(0, -1);
+  const base = readBaseUrl(tool, options.baseUrl);
 
   if (typeof tool.metadata.path !== 'string') {
-    throw new RequestBuildError(`Tool path must be a string; received ${describeValue(tool.metadata.path)}`, {});
+    throw new RequestBuildError(
+      `Tool path must be a string; received ${describeValue(tool.metadata.path)}`,
+      {},
+      'INVALID_TOOL',
+    );
   }
-  const { wholeQuery: wholeQueryEntry, reserved } = checkMapper(tool.mapper);
+  const template = readPathKey(tool.metadata.path);
+  const { wholeQuery: wholeQueryEntry, reserved, credentialNames } = checkMapper(tool.mapper);
   if (input !== undefined && input !== null && typeof input !== 'object') {
-    throw new RequestBuildError(`Tool input must be an object; received ${describeValue(input)}`, {});
+    throw new RequestBuildError(`Tool input must be an object; received ${describeValue(input)}`, {}, 'INVALID_INPUT');
   }
   const values: object | undefined = input ?? undefined;
   const unchosen = unchosenCredentials(tool.mapper, values);
 
   const allowPathSlashes = options.allowPathSlashes === true;
-  let path = tool.metadata.path;
+  let path = template.path;
+  // The query the document wrote behind the path, sent as it stands there
+  let fixedQuery = template.query;
+  const fixed = new Map<string, string>();
+  for (const [name] of readPairs(queryOf(base))) fixed.set(nameAsRead(name), 'the base URL');
+  for (const [name] of readPairs(fixedQuery)) fixed.set(nameAsRead(name), 'the path of this tool');
   const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
   // pairs are in queryPairs) or any other (its percent-encoded text)
@@ -1633,14 +1866,19 @@ export function buildHttpRequest(
       throw new RequestBuildError(
         `Unknown parameter location ${describeValue(mapper.type)} for '${mapper.key}' (input key '${mapper.inputKey}')`,
         { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+        'INVALID_TOOL',
       );
     }
     if (mapper.security && !SECURITY_LOCATIONS.has(mapper.type)) {
       throw new RequestBuildError(
         `Security parameter '${mapper.key}' (input key '${mapper.inputKey}') cannot be sent in the ${mapper.type}; credentials go in a header, the query string or a cookie`,
         { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+        'INVALID_TOOL',
       );
     }
+    // A name a credential of the tool is sent under is the credential's: the generator makes no such parameter, and an
+    // entry written by hand is left out the same way. A whole query's name is not sent.
+    if (!mapper.security && !mapper.wholeQuery && credentialNames.has(wireName(mapper))) continue;
 
     const value = readInput(values, mapper.inputKey);
 
@@ -1661,11 +1899,18 @@ export function buildHttpRequest(
       continue;
     }
 
-    if (value === undefined || (value === null && mapper.type !== 'body')) {
+    // `null` leaves a parameter out, but for a required one written as JSON, where it is a value
+    const isAbsent =
+      value === undefined ||
+      (value === null &&
+        mapper.type !== 'body' &&
+        !(mapper.required && classifyMediaType(mapper.serialization?.contentType) === 'json'));
+    if (isAbsent) {
       if (mapper.required) {
         throw new RequestBuildError(
           `Required ${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') is missing`,
           { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+          'MISSING_PARAMETER',
         );
       }
       continue;
@@ -1681,6 +1926,7 @@ export function buildHttpRequest(
             : encodePathText(serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper)), mapper, allowPathSlashes);
         // a function replacement: `$&`, `$1`, ... in a value are literal text
         path = path.replaceAll(`{${mapper.key}}`, () => replacement);
+        fixedQuery = fixedQuery.replaceAll(`{${mapper.key}}`, () => replacement);
         break;
       }
 
@@ -1694,12 +1940,14 @@ export function buildHttpRequest(
             // form body; the composed string is form-urlencoded below. The
             // input chooses these names, so none may be a reserved one.
             if (!isPlainObject(value)) {
+              const [received, code] = refusedValue(value);
               throw new RequestBuildError(
-                `Whole-query parameter '${mapper.key}' is sent as ${FORM_URLENCODED}, which needs an object; received ${describeValue(value)}`,
+                `Whole-query parameter '${mapper.key}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
                 { param: mapper.key, inputKey: mapper.inputKey, location: 'query', contentType: wholeType },
+                code,
               );
             }
-            const claim = nameClaimer(mapper, reserved.query);
+            const claim = nameClaimer(mapper, reserved.query, { fixed });
             for (const pair of formPairs(value, 'query', parameterForm(mapper, claim))) queryPairs.push(pair);
             formWholeQuery = true;
           } else {
@@ -1709,7 +1957,8 @@ export function buildHttpRequest(
         } else if (mediaType !== undefined) {
           queryPairs.push([mapper.key, serializeContent(mapper.key, value, mediaType, 'query', parameterForm(mapper))]);
         } else {
-          for (const [k, v, joined] of serializeQueryPairs(mapper, value, nameClaimer(mapper, reserved.query))) {
+          const claim = nameClaimer(mapper, reserved.query, { fixed });
+          for (const [k, v, joined] of serializeQueryPairs(mapper, value, claim)) {
             queryPairs.push([k, v, mapper.allowReserved, joined]);
           }
         }
@@ -1734,29 +1983,28 @@ export function buildHttpRequest(
         const mediaType = parameterMediaType(mapper);
         if (mediaType !== undefined) {
           // A `content` cookie is its media type's text, sent unchanged: it
-          // must already be a valid cookie value (RFC 6265, comma included)
+          // must already be a valid cookie value (RFC 6265, comma included).
+          // The text of a form is percent-encoded as a whole, as in the query:
+          // a server that decodes its cookies gets the form back
           assertCookieName(mapper.key);
-          const cookieValue = serializeContent(mapper.key, value, mediaType, 'cookie', parameterForm(mapper));
+          const text = serializeContent(mapper.key, value, mediaType, 'cookie', parameterForm(mapper));
+          const isForm = classifyMediaType(mediaType) === 'form';
+          const cookieValue = isForm ? percentEncode(text, mapper.key, 'cookie') : text;
           assertCookieValue(mapper.key, cookieValue, true);
           cookieValues[mapper.key] = [cookieValue];
         } else if (mapper.style === 'cookie') {
           // Every name sent is checked: the parameter's own name, or each
           // property name of an exploded object (the parameter's is unused),
           // which the input chooses, so none may be a reserved one
-          const claim = nameClaimer(mapper, reserved.cookie, inputCookieNames);
+          const claim = nameClaimer(mapper, reserved.cookie, { claimed: inputCookieNames });
           for (const [name, cookieValueList] of serializeCookieStyle(mapper, value, claim)) {
             assertCookieName(name);
             for (const cookieValue of cookieValueList) assertCookieValue(name, cookieValue, true);
             cookieValues[name] = cookieValueList;
           }
         } else {
-          // Default style (form): today's output, an array comma-joined
           assertCookieName(mapper.key);
-          cookieValues[mapper.key] = [
-            Array.isArray(value)
-              ? value.map((v) => primitiveString(v, mapper.key, 'cookie')).join(',')
-              : primitiveString(value, mapper.key, 'cookie'),
-          ];
+          cookieValues[mapper.key] = [formCookieValue(mapper.key, value)];
         }
         break;
       }
@@ -1791,10 +2039,31 @@ export function buildHttpRequest(
     bodyObject = {};
   }
 
-  if (path.includes('{')) {
-    throw new RequestBuildError(`Unresolved path parameters remain in '${path}'`, { path });
+  // `/f?{field}=x`: the input chooses this name, as it does those of an object, so it cannot be a reserved one either.
+  // A path value holds no `&` (it is encoded), so each pair stays in its place.
+  const nameOf = (pair: string): string | undefined => readPairs(pair)[0]?.[0];
+  const writtenPairs = template.query.split('&');
+  const fixedPairs = fixedQuery.split('&');
+  fixedPairs.forEach((pair, index) => {
+    const name = nameOf(pair);
+    if (name === undefined || name === nameOf(writtenPairs[index])) return;
+    const owner = tool.mapper.find(({ type, key }) => type === 'path' && writtenPairs[index].includes(`{${key}}`));
+    nameClaimer(owner!, reserved.query, { fixed })(name);
+  });
+
+  // A parameter or a credential with a value takes the place of the pair of its name in the fixed query
+  const sentNames = new Set<string | undefined>(queryPairs.map(([name]) => name));
+  fixedQuery = fixedPairs.filter((_pair, index) => !sentNames.has(nameOf(writtenPairs[index]))).join('&');
+
+  const unfilled = [path, fixedQuery].filter((part) => part.includes('{')).join('?');
+  if (unfilled !== '') {
+    throw new RequestBuildError(
+      `Unresolved path parameters remain in '${unfilled}'`,
+      { path: unfilled },
+      'UNRESOLVED_PATH_PARAMETER',
+    );
   }
-  assertPathNamesTemplateResource(tool.metadata.path, path);
+  assertPathNamesTemplateResource(template.path, path);
 
   if (bodyObject !== undefined) rawBody = bodyObject;
   // A form body's fields: each one's mapper entry (a flattened body) or the
@@ -1813,6 +2082,7 @@ export function buildHttpRequest(
   };
 
   const query = createRecord<string[]>();
+  for (const [k, v] of readPairs(fixedQuery)) (query[k] ??= []).push(v);
   let queryString: string;
   if (wholeQueryText !== undefined) {
     // Only a security credential can be in queryPairs here (checkMapper
@@ -1821,6 +2091,14 @@ export function buildHttpRequest(
       throw new RequestBuildError(
         `Security parameter '${queryPairs[0][0]}' cannot be added to the query string: whole-query parameter '${wholeQueryEntry!.key}' is serialized as ${wholeQueryEntry!.serialization!.contentType}, which has no name=value pairs to add a credential to; send the credential in a header or a cookie instead`,
         { param: queryPairs[0][0], location: 'query', wholeQuery: wholeQueryEntry!.key },
+        'WHOLE_QUERY_CONFLICT',
+      );
+    }
+    if (fixedQuery !== '') {
+      throw new RequestBuildError(
+        `The query in the path of this tool cannot be combined with whole-query parameter '${wholeQueryEntry!.key}', which is serialized as ${wholeQueryEntry!.serialization!.contentType}, one value without name=value pairs`,
+        { location: 'query', wholeQuery: wholeQueryEntry!.key },
+        'WHOLE_QUERY_CONFLICT',
       );
     }
     queryString = wholeQueryText;
@@ -1843,6 +2121,7 @@ export function buildHttpRequest(
             return `${percentEncode(k, k, 'query')}=${text}`;
           })
           .join('&');
+    queryString = [fixedQuery, queryString].filter((part) => part !== '').join('&');
   }
 
   // Fold cookies into a single Cookie header — values verbatim, so the
@@ -1868,58 +2147,18 @@ export function buildHttpRequest(
   const hasExplicitContentType = contentTypeKey in headers;
   let body: unknown;
   if (hasBody && rawBody !== undefined) {
-    const ct = contentType!;
     // A key of the document's `content` map: it is sent as a header value
-    assertHeaderSafe(contentTypeKey, ct);
-    if (binaryBody) {
-      // Raw binary: pass through untouched (string, Uint8Array, Blob, ...)
-      body = rawBody;
-      if (!hasExplicitContentType) headers[contentTypeKey] = ct;
-    } else if (ct.toLowerCase() === FORM_URLENCODED) {
-      if (!isPlainObject(rawBody)) {
-        throw new RequestBuildError(`form-urlencoded bodies must be objects; received ${typeof rawBody}`, {
-          contentType: ct,
-        });
-      }
-      body = formEncode(formPairs(rawBody, 'body', bodyForm), 'body');
-      headers[contentTypeKey] = ct;
-    } else if (ct.toLowerCase() === 'multipart/form-data') {
-      /* c8 ignore next 3 -- FormData exists on Node >= 18; guard for exotic runtimes */
-      if (typeof FormData === 'undefined') {
-        throw new RequestBuildError('multipart/form-data requires a FormData implementation in this runtime', {});
-      }
-      if (!isPlainObject(rawBody)) {
-        throw new RequestBuildError(`multipart bodies must be objects; received ${typeof rawBody}`, {
-          contentType: ct,
-        });
-      }
-      const parts = multipartParts(rawBody, bodyForm);
-      if (parts.some((part) => part.headers.length > 0 || part.contentType !== undefined)) {
-        // A part header FormData cannot write: the builder writes the body,
-        // so it also sets the content-type, with its boundary
-        const written = multipartBody(parts);
-        body = written.body;
-        headers[contentTypeKey] = `multipart/form-data; boundary=${written.boundary}`;
-      } else {
-        const form = new FormData();
-        for (const part of parts) form.append(part.name, part.value);
-        body = form;
-        // Do NOT set content-type: the HTTP client must add the boundary. A
-        // spec-mapped Content-Type header would ship WITHOUT a boundary and
-        // break the multipart body, so it is removed too.
-        if (hasExplicitContentType) delete headers[contentTypeKey];
-      }
-    } else if (JSON_MEDIA_TYPE.test(ct)) {
-      // A body's Content-Type is matched as written, parameters and all
-      // (unlike a `content` parameter's media type, which is classified by
-      // its essence): `application/json; charset=utf-8` falls to the branch
-      // below, which also writes an object as JSON text
-      body = jsonText(rawBody, 'body', 'body');
-      headers[contentTypeKey] = ct;
-    } else {
-      // text/plain, application/xml, ... : caller-provided string content
-      body = typeof rawBody === 'object' && rawBody !== null ? jsonText(rawBody, 'body', 'body') : String(rawBody);
-      headers[contentTypeKey] = ct;
+    assertHeaderSafe(contentTypeKey, contentType!);
+    const written = writeBody(rawBody, contentType!, bodyForm, binaryBody);
+    body = written.body;
+    contentType = written.mediaType;
+    if (written.contentType === undefined) {
+      // Do NOT set content-type: the HTTP client must add the boundary. A
+      // spec-mapped Content-Type header would ship WITHOUT a boundary and
+      // break the multipart body, so it is removed too.
+      if (hasExplicitContentType) delete headers[contentTypeKey];
+    } else if (!written.isRaw || !hasExplicitContentType) {
+      headers[contentTypeKey] = written.contentType;
     }
   }
 
