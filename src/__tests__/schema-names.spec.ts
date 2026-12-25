@@ -1,6 +1,6 @@
 import Ajv2020 from 'ajv/dist/2020';
 import { OpenAPIToolGenerator, type GenerateOptions, type JsonSchema, type LoadOptions } from '../index';
-import { dropSchemaNames, holdsSchemaNames } from '../schema-names';
+import { dropSchemaNames, holdsReferenceOrName, holdsSchemaNames } from '../schema-names';
 
 const ID = 'https://api.example.com/schemas/node';
 
@@ -173,6 +173,33 @@ describe('dropSchemaNames on values that are no schemas', () => {
   it('takes the names out of the schemas in dependencies', () => {
     const schema = twice({ dependencies: { a: { $id: ID, required: ['b'] }, c: ['d'] } });
     expect(dropped(schema)).toEqual(twice({ dependencies: { a: { required: ['b'] }, c: ['d'] } }));
+  });
+});
+
+describe('holdsReferenceOrName', () => {
+  it.each([
+    ['at the root', { $ref: '#/components/schemas/Pet' }],
+    ['in a property', { properties: { pet: { $ref: '#pet' } } }],
+    ['in a list of schemas', { items: { anyOf: [{ type: 'null' }, { $dynamicRef: '#pet' }] } }],
+  ])('finds a reference %s', (_place, schema) => {
+    expect(holdsReferenceOrName(schema as JsonSchema)).toBe(true);
+  });
+
+  it.each([
+    ['of an extension', { type: 'object', 'x-expands': { $ref: '#/components/schemas/Pet' } }],
+    ['of a default', { type: 'object', default: { $ref: '#/components/schemas/Pet' } }],
+    ['that is a property name', { properties: { $ref: { type: 'string' } } }],
+  ])('leaves alone the $ref %s', (_place, schema) => {
+    expect(holdsReferenceOrName(schema as JsonSchema)).toBe(false);
+  });
+
+  it.each(['$id', '$anchor', '$dynamicAnchor', '$schema'])('finds an %s where a validator looks for one', (name) => {
+    for (const schema of [{ [name]: 'pet' }, { properties: { pet: { [name]: 'pet' } } }, { 'x-pet': { [name]: 'pet' } }]) {
+      expect(holdsReferenceOrName(schema as JsonSchema)).toBe(true);
+    }
+    for (const schema of [{ properties: { [name]: { type: 'string' } } }, { default: { [name]: 'pet' } }]) {
+      expect(holdsReferenceOrName(schema as JsonSchema)).toBe(false);
+    }
   });
 });
 

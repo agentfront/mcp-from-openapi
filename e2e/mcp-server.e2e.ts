@@ -356,3 +356,138 @@ describe('story: one operation does not take the other tools away', () => {
     expect(codes).toEqual(['INVALID_SCHEMA']);
   });
 });
+
+/**
+ * The default options describe every response of an operation. The tool keeps
+ * an output schema where each success is an object, and the SDK client holds
+ * the results to it.
+ */
+describe('story: output schemas with the default options (issue #117)', () => {
+  const json = (schema: object) => ({ description: 'JSON', content: { 'application/json': { schema } } });
+  const object = (name: string) =>
+    json({ type: 'object', required: [name], properties: { [name]: { type: 'string' } } });
+  const document = (operations: Record<string, object>) => ({
+    openapi: '3.0.3',
+    info: { title: 'Pets', version: '1' },
+    servers: [{ url: 'http://127.0.0.1' }],
+    paths: { '/pet': operations },
+    components: { schemas: { Owner: { type: 'object', properties: { name: { type: 'string' } } } } },
+  });
+  let outcome: CallOutcome;
+  let pair: McpPair;
+  beforeAll(async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      document({
+        get: { operationId: 'getPet', responses: { '200': object('name'), '404': object('error') } },
+        post: {
+          operationId: 'addPet',
+          responses: { '200': object('name'), '202': object('job'), '4XX': object('error') },
+        },
+      }),
+    );
+    pair = await startMcpPair(await generator.generateTools(), async () => outcome);
+  });
+  afterAll(() => pair.shutdown());
+  const call = async (name: string, result: CallOutcome) => {
+    outcome = result;
+    return pair.client.callTool({ name });
+  };
+  const content = [{ type: 'text' as const, text: 'answer' }];
+
+  it('lists the output schema of the successes', async () => {
+    const { tools } = await pair.client.listTools();
+    const [getPet, addPet] = ['getPet', 'addPet'].map((name) => tools.find((tool) => tool.name === name)!.outputSchema);
+
+    expect(getPet).toMatchObject({ type: 'object', required: ['name'], 'x-status-code': 200 });
+    expect(addPet).toMatchObject({ type: 'object', anyOf: [{ required: ['name'] }, { required: ['job'] }] });
+  });
+
+  it('takes a result one of the successes describes, and refuses any other', async () => {
+    for (const [name, structuredContent] of [
+      ['getPet', { name: 'Rex' }],
+      ['addPet', { name: 'Rex' }],
+      ['addPet', { job: '7' }],
+    ] as const) {
+      expect(await call(name, { content, structuredContent })).toMatchObject({ structuredContent });
+    }
+    for (const name of ['getPet', 'addPet']) {
+      await expect(call(name, { content, structuredContent: { error: 'None' } })).rejects.toThrow(/does not match/);
+      await expect(call(name, { content })).rejects.toThrow(/did not return structured content/);
+    }
+  });
+
+  it('takes a failed call with its error in the content, and refuses one that has it as structured content', async () => {
+    for (const name of ['getPet', 'addPet']) {
+      expect(await call(name, { content, isError: true })).toEqual({ content, isError: true });
+      const structuredContent = { error: 'None' };
+      await expect(call(name, { content, isError: true, structuredContent })).rejects.toThrow(/does not match/);
+    }
+  });
+
+  // A success the output schema leaves out would be refused after the request was sent
+  it('has no output schema when a success is not a JSON object or was not read', async () => {
+    const operation = (operationId: string, created: object) => ({
+      operationId,
+      responses: { '200': object('name'), '201': created, '404': object('error') },
+    });
+    const operations = {
+      get: operation('emptyContent', { description: 'Created', content: {} }),
+      put: operation('unread', { $ref: 'https://api.example.com/responses.json#/Created' }),
+      post: operation('anyValue', { description: 'Created', content: { 'application/json': {} } }),
+      patch: operation('both', object('job')),
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON(document(operations), {
+      dereference: false,
+      refResolution: { allowedProtocols: [] },
+    });
+    const other = await startMcpPair(await generator.generateTools(), async () => outcome);
+    try {
+      const { tools } = await other.client.listTools();
+      expect(tools.filter(({ outputSchema }) => outputSchema).map(({ name }) => name)).toEqual(['both']);
+      outcome = { content };
+      for (const name of ['emptyContent', 'unread', 'anyValue']) {
+        expect(await other.client.callTool({ name })).toEqual({ content });
+      }
+    } finally {
+      await other.shutdown();
+    }
+  });
+
+  it('lists every tool when references or names are left in the schemas', async () => {
+    const owner = json({ type: 'object', properties: { owner: { $ref: '#/components/schemas/Owner' } } });
+    const name = { $anchor: 'name', type: 'string' };
+    const named = json({ type: 'object', properties: { first: name, last: name } });
+    const operations = {
+      get: { operationId: 'getPet', responses: { '200': owner, '404': object('error') } },
+      put: { operationId: 'putPet', responses: { '200': named, '404': object('error') } },
+      delete: { operationId: 'deletePet', responses: { '200': object('name'), '404': object('error') } },
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON(document(operations), { dereference: false });
+    const other = await startMcpPair(await generator.generateTools(), async () => ({ content }));
+    const { tools } = await other.client.listTools();
+    await other.shutdown();
+
+    expect(tools.map(({ name, outputSchema }) => [name, outputSchema !== undefined])).toEqual([
+      ['getPet', false],
+      ['putPet', false],
+      ['deletePet', true],
+    ]);
+  });
+
+  // The client's validator refuses a union with such a member, and the whole tool list with it
+  it('lists every tool when the schemas of several successes have `$async`', async () => {
+    const success = (name: string) => json({ $async: true, type: 'object', required: [name] });
+    const responses = { '200': success('name'), '202': success('job'), '404': object('error') };
+    const generator = await OpenAPIToolGenerator.fromJSON(document({ get: { operationId: 'getPet', responses } }));
+    const other = await startMcpPair(await generator.generateTools(), async () => outcome);
+    try {
+      expect((await other.client.listTools()).tools.map(({ outputSchema }) => outputSchema?.['anyOf'])).toMatchObject([
+        [{ required: ['name'] }, { required: ['job'] }],
+      ]);
+      outcome = { content, structuredContent: { error: 'None' } };
+      await expect(other.client.callTool({ name: 'getPet' })).rejects.toThrow(/does not match/);
+    } finally {
+      await other.shutdown();
+    }
+  });
+});

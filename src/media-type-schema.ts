@@ -1,7 +1,7 @@
 /**
- * The order in which the media types of a request are preferred, and one
- * reading of a Media Type Object that declares no schema, for request bodies
- * and responses. OpenAPI does not require one: "Content transferred in binary
+ * The order in which the media types of a request are preferred, and the
+ * reading of a request body whose Media Type Object declares no schema.
+ * OpenAPI does not require one: "Content transferred in binary
  * (octet-stream) MAY omit `schema`", and `application/json: {}` is "arbitrary
  * JSON without constraints" (3.1.1 4.8.14.3, 3.2.0 4.14.7), in "either input
  * payloads ... or response payloads".

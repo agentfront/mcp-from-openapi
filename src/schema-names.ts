@@ -99,6 +99,27 @@ function resolveUri(id: string, base: string): string {
   return (URL.canParse(id, against) ? new URL(id, against).href : id).replace(/#$/, '');
 }
 
+/** Whether a validator that reads `schema` has to follow a reference */
+function refers(schema: SchemaRecord): boolean {
+  return typeof schema['$ref'] === 'string' || typeof schema['$dynamicRef'] === 'string';
+}
+
+/**
+ * Whether `root` or a schema in it is a reference or has a name (an `$id`, an
+ * anchor, a `$schema`): a validator that cannot follow the reference, or finds
+ * the name twice, refuses the schema. A reference in an `x-` value is data,
+ * which no validator follows, but a name there counts to it.
+ */
+export function holdsReferenceOrName(root: JsonSchema): boolean {
+  const holders: Holder[] = [{ schema: root as SchemaRecord, within: undefined, value: false }];
+  for (const holder of holders) {
+    const { schema, value } = holder;
+    if ((!value && refers(schema)) || NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined)) return true;
+    for (const held of heldBy(holder)) holders.push(held);
+  }
+  return false;
+}
+
 /**
  * Takes the names and `$schema` out of `root`, a tree of its own (as
  * `SchemaBuilder.truncateDepth` makes it), which is changed in place: every
@@ -119,7 +140,7 @@ export function dropSchemaNames(root: JsonSchema): void {
   for (const holder of holders) {
     const { schema, value } = holder;
     named ||= NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined);
-    referred ||= !value && (typeof schema['$ref'] === 'string' || typeof schema['$dynamicRef'] === 'string');
+    referred ||= !value && refers(schema);
     for (const held of heldBy(holder)) holders.push(held);
   }
   if (!named) return;

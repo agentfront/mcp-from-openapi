@@ -4,7 +4,8 @@
  * `toSdkTool`, are read from where they are documented, compiled with
  * `strict`, and run: a real MCP server and client, and a real loopback HTTP
  * server as the API. Only `@modelcontextprotocol/server` (SDK v2) is replaced,
- * by `helpers/sdk-v2.ts`.
+ * by `helpers/sdk-v2.ts`. The example names a client target; it runs without
+ * one too, where more tools have an output schema (issue #117).
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -57,6 +58,8 @@ function load(source: string): Serve {
 
 const json = (schema: object) => ({ description: 'OK', content: { 'application/json': { schema } } });
 const operation = (operationId: string, responses: object) => ({ get: { operationId, responses } });
+const object = (name: string) =>
+  json({ type: 'object', required: [name], properties: { [name]: { type: 'string' } } });
 const problem = json({ type: 'object', properties: { message: { type: 'string' } } });
 
 /** An API whose operations differ in what `toSdkTool` can advertise as their output. */
@@ -65,9 +68,8 @@ const spec = (url: string) => ({
   info: { title: 'Pets', version: '1.0.0' },
   servers: [{ url }],
   paths: {
-    '/pet': operation('getPet', {
-      200: json({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } }),
-    }),
+    '/pet': operation('getPet', { 200: object('name') }),
+    '/pet/any': operation('findPet', { 200: object('name'), 404: problem }),
     '/any': operation('getAny', { 200: { description: 'OK', content: { 'application/json': {} } } }),
     '/pets': operation('listPets', { 200: json({ type: 'array', items: { type: 'string' } }), 404: problem }),
     '/count': operation('countPets', { 200: json({ type: 'integer' }) }),
@@ -78,15 +80,24 @@ const spec = (url: string) => ({
 const NOTE = "The request succeeded, but the answer does not match the tool's output schema:";
 const text = (...texts: string[]) => texts.map((value) => ({ type: 'text', text: value }));
 
-describe.each([
+const EXAMPLES = [
   ['README.md', '## Serving with the Official MCP SDK'],
   ['src/sdk.ts', ' * Shape a generated tool for the official MCP TypeScript SDK'],
-])('story: the SDK example in %s', (file, marker) => {
-  const source = asModule(codeBlock(file, marker));
-  let answer: { status: number; type?: string; body?: string };
-  const loopback = createLoopbackServer(() => (_req, res) => {
-    res.writeHead(answer.status, answer.type === undefined ? {} : { 'content-type': answer.type });
-    res.end(answer.body);
+] as const;
+
+describe.each([
+  ...EXAMPLES.map(([file, marker]) => [file, 'as written', marker] as const),
+  ...EXAMPLES.map(([file, marker]) => [file, 'without a client target', marker] as const),
+])('story: the SDK example in %s, %s', (file, form, marker) => {
+  const written = asModule(codeBlock(file, marker));
+  const untargeted = form !== 'as written';
+  const source = untargeted ? written.replace(/\{ target: ["']claude["'] \}/, '') : written;
+  type Answer = { status: number; type?: string; body?: string };
+  let answer: Answer | ((accept: string) => Answer);
+  const loopback = createLoopbackServer(() => (req, res) => {
+    const { status, type, body } = typeof answer === 'function' ? answer(req.headers.accept ?? '*/*') : answer;
+    res.writeHead(status, type === undefined ? {} : { 'content-type': type });
+    res.end(body);
   });
   const server = new McpServer({ name: 'server', version: '1.0.0' });
   const client = new Client({ name: 'client', version: '1.0.0' });
@@ -131,13 +142,24 @@ describe.each([
 
   it('advertises the output schema of an object, and has none to advertise for an open answer', () => {
     const schemaOf = (name: string) => tools.find((tool) => tool.name === name)!.outputSchema;
+    expect(source === written).toBe(!untargeted);
     expect(schemaOf('getPet')).toMatchObject({ type: 'object', required: ['name'] });
     expect(schemaOf('getAny')).toBeUndefined();
+    // Beside a described error. The union of two successes is in mcp-server.e2e.ts: `McpServer` of SDK v1 takes no zod union
+    expect(schemaOf('findPet') !== undefined).toBe(untargeted);
   });
 
   it('returns the value of a success when the tool has an output schema', async () => {
     const result = await call('getPet', jsonAnswer('{"name":"Rex"}'));
     expect(result).toEqual({ content: text('{"name":"Rex"}'), structuredContent: { name: 'Rex' } });
+  });
+
+  it('returns the value of a success beside a described error, as text with the target', async () => {
+    const result = await call('findPet', jsonAnswer('{"name":"Rex"}'));
+    expect(result).toEqual({
+      content: text('{"name":"Rex"}'),
+      ...(untargeted && { structuredContent: { name: 'Rex' } }),
+    });
   });
 
   it.each([
@@ -150,7 +172,22 @@ describe.each([
     expect(await call(name, given)).toEqual({ content: text(expected) });
   });
 
-  describe.each(['getPet', 'getAny'])('a failure of the API (%s)', (name) => {
+  it('asks for JSON, which an API that prefers XML gives only then', async () => {
+    const preferXml = (accept: string) =>
+      accept.includes('application/json')
+        ? jsonAnswer('{"name":"Rex"}')
+        : { status: 200, type: 'application/xml', body: '<name>Rex</name>' };
+    const result = await call('getPet', preferXml);
+    expect(result).toEqual({ content: text('{"name":"Rex"}'), structuredContent: { name: 'Rex' } });
+  });
+
+  it('takes anything else from an API that has no JSON, and refuses what was not asked for', async () => {
+    const onlyCsv = (accept: string) =>
+      /text\/csv|\*\/\*/.test(accept) ? { status: 200, type: 'text/csv', body: 'name\nRex' } : { status: 406 };
+    expect(await call('getAny', onlyCsv)).toEqual({ content: text('name\nRex') });
+  });
+
+  describe.each(['getPet', 'getAny', 'findPet'])('a failure of the API (%s)', (name) => {
     it.each([
       ['with a JSON body', jsonAnswer('{"message":"No such pet"}', 404), '{"message":"No such pet"}'],
       ['with a page', { status: 502, type: 'text/html', body: '<h1>Bad gateway</h1>' }, '<h1>Bad gateway</h1>'],
