@@ -160,6 +160,7 @@ import {
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
+import { assertBoundedOperations } from './shared-values';
 import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
@@ -1685,6 +1686,12 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
+  /** `document`, or a `ParseError` when its operations share so much that reading it for each one could take minutes */
+  private bounded(document: OpenAPIDocument, generating: boolean): OpenAPIDocument {
+    assertBoundedOperations(document, this.operationLayout, this.readReference, generating);
+    return document;
+  }
+
   /**
    * `DEREFERENCE_REQUIRED`: a Swagger 2.0 document loaded with
    * `dereference: false`, which the converter cannot read. The one error of
@@ -1727,8 +1734,9 @@ export class OpenAPIToolGenerator {
    * `Failed to dereference OpenAPI document:` prefix), bounded and escaped,
    * and `path` the JSON Pointer of the `$ref` when it is in this document.
    * Only a document JSON cannot copy (a YAML alias that makes it contain
-   * itself, or nesting deeper than JSON supports) with such a reference still
-   * throws the `ParseError`, as generation does.
+   * itself, or nesting deeper than JSON supports) with such a reference, and
+   * a document whose operations share more than 500,000 values, still throw
+   * the `ParseError`, as generation does.
    *
    * With `dereference: false` the document is validated as loaded, after
    * overlays, without reading anything, as generation validates it then.
@@ -1746,7 +1754,7 @@ export class OpenAPIToolGenerator {
     if (this.swagger && !this.options.dereference) {
       return { valid: false, errors: [this.dereferenceRequired()] };
     }
-    if (!this.options.dereference) return validator.validate(this.loadedDocument());
+    if (!this.options.dereference) return validator.validate(this.bounded(this.loadedDocument(), false));
     const references =
       this.dereferencedDocument === undefined ? OpenAPIToolGenerator.referencesIn(this.document) : 'none';
     if (references === 'external') {
@@ -1768,7 +1776,7 @@ export class OpenAPIToolGenerator {
       }
     }
     const loaded = references === 'local' ? this.withLocalReferencesRead() : this.document;
-    return validator.validate(this.dereferencedDocument ?? loaded);
+    return validator.validate(this.bounded(this.dereferencedDocument ?? loaded, false));
   }
 
   /**
@@ -1811,16 +1819,16 @@ export class OpenAPIToolGenerator {
    * An invalid document is scored too, with at most 50, as is one with a
    * tool whose schema has a `$ref` to something outside it, which no client
    * can follow. An operation that makes no tool scores 0, with the reason.
-   * Throws only what `lint()` throws for a document that cannot be read, and
-   * the `SchemaError` of `maxTotalSchemaNodes`. Records the diagnostics
-   * `generateTools` records.
+   * Throws only the `ParseError` of a document that cannot be read, or whose
+   * operations share too many values, and the `SchemaError` of
+   * `maxTotalSchemaNodes`. Records the diagnostics `generateTools` records.
    */
   async score(options: GenerateOptions = {}): Promise<ScoreReport> {
     await this.initialize(false);
     // With `validate: false` the warnings stay out of `getDiagnostics()`, as in generation
     const validation = this.options.validate
       ? await this.validateOnce()
-      : await new Validator().validate(this.declaredDocument());
+      : await new Validator().validate(this.bounded(this.declaredDocument(), false));
     return scoreOperations([...this.generateOperations(options)], validation.errors ?? [], options, this.swagger);
   }
 
@@ -2401,7 +2409,9 @@ export class OpenAPIToolGenerator {
     if (this.upgradedDocument !== undefined) return;
     if (this.upgradeError !== undefined) throw this.upgradeError;
     const retrievalUri = this.documentBase?.retrievalUri;
-    const result = upgradeSwagger2(this.dereferencedDocument, { documentUri: retrievalUri });
+    // Each path gets a path item of its own, also where many name one
+    const document = this.bounded(this.declaredDocument(), false);
+    const result = upgradeSwagger2(document, { documentUri: retrievalUri });
     for (const diagnostic of result.diagnostics) this.addDiagnostic(diagnostic);
     if (result.tooLarge) {
       // Abandoned at MAX_CONVERSION_ENTRIES: the document cannot be read, now or on a later call
@@ -2426,7 +2436,7 @@ export class OpenAPIToolGenerator {
    * in its declared version, never its OpenAPI 3.0 conversion.
    */
   private validateOnce(): Promise<ValidationResult> {
-    this.validation ??= new Validator().validate(this.declaredDocument()).then((result) => {
+    this.validation ??= new Validator().validate(this.bounded(this.declaredDocument(), false)).then((result) => {
       for (const warning of result.warnings ?? []) this.addDiagnostic(fromValidationWarning(warning));
       for (const info of validationInfos(result)) this.addDiagnostic(info);
       return result;
@@ -2447,7 +2457,7 @@ export class OpenAPIToolGenerator {
 
   /** Every operation the options select, in order, with the tool it makes or the reason it makes none */
   private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
-    const document = this.getDocument();
+    const document = this.bounded(this.getDocument(), true);
     const usedNames = new Set<string>();
     const schemaNodes = this.schemaNodeBudget(options);
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
@@ -3839,8 +3849,8 @@ export class OpenAPIToolGenerator {
 
     // The servers of the operation, else of its path item, else of the document: the first list holding a server
     const servers = [operation.servers, pathItemServers, document.servers]
-      .map((list) => (Array.isArray(list) ? list.filter(isSpecObject) : []))
-      .find((list) => list.length > 0);
+      .find((list): list is unknown[] => Array.isArray(list) && list.some(isSpecObject))
+      ?.filter(isSpecObject);
     // A request may have a query in the host's URL, and none in a document's
     const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {

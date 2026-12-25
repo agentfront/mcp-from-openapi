@@ -107,6 +107,15 @@ describe('extractExtensionOverrides', () => {
   });
 
   describe('x-speakeasy-mcp', () => {
+    it('should read the members it knows and no other, as many operations may share a large one', () => {
+      const extension = { readOnlyHint: true };
+      const other = jest.fn(() => 'value');
+      Object.defineProperty(extension, 'other', { enumerable: true, get: other });
+
+      expect(extractExtensionOverrides(op({ 'x-speakeasy-mcp': extension })).annotations).toEqual({ readOnlyHint: true });
+      expect(other).not.toHaveBeenCalled();
+    });
+
     it('should read disabled, name, title, description, and top-level hints', () => {
       const result = extractExtensionOverrides(
         op({

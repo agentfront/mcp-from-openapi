@@ -1819,15 +1819,6 @@ describe('generator.score()', () => {
           () => shared(4, { $ref: `o:x#/x${'/%'.repeat(480)}` }, 70, { also: [{ $id: 'o:x', x: nested(481) }] }),
           { secureDefaults: true },
         ],
-        [
-          'a long media type in every response',
-          () => {
-            const response = { description: 'x', content: { [`application/${'\u0130'.repeat(10_000)}+json`]: {} } };
-            const root = { 'x-all': mapOf(300, (i) => [codes[i], { $ref: '#/x-one' }]), 'x-one': response };
-            return shared(20, TEXT, 1, { operation: { responses: { $ref: '#/x-all' } }, root });
-          },
-          {},
-        ],
       ])('reads %s once', async (_, document, load) => {
         const generator = await OpenAPIToolGenerator.fromJSON(document(), load);
         const { length } = await generator.generateTools();
@@ -1836,6 +1827,13 @@ describe('generator.score()', () => {
         // At most 2 s with coverage, and minutes when each use is read
         expect(Date.now() - started).toBeLessThan(20_000);
       }, 300_000);
+
+      it('refuses one with a long media type in every response before it reads them', async () => {
+        const response = { description: 'x', content: { [`application/${'\u0130'.repeat(10_000)}+json`]: {} } };
+        const root = { 'x-all': mapOf(300, (i) => [codes[i], { $ref: '#/x-one' }]), 'x-one': response };
+        const generator = await OpenAPIToolGenerator.fromJSON(shared(20, TEXT, 1, { operation: { responses: { $ref: '#/x-all' } }, root }));
+        await expect(generator.score()).rejects.toThrow('The operations of the document share more than 500000 values');
+      });
 
       it('reads a description that repeats the name once', async () => {
         const text = '\u0130.'.repeat(100);

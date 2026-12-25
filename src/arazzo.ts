@@ -16,7 +16,7 @@ import {
   maxToolNameLength,
   normalizeToolName,
 } from './generator';
-import { ArazzoError, SchemaError } from './errors';
+import { ArazzoError, ParseError, SchemaError } from './errors';
 import { collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression } from './arazzo-expressions';
 import { inferAnnotationsFromMethod } from './annotations';
 import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
@@ -53,6 +53,7 @@ import type {
   OpenAPIDocument,
   SchemaObject,
   SecurityRequirement,
+  ValidationResult,
 } from './types';
 import type {
   ActionIR,
@@ -589,9 +590,13 @@ async function documentToIndex(
     );
   if (!holdsReference) return document;
 
-  const unreadable = (await generator.validate()).errors?.find(
-    (error) => error.code === DIAGNOSTIC_CODES.UNREADABLE_REFERENCE,
-  );
+  // Asked for the references alone. A source whose operations share too much to be validated has them read too: a step
+  // whose tool it refuses then names the source, on every call
+  const { errors } = await generator.validate().catch((error: unknown): Partial<ValidationResult> => {
+    if (error instanceof ParseError && error.context?.['maxRepeatedValues'] !== undefined) return {};
+    throw error;
+  });
+  const unreadable = errors?.find((error) => error.code === DIAGNOSTIC_CODES.UNREADABLE_REFERENCE);
   if (unreadable !== undefined) {
     err(
       // The name is a checked id ([A-Za-z0-9_-]+); described, so a long one is cut too

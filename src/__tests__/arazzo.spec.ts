@@ -2157,6 +2157,53 @@ describe('fromArazzo over a source that references other documents', () => {
     });
   });
 
+  describe('and whose operations share too much', () => {
+    const responses = { ...ok, ...Object.fromEntries(Array.from({ length: 600 }, (_, index) => ['x-' + index, {}])) };
+    const paths = Object.fromEntries(Array.from({ length: 1000 }, (_, index) => ['/p' + index, { $ref: 'paths/shared.json' }]));
+    const tooMuch = () => ({
+      'openapi.json': { openapi: '3.1.0', info: { title: 'Pets', version: '1.0.0' }, paths },
+      'paths/shared.json': { get: { responses } },
+    });
+    const doc = workflowOf({ stepId: 'read', operationPath: '{$sourceDescriptions.pets.url}#/paths/~1p7/get' });
+
+    it('names the source and the step whose tool is refused, on every call', async () => {
+      await withFiles(tooMuch(), async (dir) => {
+        const generator = await OpenAPIToolGenerator.fromFile(path.join(dir, 'openapi.json'), allowFile);
+        for (let call = 0; call < 2; call++) {
+          const error = await rejection(fromArazzo(doc, { sources: { pets: generator } }));
+          expect(error).toBeInstanceOf(ArazzoError);
+          expect(error.message).toMatch(/^Failed to resolve GET \/p7 from source "pets": The operations of the document share/);
+          expect(error.context).toMatchObject({ path: '/workflows/0/steps/0', source: 'pets' });
+        }
+      });
+    });
+
+    it('makes the tool without validation, on every call: a single one reads what it needs', async () => {
+      await withFiles(tooMuch(), async (dir) => {
+        const file = path.join(dir, 'openapi.json');
+        const generator = await OpenAPIToolGenerator.fromFile(file, { ...allowFile, validate: false });
+        for (let call = 0; call < 2; call++) {
+          const [tool] = await fromArazzo(doc, { sources: { pets: generator } });
+          expect((tool.metadata.workflow!.steps[0] as OperationStepIR).path).toBe('/p7');
+        }
+      });
+    });
+  });
+
+  it('passes on what else keeps a source from being read: a document that contains itself', async () => {
+    const generator = await OpenAPIToolGenerator.fromYAML(
+      [
+        'openapi: 3.0.0',
+        'info: { title: Pets, version: 1.0.0 }',
+        'x-loop: &loop { self: *loop }',
+        'paths: { /pets: { $ref: paths/pets.json } }',
+      ].join('\n'),
+      allowFile,
+    );
+    const error = await rejection(fromArazzo(workflowOf({ stepId: 'list', operationId: 'listPets' }), { sources: { pets: generator } }));
+    expect(error.name).toBe('ParseError');
+  });
+
   it('builds the same workflow as when the generator generated its tools first', async () => {
     await withFiles(files(), async (dir) => {
       const doc = workflowOf({ stepId: 'list', operationId: 'listPets' });

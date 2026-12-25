@@ -88,13 +88,17 @@ export function inferAnnotationsFromMethod(method: HTTPMethod): ToolAnnotations 
   }
 }
 
-const ANNOTATION_KEYS = ['title', 'readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'] as const;
+const HINT_KEYS = ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'] as const;
+const ANNOTATION_KEYS = ['title', ...HINT_KEYS] as const;
 
 /** Pick only defined, correctly-typed annotation fields from a raw object. */
-function pickAnnotations(raw: Record<string, unknown> | undefined): ToolAnnotations | undefined {
+function pickAnnotations(
+  raw: Record<string, unknown> | undefined,
+  keys: readonly (keyof ToolAnnotations)[] = ANNOTATION_KEYS,
+): ToolAnnotations | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const result: Record<string, unknown> = {};
-  for (const key of ANNOTATION_KEYS) {
+  for (const key of keys) {
     const value = raw[key];
     if (key === 'title' ? typeof value === 'string' : typeof value === 'boolean') {
       result[key] = value;
@@ -263,7 +267,7 @@ function readExtensionOverrides(operation: object, metaBudget: CopyBudget | null
       title: typeof ext['title'] === 'string' ? ext['title'] : undefined,
       description: typeof ext['description'] === 'string' ? ext['description'] : undefined,
       // Speakeasy's top-level `title` is the tool title, not an annotation slot
-      annotations: pickAnnotations({ ...ext, title: undefined }),
+      annotations: pickAnnotations(ext, HINT_KEYS),
     });
   }
 

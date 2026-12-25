@@ -214,7 +214,7 @@ And `shared-description` compares descriptions of more than 2,000 characters by 
 - [`lint()`](./curation.md#lint) lists what to improve in the document, whatever you generate from it.
 - `score()` judges the tools, adds what neither looks at (error responses, bodies that say nothing, credentials, what the options leave out), and says what each issue costs.
 
-`score()` throws only what `lint()` throws, for a document it cannot read (a Swagger 2.0 document needs `dereference: true`), and the `SchemaError` of [`maxTotalSchemaNodes`](./configuration.md). It is not a test with a real agent: it cannot tell a wrong description from a right one, or a good name from a bad one.
+`score()` throws only the `ParseError` of a document it cannot read (a Swagger 2.0 document needs `dereference: true`) or whose operations [share too much](./error-handling.md#parseerror), and the `SchemaError` of [`maxTotalSchemaNodes`](./configuration.md). It is not a test with a real agent: it cannot tell a wrong description from a right one, or a good name from a bad one.
 
 ---
 
