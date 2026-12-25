@@ -38,6 +38,7 @@ module.exports = {
   collectCoverageFrom: [
     'src/**/*.ts',
     '!src/index.ts',
+    '!src/request.ts',
     // Types-only module (import type everywhere) — never loaded at runtime
     '!src/arazzo-types.ts',
     '!src/**/*.spec.ts',

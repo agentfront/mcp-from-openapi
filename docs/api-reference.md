@@ -2,7 +2,7 @@
 
 [Home](../README.md) | [Getting Started](./getting-started.md) | [Configuration](./configuration.md) | [Examples](./examples.md)
 
-Complete reference for all exports from `mcp-from-openapi`.
+Complete reference for all exports from `mcp-from-openapi`. `mcp-from-openapi/request` is a second entry point for browsers and workers, with `buildHttpRequest`, `toSdkTool` and their types only ([more](./request-builder.md#in-a-browser-or-a-worker)).
 
 ---
 

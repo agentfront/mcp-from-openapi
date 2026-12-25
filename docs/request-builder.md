@@ -27,6 +27,17 @@ await fetch(request.url, {
 });
 ```
 
+### In a browser or a worker
+
+The generator reads files and resolves host names, so a bundle of `mcp-from-openapi` for a browser needs settings for the Node modules it imports. A program that already has the tools does not need the generator. Import from `mcp-from-openapi/request`, which imports no Node module:
+
+```typescript
+import { buildHttpRequest, toSdkTool, RequestBuildError } from "mcp-from-openapi/request";
+import type { McpOpenAPITool } from "mcp-from-openapi/request";
+```
+
+It has `buildHttpRequest`, `toSdkTool`, `RequestBuildError`, `OpenAPIToolError` and their types, for `import` and `require`. Each entry point is a bundle of its own, so take `RequestBuildError` from the one `buildHttpRequest` comes from: `error instanceof RequestBuildError` is `false` for the class of the other.
+
 ## What it handles
 
 | Concern         | Coverage                                                                                                                         |
