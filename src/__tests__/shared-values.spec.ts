@@ -64,6 +64,7 @@ describe('assertBoundedOperations', () => {
     ['the location of a parameter', parameter({ in: long })],
     ['the media types of a parameter', parameter({ content: many })],
     ['the media types of its request body', { requestBody: { content: many } }],
+    ['the name of a media type', { requestBody: { content: { [long]: {} } } }],
     ['the encoding of its request body', body({ encoding: many })],
     ['the headers of an encoding', body({ encoding: { a: { headers: many } } })],
     ['its responses', { responses: many }],

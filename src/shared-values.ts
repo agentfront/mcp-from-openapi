@@ -26,7 +26,8 @@ const textSize = (text: string): number => (text.length + 3) / 100;
 
 /**
  * What is read of a value: `all` of it (a name, or what a tool copies), every
- * entry of a list or map (`[...]`), or some members of an object (`{...}`).
+ * entry of a list or map (`[...]`, a long key by its length), or some members
+ * of an object (`{...}`).
  */
 type Reading = 'all' | readonly [Reading?] | { readonly [member: string]: Reading };
 
@@ -134,7 +135,9 @@ export function assertBoundedOperations(
       if (reading === 'all') return sizeOfAll(value);
       let size = 0;
       if (reading instanceof Array) {
-        for (const entry of Object.values(value)) size += 1 + sizeOf(entry, reading[0]);
+        for (const [key, entry] of Object.entries(value)) {
+          size += 1 + Math.floor(textSize(key)) + sizeOf(entry, reading[0]);
+        }
       } else {
         for (const [member, of] of Object.entries(reading)) size += sizeOf(ownProperty(value, member), of);
       }
