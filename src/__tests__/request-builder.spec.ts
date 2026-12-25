@@ -257,9 +257,8 @@ describe('buildHttpRequest', () => {
         expect(queryOf({}, ['a,b', 'c'])).toBe('p=a%2Cb&p=c');
         expect(queryOf({ style: 'pipeDelimited' }, ['a,b', 'c|d'])).toBe('p=a%2Cb%7Cc%7Cd');
         expect(queryOf({ style: 'spaceDelimited' }, ['a,b', 'c d'])).toBe('p=a%2Cb%20c%20d');
-        // the known gap: these two styles have a delimiter of their own for an object
-        expect(queryOf({ style: 'spaceDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
-        expect(queryOf({ style: 'pipeDelimited' }, { x: 1, y: 2 })).toBe('p=x%2C1%2Cy%2C2');
+        expect(queryOf({ style: 'spaceDelimited' }, { x: 1, y: 'a,b' })).toBe('p=x%201%20y%20a%2Cb');
+        expect(queryOf({ style: 'pipeDelimited' }, { x: 1, y: 'a,b' })).toBe('p=x%7C1%7Cy%7Ca%2Cb');
       });
 
       it('names the parameter for an item that is not well-formed text', () => {
@@ -899,7 +898,7 @@ describe('serialization defaults and hardening', () => {
     expect(result.url).toContain('p%5Btags%5D=x&p%5Btags%5D=y');
   });
 
-  it('sends cookie values verbatim and rejects illegal cookie octets', () => {
+  it('sends a cookie value that can go as it is verbatim, and percent-encodes one that cannot', () => {
     const tool = makeTool([
       { inputKey: 'id', type: 'path', key: 'id', required: true },
       { inputKey: 'session', type: 'cookie', key: 'session' },
@@ -908,8 +907,8 @@ describe('serialization defaults and hardening', () => {
     expect(ok.headers['Cookie']).toBe('session=abc123==');
     expect(ok.cookies['session']).toBe('abc123==');
 
-    expect(() => buildHttpRequest(tool, { id: '1', session: 'a;b' })).toThrow(/cookie-octet/);
-    expect(() => buildHttpRequest(tool, { id: '1', session: 'a b' })).toThrow(/cookie-octet/);
+    expect(buildHttpRequest(tool, { id: '1', session: 'a;b' }).headers['Cookie']).toBe('session=a%3Bb');
+    expect(buildHttpRequest(tool, { id: '1', session: 'a b' }).cookies['session']).toBe('a%20b');
   });
 
   it('substitutes server template variables from spec defaults', () => {
@@ -1426,10 +1425,17 @@ describe('parameters defined with content (OpenAPI "Fixed Fields for use with co
       expect(buildHttpRequest(tool, { p: { a: '/' } }).url).toBe('https://api.example.com/t?p=%7B%22a%22%3A%22%2F%22%7D');
     });
 
-    it('treats null like an absent value, as for every non-body parameter', () => {
-      const tool = contentTool('query', 'application/json');
+    it('treats null like an absent value, as for every non-body parameter, but for a required one in JSON', () => {
+      expect(() => buildHttpRequest(contentTool('query', 'text/plain'), { p: null })).toThrow(
+        /Required query parameter 'p'/,
+      );
 
-      expect(() => buildHttpRequest(tool, { p: null })).toThrow(/Required query parameter 'p'/);
+      const required = contentTool('query', 'application/json');
+      expect(buildHttpRequest(required, { p: null }).url).toBe('https://example.com/t?p=null');
+      expect(() => buildHttpRequest(required, {})).toThrow(/Required query parameter 'p'/);
+
+      const optional = { ...required, mapper: required.mapper.map((entry) => ({ ...entry, required: false })) };
+      expect(buildHttpRequest(optional, { p: null }).url).toBe('https://example.com/t');
     });
   });
 
@@ -1581,10 +1587,10 @@ describe('whole-query parameters (OpenAPI 3.2 in: querystring)', () => {
       expect(query.url).toBe(`https://example.com/foo${body.body ? `?${body.body}` : ''}`);
     });
 
-    it('fails like a form body on an array item that is not a primitive', () => {
-      expect(() =>
-        buildHttpRequest(wholeQueryTool('application/x-www-form-urlencoded'), { q: { tags: [{ a: 1 }] } }),
-      ).toThrow("query parameter 'tags' must serialize to a primitive; received object");
+    it('writes an array item that is not a primitive as a form body does: its JSON text', () => {
+      const tool = wholeQueryTool('application/x-www-form-urlencoded');
+
+      expect(buildHttpRequest(tool, { q: { tags: [{ a: 1 }, 'x'] } }).query).toEqual({ tags: ['{"a":1}', 'x'] });
     });
 
     it.each([
@@ -2360,7 +2366,7 @@ describe('names the input chooses cannot take a name the tool reserves', () => {
       const sharing = fooTool([
         { ...explodedQuery, key: 'page' },
         { inputKey: 'pageNumber', type: 'query', key: 'page' },
-        credential('query', 'page'),
+        { inputKey: 'pageAgain', type: 'query', key: 'page' },
       ]);
 
       expect(() => buildHttpRequest(sharing, { o: { page: 2 } })).toThrow(
@@ -2544,9 +2550,9 @@ describe('header values hold only what HTTP allows (RFC 9110 field-value)', () =
     const cookie = (mapper: Partial<ParameterMapper>) =>
       fooTool([{ inputKey: 'c', type: 'cookie', key: 'c', ...mapper } as ParameterMapper]);
 
-    it('without style: cookie: U+0080 to U+00FF still pass, a character above U+00FF is refused', () => {
+    it('without style: cookie: U+0080 to U+00FF still pass, a character above U+00FF is percent-encoded', () => {
       expect(buildHttpRequest(cookie({}), { c: 'é' }).headers['Cookie']).toBe('c=é');
-      expect(() => buildHttpRequest(cookie({}), { c: '中' })).toThrow(/cookie-octet violation/);
+      expect(buildHttpRequest(cookie({}), { c: '中' }).headers['Cookie']).toBe('c=%E4%B8%AD');
     });
 
     it('with style: cookie or content: RFC 6265 cookie-octets only', () => {
@@ -2839,7 +2845,9 @@ describe('form fields follow their Encoding Object', () => {
     ['form', undefined, 'array', 'color=blue&color=black&color=brown', 'color=blue&color=black&color=brown'],
     ['spaceDelimited', false, 'array', 'color=blue%20black%20brown', 'color=blue+black+brown'],
     ['spaceDelimited', undefined, 'array', 'color=blue%20black%20brown', 'color=blue+black+brown'],
+    ['spaceDelimited', false, 'object', 'color=R%20100%20G%20200%20B%20150', 'color=R+100+G+200+B+150'],
     ['pipeDelimited', false, 'array', 'color=blue%7Cblack%7Cbrown', 'color=blue%7Cblack%7Cbrown'],
+    ['pipeDelimited', false, 'object', 'color=R%7C100%7CG%7C200%7CB%7C150', 'color=R%7C100%7CG%7C200%7CB%7C150'],
     ['deepObject', true, 'object', 'color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150', 'color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150'],
     // 3.2.1: "when style is deepObject, this field has no effect"
     ['deepObject', undefined, 'object', 'color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150', 'color%5BR%5D=100&color%5BG%5D=200&color%5BB%5D=150'],
@@ -2857,23 +2865,6 @@ describe('form fields follow their Encoding Object', () => {
       const query = fooTool([{ inputKey: 'color', type: 'query', key: 'color', style, ...(explode !== undefined && { explode }) }]);
       const built = buildHttpRequest(query, { color: VALUES[kind] });
       expect(pairsOf(built.url.split('?')[1])).toEqual(pairsOf(spec));
-    });
-
-    // KNOWN GAP, shared with query parameters (one serializer): a spaceDelimited or pipeDelimited OBJECT is written comma-separated, not with the
-    // style's delimiter as the table gives it. Each row is expected to fail until the serializer is changed.
-    it.failing.each([
-      ['spaceDelimited', 'color=R%20100%20G%20200%20B%20150'],
-      ['pipeDelimited', 'color=R%7C100%7CG%7C200%7CB%7C150'],
-    ])('style %s, explode false, object value (known gap)', (style, spec) => {
-      const body = formBody([field('color', URLENCODED, { style, explode: false })], { color: VALUES.object });
-
-      expect(pairsOf(body)).toEqual(pairsOf(spec));
-    });
-
-    it('writes what a spaceDelimited or pipeDelimited object gets in the query today: comma-separated', () => {
-      expect(formBody([field('color', URLENCODED, { style: 'spaceDelimited' })], { color: VALUES.object })).toBe(
-        'color=R%2C100%2CG%2C200%2CB%2C150',
-      );
     });
 
     it('serializes every field with its own Encoding Object, and a field without one as it always was', () => {
@@ -3917,4 +3908,163 @@ describe('allowReserved keeps only what cannot change the query string or the UR
     expect(raw(queryUrl(true, printable).split('?p=')[1])).toBe(sorted(":/?@!$'()*,;" + '-._~'));
     expect(raw(formBodyOf(true, printable).slice('p='.length))).toBe(sorted(":/?@!$'()*,;" + '-._+'));
   });
+});
+
+describe('a cookie parameter with the default style', () => {
+  const cookieOf = (value: unknown, more: Partial<ParameterMapper> = {}) =>
+    buildHttpRequest(fooTool([{ inputKey: 'c', type: 'cookie', key: 'c', ...more }]), { c: value }).headers['Cookie'];
+
+  it.each([
+    ['100%', 'c=100%'],
+    ['a%20b', 'c=a%20b'],
+    ['a=b&c', 'c=a=b&c'],
+    ['é', 'c=é'],
+    [['a', 'b%'], 'c=a,b%'],
+    [5, 'c=5'],
+    ['', 'c='],
+  ])('sends %j as it is: the header can carry it', (value, sent) => {
+    expect(cookieOf(value)).toBe(sent);
+  });
+
+  it.each([
+    ['a b;c', 'c=a%20b%3Bc'],
+    ['50% "x"\\', 'c=50%25%20%22x%22%5C'],
+    ['a\r\nSet: 1', 'c=a%0D%0ASet%3A%201'],
+    ['é 日', 'c=%C3%A9%20%E6%97%A5'],
+    [['a,b', 'c d', '1%'], 'c=a%2Cb,c%20d,1%25'],
+  ])('percent-encodes %j, which decodes to the value again', (value, sent) => {
+    expect(cookieOf(value)).toBe(sent);
+    const read = sent.slice(2).split(',').map(decodeURIComponent);
+    expect(Array.isArray(value) ? read : read[0]).toEqual(value);
+  });
+
+  it('refuses a text that has no UTF-8 form', () => {
+    expect(buildFailure(() => cookieOf('a \ud800')).code).toBe('INVALID_TEXT');
+  });
+
+  it('is percent-encoded as a whole where its content is a form', () => {
+    const serialization = { contentType: 'application/x-www-form-urlencoded; charset=utf-8' };
+
+    expect(cookieOf({ a: '1 2', b: 'x&y', c: 3 }, { serialization })).toBe('c=a%3D1%2B2%26b%3Dx%2526y%26c%3D3');
+    expect(cookieOf({ a: 1 }, { serialization })).toBe('c=a%3D1');
+  });
+
+  it.each([
+    ['style: cookie', { style: 'cookie' }],
+    ['a text as content', { serialization: { contentType: 'text/plain' } }],
+    ['JSON as content', { serialization: { contentType: 'application/json' } }],
+    ['a credential', { security: { scheme: 's', type: 'apiKey' as const } }],
+  ])('is not encoded, and refused, with %s', (_label, more) => {
+    expect(buildFailure(() => cookieOf('a b', more)).code).toBe('INVALID_COOKIE_VALUE');
+  });
+});
+
+describe('required JSON parameters and null', () => {
+  const json = (type: ParameterMapper['type'], more: Partial<ParameterMapper> = {}): ParameterMapper => ({
+    inputKey: 'p',
+    type,
+    key: 'p',
+    required: true,
+    serialization: { contentType: 'application/vnd.x+json; v=1' },
+    ...more,
+  });
+
+  it('null is a value of a required one, wherever it is sent', () => {
+    expect(buildHttpRequest(fooTool([json('query')]), { p: null }).url).toBe('https://example.com/foo?p=null');
+    expect(buildHttpRequest(fooTool([json('header')]), { p: null }).headers).toEqual({ p: 'null' });
+    expect(buildHttpRequest(fooTool([json('cookie')]), { p: null }).headers).toEqual({ Cookie: 'p=null' });
+    expect(buildHttpRequest(fooTool([json('query', { wholeQuery: true })]), { p: null }).url).toBe(
+      'https://example.com/foo?null',
+    );
+    const inPath = { ...fooTool([json('path')]), metadata: { ...fooTool([]).metadata, path: '/foo/{p}' } };
+    expect(buildHttpRequest(inPath, { p: null }).url).toBe('https://example.com/foo/null');
+  });
+
+  it('null still leaves out an optional one, and is still none for one that is not JSON', () => {
+    expect(buildHttpRequest(fooTool([json('query', { required: false })]), { p: null }).url).toBe(
+      'https://example.com/foo',
+    );
+    for (const more of [{ serialization: undefined }, { serialization: { contentType: 'text/plain' } }]) {
+      expect(buildFailure(() => buildHttpRequest(fooTool([json('query', more)]), { p: null })).code).toBe(
+        'MISSING_PARAMETER',
+      );
+    }
+  });
+});
+
+describe('names in a mapper written by hand are compared as in a generated one', () => {
+  const secured = (type: ParameterMapper['type'], key: string): ParameterMapper => ({
+    inputKey: 'cred',
+    type,
+    key,
+    security: { scheme: 'keyScheme', type: 'apiKey' },
+  });
+
+  it.each([
+    ['header', 'X-API-Key', 'x-api-key'],
+    ['header', 'X-API-Key', 'X-API-Key'],
+    ['cookie', 'sid', 'sid'],
+    ['query', 'api_key', 'api_key'],
+  ] as const)('a %s parameter with the name of the security entry %s (%s) is left out', (type, name, other) => {
+    const entry: ParameterMapper = { inputKey: 'p', type, key: other, required: true };
+    const alone = fooTool([secured(type, name)]);
+
+    for (const mapper of [
+      [entry, secured(type, name)],
+      [secured(type, name), entry],
+    ]) {
+      for (const input of [{ p: 'mine', cred: 'k' }, { p: 'mine' }, { cred: 'k' }]) {
+        expect(buildHttpRequest(fooTool(mapper), input)).toEqual(buildHttpRequest(alone, input));
+      }
+    }
+  });
+
+  it('a parameter in another place, or a cookie or query name in another case, is another one', () => {
+    const built = buildHttpRequest(
+      fooTool([
+        secured('cookie', 'sid'),
+        { inputKey: 'a', type: 'cookie', key: 'SID' },
+        { inputKey: 'b', type: 'query', key: 'sid' },
+        { inputKey: 'c', type: 'header', key: 'sid' },
+      ]),
+      { cred: 'k', a: 1, b: 2, c: 3 },
+    );
+
+    expect(built.headers).toEqual({ sid: '3', Cookie: 'sid=k; SID=1' });
+    expect(built.url).toBe('https://example.com/foo?sid=2');
+  });
+
+  it('a whole query with the name of a security entry is sent: its name is not', () => {
+    const whole: ParameterMapper = {
+      inputKey: 'q',
+      type: 'query',
+      key: 'api_key',
+      wholeQuery: true,
+      serialization: { contentType: 'application/x-www-form-urlencoded' },
+    };
+
+    expect(buildHttpRequest(fooTool([whole, secured('query', 'api_key')]), { q: { a: 1 }, cred: 'k' }).url).toBe(
+      'https://example.com/foo?a=1&api_key=k',
+    );
+  });
+
+  it.each(['page size', 'page.size', 'page_size', ' page_size', 'page.size[]', 'page size[x]'])(
+    'the property %j of an exploded object is the parameter `page_size`',
+    (name) => {
+      const tool = fooTool([
+        { inputKey: 'o', type: 'query', key: 'o', explode: true },
+        { inputKey: 'size', type: 'query', key: 'page_size' },
+      ]);
+
+      expect(buildFailure(() => buildHttpRequest(tool, { o: { [name]: 1 } }))).toMatchObject({
+        code: 'RESERVED_NAME',
+        message: `The input of query parameter 'o' (input key 'o') names the query parameter '${name}', which this tool reserves for the query parameter 'page_size' (input key 'size')`,
+      });
+      expect(buildHttpRequest(tool, { o: { pagesize: 1, 'page-size': 2, Page_Size: 3 } }).query).toEqual({
+        pagesize: ['1'],
+        'page-size': ['2'],
+        Page_Size: ['3'],
+      });
+    },
+  );
 });

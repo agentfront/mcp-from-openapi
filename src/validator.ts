@@ -374,9 +374,10 @@ function describeServer(value: unknown): string {
 /**
  * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
  * have a query or a fragment, with the defaults of their variables put in:
- * OpenAPI puts the path of an operation at the end, where it would be a part
- * of them. A message does not show the URL, which can hold a password or a
- * key. `pointer` locates the list. Shared with the generator.
+ * the path of an operation is added to the end, where it would be a part of
+ * them, so `buildHttpRequest` refuses such a URL (`readBaseUrl`). A message
+ * does not show the URL, which can hold a password or a key. `pointer`
+ * locates the list. Shared with the generator.
  */
 export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDiagnostic[] {
   if (!Array.isArray(servers)) return [];
@@ -395,8 +396,8 @@ export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDia
       severity: 'warning' as const,
       code: DIAGNOSTIC_CODES.INVALID_SERVER_URL,
       message:
-        `A server URL must not have a ${part}: the path of an operation belongs at the end of the URL, where it ` +
-        `would be a part of the ${part} and not go where the document means it; pass a baseUrl without one`,
+        `A server URL must not have a ${part}: the path of an operation is added to its end, where it would be a part ` +
+        `of the ${part}, so buildHttpRequest refuses the URL; pass a baseUrl without one`,
       path: appendPointer(pointer, index, 'url'),
     };
   });
@@ -491,9 +492,8 @@ export function requestBodyTypeDiagnostics(operation: unknown, pointer: string):
  *   `INVALID_SCHEMA` warning, once per place however many operations use it.
  *   A schema that contains itself is correct, so the result does not list it.
  * - Warnings for what a request cannot say: a server URL with a query or a
- *   fragment, where the path of an operation has no place
- *   (`INVALID_SERVER_URL`), a path key with a fragment
- *   (`PATH_FRAGMENT_IGNORED`).
+ *   fragment, which `buildHttpRequest` refuses (`INVALID_SERVER_URL`), a path
+ *   key with a fragment (`PATH_FRAGMENT_IGNORED`).
  * - `$self` (3.2 and later) must be a string in the form of a URI reference,
  *   without a fragment (`INVALID_SELF`, an error). In a 3.0 or 3.1 document
  *   it is a `FEATURE_NEWER_THAN_DECLARED_VERSION` warning. The rules the

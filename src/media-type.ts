@@ -27,9 +27,7 @@ export const FORM_URLENCODED = 'application/x-www-form-urlencoded';
  * and `application/+json` are not.
  *
  * It matches a whole string, so it is meant for the {@link mediaTypeEssence}
- * of a media type; {@link classifyMediaType} does that. The request body
- * serializer matches a body's `Content-Type` header with it as written, which
- * is why it is exported.
+ * of a media type; {@link classifyMediaType} does that.
  */
 export const JSON_MEDIA_TYPE = /^application\/(.+\+)?json$/i;
 
@@ -64,6 +62,20 @@ export function classifyMediaType(mediaType: unknown): MediaTypeClass {
   const essence = mediaTypeEssence(mediaType);
   if (JSON_MEDIA_TYPE.test(essence)) return 'json';
   return essence === FORM_URLENCODED ? 'form' : 'other';
+}
+
+/**
+ * How a media type writes a list of JSON values one after the other (OpenAPI
+ * 3.2.0 4.14.6.2 "Sequential JSON"): `jsonl`, each on a line of its own (JSON
+ * Lines and NDJSON, `application/jsonl` and `application/x-ndjson`, neither
+ * registered, so each also with and without the `x-`), or `json-seq`, each
+ * between a record separator and a line feed (RFC 7464, and the `+json-seq`
+ * suffix of RFC 8091). `undefined` for any other media type.
+ */
+export function classifySequentialJson(mediaType: string): 'jsonl' | 'json-seq' | undefined {
+  const essence = mediaTypeEssence(mediaType);
+  if (/^application\/(x-)?(jsonl|jsonlines|ndjson)$/.test(essence)) return 'jsonl';
+  return /^application\/(.+\+)?json-seq$/.test(essence) ? 'json-seq' : undefined;
 }
 
 /** An XML media type of a document: `application/xml`, `text/xml`, `application/` + a name + `+xml` (`application/soap+xml`) */
@@ -116,12 +128,12 @@ export function mediaTypeList(contentType: string): string[] {
 }
 
 /**
- * Whether a media type is a range rather than one media type: its type or
- * subtype is `*` (`image/*`, `*\/*`), or it has no subtype at all. A range
- * says which media types are acceptable, so it cannot be the `Content-Type`
- * of a part.
+ * Whether a media type is a range rather than one media type: it holds a `*`
+ * (`image/*`, `*\/*`, `application/*+json`), or it has no subtype at all. A
+ * range says which media types are acceptable, so it cannot be a
+ * `Content-Type`. Parameters are ignored.
  */
 export function isMediaRange(mediaType: string): boolean {
-  const [type, subtype] = mediaTypeEssence(mediaType).split('/', 2);
-  return type === '*' || subtype === undefined || subtype === '' || subtype === '*';
+  const essence = mediaTypeEssence(mediaType);
+  return essence.includes('*') || !/\/./.test(essence);
 }

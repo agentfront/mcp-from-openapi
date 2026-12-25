@@ -624,11 +624,12 @@ export type ResponseStreamShape = [
   Expect<Equal<ResponseHints['streaming'], boolean | undefined>>,
 ];
 
-/** A server's `name` (OpenAPI 3.2) is optional, like its description. */
+/** A server's `name` (OpenAPI 3.2) is optional, like its description, and so is the mark of a host's URL with a query. */
 export type ServerInfoShape = [
   Expect<Equal<RequiredKeys<ServerInfo>, 'url'>>,
-  Expect<Equal<OptionalKeys<ServerInfo>, 'name' | 'description' | 'variables'>>,
+  Expect<Equal<OptionalKeys<ServerInfo>, 'name' | 'description' | 'variables' | 'fromBaseUrl'>>,
   Expect<Equal<ServerInfo['name'], string | undefined>>,
+  Expect<Equal<ServerInfo['fromBaseUrl'], boolean | undefined>>,
   Expect<Equal<NonNullable<ToolMetadata['servers']>[number], ServerInfo>>,
 ];
 

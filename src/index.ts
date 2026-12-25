@@ -91,6 +91,7 @@ export type { LintResult, LintFinding, LintSeverity } from './lint';
 
 // Error exports
 export { OpenAPIToolError, LoadError, SsrfError, ParseError, ValidationError, GenerationError, SchemaError, RequestBuildError, OverlayError, ArazzoError } from './errors';
+export type { RequestBuildErrorCode } from './errors';
 
 // SSRF protection (shared by spec-URL loading and $ref resolution; usable by
 // consumers that fetch spec URLs themselves, e.g. pollers)

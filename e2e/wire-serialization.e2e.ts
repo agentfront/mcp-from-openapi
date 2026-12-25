@@ -3,8 +3,10 @@
  * bytes/headers/paths the loopback server received — the OpenAPI
  * serialization table on the wire instead of as data structures. A section
  * does the same for Swagger 2.0 documents, with the expected bytes written
- * from the 2.0 specification, and the last one for the Encoding Objects of
- * OpenAPI 3.x form bodies (urlencoded and multipart).
+ * from the 2.0 specification, one for the Encoding Objects of OpenAPI 3.x
+ * form bodies (urlencoded and multipart), and the last one for what documents
+ * write beside the plain case: a query or a fragment in the key of a path, a
+ * media type with parameters, a range, a list of JSON lines.
  */
 import { createServer, type AddressInfo, type Server } from 'net';
 import { OpenAPIToolGenerator, RequestBuildError, SecurityResolver, buildHttpRequest, createSecurityContext } from '../src';
@@ -1645,14 +1647,15 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
       ['tuple', '{"u":1}', 'application/json'],
     ]);
 
-    // the other branch of each schema is no list, so it is one part, an object with the default Content-Type of one
-    const single = await send(tool, { either: 'e', any: { a: 1 }, maybe: null });
-    expect(await readParts(single)).toEqual([
-      ['either', 'e', undefined],
-      ['any', '{"a":1}', 'application/json'],
-      ['maybe', 'null', undefined],
-    ]);
-  });
+      // the other branch of each schema is no list, so it is one part, an object with the default Content-Type of one
+      const single = await send(tool, { either: 'e', any: { a: 1 }, maybe: null });
+      expect(await readParts(single)).toEqual([
+        ['either', 'e', undefined],
+        ['any', '{"a":1}', 'application/json'],
+        ['maybe', 'null', undefined],
+      ]);
+    },
+  );
 
   it.each(['3.0.4', '3.1.1', '3.2.0'])(
     'sends an object without an Encoding Object as a part with Content-Type: application/json, its default (OpenAPI %s)',
@@ -1695,5 +1698,113 @@ describe('story: Encoding Objects of an OpenAPI 3.x form body on the wire', () =
       ['labels', 'a', undefined],
       ['labels', 'b', undefined],
     ]);
+  });
+});
+
+describe('story: what documents write beside the plain case, on the wire', () => {
+  const loopback = createLoopbackServer(() => (_req, res) => {
+    res.writeHead(204);
+    res.end();
+  });
+  let baseUrl: string;
+  let tools: Map<string, McpOpenAPITool>;
+
+  const OK = { '200': { description: 'OK' } };
+  const post = (operationId: string, mediaType: string, schema: object) => ({
+    post: { operationId, requestBody: { content: { [mediaType]: { schema } } }, responses: OK },
+  });
+  const OBJECT = { type: 'object', properties: { a: { type: 'string' }, list: { type: 'array', items: {} } } };
+  const document = {
+    openapi: '3.1.1',
+    info: { title: 'Beside the plain case', version: '1.0.0' },
+    paths: {
+      '/feed?format=json': {
+        get: {
+          operationId: 'feed',
+          parameters: [
+            { name: 'q', in: 'query', schema: { type: 'string' } },
+            { name: 'range', in: 'query', style: 'pipeDelimited', schema: { type: 'object' } },
+          ],
+          responses: OK,
+        },
+      },
+      '/bucket#acl': {
+        get: { operationId: 'acl', parameters: [{ name: 'acl', in: 'query', schema: {} }], responses: OK },
+      },
+      '/sale/100%': {
+        get: { operationId: 'sale', parameters: [{ name: 'note', in: 'cookie', schema: {} }], responses: OK },
+      },
+      '/form': post('form', 'application/x-www-form-urlencoded; charset=utf-8', OBJECT),
+      '/parts': post('parts', 'multipart/form-data; boundary=document', OBJECT),
+      '/any': post('any', '*/*', OBJECT),
+      '/lines': post('lines', 'application/x-ndjson', { type: 'array', items: { type: 'object' } }),
+      '/bytes': post('bytes', 'application/octet-stream', {}),
+    },
+  };
+
+  beforeAll(async () => {
+    baseUrl = await loopback.listen();
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    tools = new Map((await generator.generateTools()).map((tool) => [tool.name, tool]));
+  });
+  afterAll(() => loopback.close());
+  beforeEach(() => loopback.reset());
+
+  const send = async (name: string, input: Record<string, unknown>) => {
+    await sendBuiltRequest(buildHttpRequest(tools.get(name)!, input, { baseUrl }));
+    return loopback.requests.at(-1)!;
+  };
+
+  it('keeps the query of a path key before the inputs, drops its fragment, and escapes a raw %', async () => {
+    expect((await send('feed', { q: 'a b', range: { from: 1, to: 2 } })).url).toBe(
+      '/feed?format=json&q=a%20b&range=from%7C1%7Cto%7C2',
+    );
+    expect((await send('acl', { acl: 'x' })).url).toBe('/bucket?acl=x');
+    expect((await send('sale', {})).url).toBe('/sale/100%25');
+  });
+
+  it('percent-encodes a cookie value the header cannot carry', async () => {
+    expect((await send('sale', { note: 'a b; c' })).headers.cookie).toBe('note=a%20b%3B%20c');
+    expect((await send('sale', { note: '100%' })).headers.cookie).toBe('note=100%');
+  });
+
+  it('reads a form media type without its parameters', async () => {
+    const form = await send('form', { a: '1 2', list: [{ b: 1 }, 'x'] });
+    expect(form.headers['content-type']).toBe('application/x-www-form-urlencoded; charset=utf-8');
+    expect(form.body.toString()).toBe('a=1+2&list=%7B%22b%22%3A1%7D&list=x');
+
+    const parts = await send('parts', { a: '1', list: ['x', 'y'] });
+    const type = parts.headers['content-type']!;
+    expect(type).toMatch(/^multipart\/form-data; boundary=/);
+    expect(type).not.toContain('document');
+    const read = await new Response(new Uint8Array(parts.body), { headers: { 'content-type': type } }).formData();
+    expect([...read]).toEqual([
+      ['a', '1'],
+      ['list', 'x'],
+      ['list', 'y'],
+    ]);
+  });
+
+  it('sends a value for a range of media types in one media type', async () => {
+    const any = await send('any', { a: 'x' });
+
+    expect(any.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(any.body.toString())).toEqual({ a: 'x' });
+  });
+
+  it('sends a list of JSON lines, and bytes as they are', async () => {
+    const lines = await send('lines', { body: [{ a: 1 }, { a: 'x\ny' }] });
+    expect(lines.headers['content-type']).toBe('application/x-ndjson');
+    expect(
+      lines.body
+        .toString()
+        .trimEnd()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    ).toEqual([{ a: 1 }, { a: 'x\ny' }]);
+
+    const bytes = await send('bytes', { body: new Uint8Array([0, 1, 255]) });
+    expect(bytes.headers['content-type']).toBe('application/octet-stream');
+    expect([...bytes.body]).toEqual([0, 1, 255]);
   });
 });

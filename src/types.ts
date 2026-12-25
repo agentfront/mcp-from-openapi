@@ -1617,6 +1617,14 @@ export interface ServerInfo {
    * Server variables
    */
   variables?: Record<string, ServerVariableObject>;
+
+  /**
+   * `true` when `url` is a `LoadOptions.baseUrl` with a query:
+   * `buildHttpRequest` adds the path to it, as to its own `baseUrl` option,
+   * and refuses a query in every other server URL. Only the generator sets
+   * it; a field of this name in a document is not read.
+   */
+  fromBaseUrl?: boolean;
 }
 
 /**
@@ -2365,8 +2373,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   RECURSIVE_SCHEMA: 'RECURSIVE_SCHEMA',
   /**
    * Validator warning, recorded with `validate: false` too: a server URL has a query or a fragment, which OpenAPI does
-   * not allow: the path of an operation belongs at the end of the URL, where it would be a part of the query or
-   * fragment and not go where the document means it. Requests need a `baseUrl` without one.
+   * not allow: the path of an operation is added to the end of the URL, where it would be a part of the query or
+   * fragment. `buildHttpRequest` refuses such a URL (`INVALID_BASE_URL`), and needs a `baseUrl` without one.
    */
   INVALID_SERVER_URL: 'INVALID_SERVER_URL',
   /**

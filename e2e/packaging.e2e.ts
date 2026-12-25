@@ -229,11 +229,12 @@ describe('packaging: the request entry point', () => {
         consumer,
         [
           `import { buildHttpRequest, toSdkTool, RequestBuildError } from 'mcp-from-openapi/request';`,
-          `import type { BuiltHttpRequest, McpOpenAPITool } from 'mcp-from-openapi/request';`,
+          `import type { BuiltHttpRequest, McpOpenAPITool, RequestBuildErrorCode } from 'mcp-from-openapi/request';`,
           `import type { McpOpenAPITool as MainTool } from 'mcp-from-openapi';`,
           `export const send = (tool: MainTool): BuiltHttpRequest => buildHttpRequest(tool, {});`,
           `export const name = (tool: McpOpenAPITool): string => toSdkTool(tool)[0];`,
           `export const refused = (error: unknown): boolean => error instanceof RequestBuildError;`,
+          `export const codeOf = (error: RequestBuildError): RequestBuildErrorCode => error.code;`,
           `// @ts-expect-error a tool is no text: the types are read, not \`any\``,
           `buildHttpRequest('tool', {});`,
         ].join('\n'),
