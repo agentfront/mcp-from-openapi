@@ -232,9 +232,10 @@ A client refuses a result after the request was sent, so with several responses 
 | A `HEAD` request | The answer has no body |
 | A streamed response (`metadata.responseStream`) | The answer can be a stream |
 | Successes of more than 40,000 characters of JSON, about 10,000 tokens | They would be part of every tool list |
+| `prefixItems` beside `items`, or `minContains: 0` (OpenAPI 3.1) | A client of SDK v1 reads them as an older JSON Schema does, and would refuse a right answer |
 | A `$ref`, an `$id` or an anchor that is left in the schema (`dereference: false`, a document that may not be read) | A client of SDK v1 rejects the whole tool list over a reference it cannot follow, or a name that is there twice |
 
-A `default` response beside a success is taken for an error, as in the rest of the library. An operation that offers JSON and another media type is described by its JSON, so ask the API for it, as the handler in the README does: `Accept: application/json, */*;q=0.8`. (An API that has no JSON can answer `406` to `application/json` alone.) Nothing reports a schema that is left out.
+A `default` response beside a success is taken for an error, as in the rest of the library. An operation that offers JSON and another media type is described by its JSON, so ask the API for it, as the handler in the README does: `Accept: application/json, */*;q=0.8`. (An API that has no JSON can answer `406` to `application/json` alone. One whose JSON has a type of its own beside XML, such as `application/hal+json`, needs that type in the header.) A `2XX` range described with an object keeps its schema: the document gives every success that body. If the API also answers without one, describe the `204` too. Nothing reports a schema that is left out.
 
 A client `target` other than `gemini` moves the responses of a union to `x-variants`, which is left out; an object beside responses without a body, such as a `204`, is kept. `gemini` keeps one of the responses. For the four descriptions in `e2e/fixtures` (334 tools), `toSdkTool` keeps this many output schemas:
 
@@ -249,7 +250,7 @@ A client `target` other than `gemini` moves the responses of a union to `x-varia
 
 **The answers have to match the document now.** For a tool that got an output schema this way, an answer that the API's own description does not allow is an error result, although the request succeeded: `null` for a property that has `nullable: true` beside a `$ref`, an object that fits two schemas of a `oneOf`, a `date-time` without a time zone, an empty string with `format: uri`, a field more than `additionalProperties: false` allows. The handler in the README returns the answer with a note. If an API answers like that, take the output schemas out, as shown below.
 
-With OpenAPI 3.1, a client of SDK v1 reads `prefixItems` beside `items`, and `minContains: 0`, as an older JSON Schema does, so it refuses a right answer that uses them; a client of SDK v2 does not.
+The schema of a single response is passed on with OpenAPI 3.1's `prefixItems` beside `items` and `minContains: 0`, as before. A client of SDK v1 reads them as an older JSON Schema does, and refuses a right answer that uses them; a client of SDK v2 does not.
 
 **To register fewer output schemas**, take them out of the config:
 

@@ -176,6 +176,25 @@ describe('toSdkTool', () => {
       expect(registered(union(property, error))).toBe(property);
     });
 
+    it('gives none that a client of SDK v1 reads more narrowly, so that it refuses a right answer', () => {
+      const withList = (list: object) => response(200, { type: 'object', properties: { list } });
+      const text = { type: 'string' };
+      const tuple = { type: 'array', prefixItems: [text] };
+
+      expect(registered(union(withList({ ...tuple, items: { type: 'number' } }), error))).toBeUndefined();
+      expect(registered(union(withList({ type: 'array', contains: text, minContains: 0 }), error))).toBeUndefined();
+      // The same meaning in both, or a wider one
+      for (const list of [tuple, { type: 'array', contains: text, minContains: 1 }, { type: 'array', items: text }]) {
+        expect(registered(union(withList(list), error))).toEqual(withList(list));
+      }
+      // No schema but data
+      const extension = { type: 'object', 'x-like': { ...tuple, items: text } };
+      expect(registered(union(withList(extension), error))).toEqual(withList(extension));
+      // The schema of a single response is passed on as before
+      const single = withList({ ...tuple, items: { type: 'number' } });
+      expect(registered(single)).toBe(single);
+    });
+
     // A tool that was stored, or built by hand
     it('does not throw, whatever the tool holds', () => {
       const values = [() => 1, Symbol('a'), 1n, null, undefined, Number.NaN];
@@ -194,11 +213,12 @@ describe('toSdkTool', () => {
     });
 
     it('gives one of up to 40,000 characters', () => {
-      const long = (text: string) => response(200, { ...object('name'), enum: [null, 1, []], title: text, $id: undefined });
+      const odd = { enum: [null, 1, [], {}, { a: undefined }], required: [], $id: undefined };
+      const long = (text: string) => response(200, { ...object('name'), ...odd, title: text });
       const rest = JSON.stringify(long('')).length;
 
-      expect(registered(union(long('x'.repeat(39_990 - rest)), error))).toBeDefined();
-      expect(registered(union(long('x'.repeat(40_010 - rest)), error))).toBeUndefined();
+      expect(registered(union(long('x'.repeat(40_000 - rest)), error))).toBeDefined();
+      expect(registered(union(long('x'.repeat(40_001 - rest)), error))).toBeUndefined();
       // Two successes that fit alone do not together
       const half = long('x'.repeat(25_000));
       expect(registered(union(half, error))).toBe(half);

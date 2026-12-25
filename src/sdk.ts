@@ -2,7 +2,7 @@ import { ownProperty } from 'openapi-spec';
 import type { JsonSchema, McpOpenAPITool, ToolAnnotations } from './types';
 import { classifyMediaType } from './media-type';
 import { isErrorStatus, isSuccessStatus } from './response-builder';
-import { holdsReferenceOrName } from './schema-names';
+import { holdsReferenceOrName, isNarrowerInDraft07 } from './schema-names';
 
 /**
  * A `registerTool`-shaped config for the official MCP TypeScript SDK.
@@ -45,10 +45,10 @@ function fitsLength(value: unknown, limit: number): boolean {
       left -= typeof part === 'string' ? JSON.stringify(part).length : String(part).length;
       continue;
     }
-    // `[1,2]` and `{"a":1}`: one character to open, and one after each member
-    left -= 1;
-    for (const [key, member] of Object.entries(part)) {
-      if (member === undefined) continue;
+    // `[1,2]` and `{"a":1}`: one character to open, and one after each member; `[]` and `{}`: two
+    const members = Object.entries(part).filter(([, member]) => member !== undefined);
+    left -= members.length === 0 ? 2 : 1;
+    for (const [key, member] of members) {
       left -= Array.isArray(part) ? 1 : JSON.stringify(key).length + 2;
       pending.push(member);
     }
@@ -97,8 +97,10 @@ function registeredOutputSchema({ outputSchema, metadata }: McpOpenAPITool): Jso
   if (expected.length === 0 || !expected.every(answersObject)) return undefined;
 
   const picked: JsonSchema = expected.length === 1 ? expected[0] : { ...outputSchema, type: 'object', anyOf: expected };
-  // A client refuses the whole tool list over a reference it cannot follow, or a name that is there twice
-  return fitsLength(picked, MAX_PICKED_LENGTH) && !holdsReferenceOrName(picked) ? picked : undefined;
+  // A client refuses the whole tool list over a reference it cannot follow, or a name that is there twice,
+  // and one of SDK v1, which reads draft-07, a right answer to some schemas of OpenAPI 3.1
+  const usable = fitsLength(picked, MAX_PICKED_LENGTH) && !holdsReferenceOrName(picked) && !isNarrowerInDraft07(picked);
+  return usable ? picked : undefined;
 }
 
 export function toSdkTool(tool: McpOpenAPITool): [name: string, config: SdkToolConfig];
@@ -181,8 +183,9 @@ export function toSdkTool<TSchema>(
  * `type: 'object'`. The union is OMITTED when a success is no JSON object,
  * when a redirect is described, for a `HEAD` request or a streamed response,
  * and when the schema takes more than 40,000 characters or holds a `$ref`, an
- * `$id` or an anchor. An answer that breaks the API's own description is then
- * an error result, as the note in the example says.
+ * `$id`, an anchor, `prefixItems` beside `items`, or `minContains: 0`. An
+ * answer that breaks the API's own description is then an error result, as the
+ * note in the example says.
  *
  * For a handler that returns only text, leave the output schema out:
  *

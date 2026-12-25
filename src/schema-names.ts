@@ -111,10 +111,33 @@ function refers(schema: SchemaRecord): boolean {
  * which no validator follows, but a name there counts to it.
  */
 export function holdsReferenceOrName(root: JsonSchema): boolean {
+  return holdsSome(
+    root,
+    ({ schema, value }) => (!value && refers(schema)) || NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined),
+  );
+}
+
+/**
+ * Whether a validator that reads `root` as JSON Schema draft-07, as that of
+ * SDK v1 does, can refuse a value that is right in 2020-12. It does not know
+ * `prefixItems`, and holds the first items to `items` too; nor `minContains`,
+ * and wants one item that `contains` describes where 0 are enough.
+ */
+export function isNarrowerInDraft07(root: JsonSchema): boolean {
+  return holdsSome(
+    root,
+    ({ schema, value }) =>
+      !value &&
+      ((schema['prefixItems'] !== undefined && schema['items'] !== undefined) ||
+        (schema['contains'] !== undefined && schema['minContains'] === 0)),
+  );
+}
+
+/** Whether `test` holds for `root` or anything a validator finds in it */
+function holdsSome(root: JsonSchema, test: (holder: Holder) => boolean): boolean {
   const holders: Holder[] = [{ schema: root as SchemaRecord, within: undefined, value: false }];
   for (const holder of holders) {
-    const { schema, value } = holder;
-    if ((!value && refers(schema)) || NAME_KEYWORDS.some((keyword) => schema[keyword] !== undefined)) return true;
+    if (test(holder)) return true;
     for (const held of heldBy(holder)) holders.push(held);
   }
   return false;
