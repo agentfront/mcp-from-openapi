@@ -296,6 +296,7 @@ There is no `body` input for:
 - a `GET` or `HEAD` operation: `fetch` refuses such a request with a body, and OpenAPI gives it no defined meaning. Their body is an input only when the content type that comes first in the [list below](#content-type-selection) has a schema, whatever the others have.
 - an optional body whose schema is a closed object (`type: object` with `additionalProperties: false` or `unevaluatedProperties: false`) without a property a request sends: `{}` is all it accepts, so a request without it says the same. A required one is an input, as the request has to have it, and so is one that may accept more: `null` (also by `nullable` or `x-nullable`), another type, or a property through `additionalProperties`, `patternProperties`, a union, a condition or a `$ref` that is not resolved.
 - a media type with only `itemSchema` (a streamed body, reported as `UNSUPPORTED_STREAMING_REQUEST_BODY`) or left as an unresolved `$ref` (`dereference: false`, reported as `UNRESOLVED_REFERENCE`), and a key of `content` that names no media type.
+- a `requestBody`, or a `content`, that is not an object (reported as `INVALID_FIELD_TYPE`).
 
 ### Multipart and file uploads
 

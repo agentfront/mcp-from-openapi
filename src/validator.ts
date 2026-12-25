@@ -160,6 +160,18 @@ class FindingList {
   }
 }
 
+/** See `validationInfos` */
+const infosOfResults = new WeakMap<ValidationResult, readonly SpecDiagnostic[]>();
+
+/**
+ * What the validation that gave `result` noticed of a correct document (a
+ * schema that contains itself). The result does not list it, as there is
+ * nothing to correct; the generator records it for `getDiagnostics()`.
+ */
+export function validationInfos(result: ValidationResult): readonly SpecDiagnostic[] {
+  return infosOfResults.get(result)!;
+}
+
 /** What one `validate` call reads and fills. */
 interface ValidationContext {
   /** The version the document declares. */
@@ -354,6 +366,79 @@ export function duplicateParameterDiagnostic(
   };
 }
 
+/** `describeValue`, but for a text: where a server belongs it is a URL, which can hold a password or a key */
+function describeServer(value: unknown): string {
+  return typeof value === 'string' ? 'a string' : describeValue(value);
+}
+
+/**
+ * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
+ * have a query or a fragment, with the defaults of their variables put in:
+ * the path of an operation is added to the end, so it would become a part of
+ * them. A message does not show the URL, which can hold a password or a key.
+ * `pointer` locates the list. Shared with the generator.
+ */
+export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDiagnostic[] {
+  if (!Array.isArray(servers)) return [];
+  return servers.flatMap((server: unknown, index) => {
+    const written = ownProperty(server, 'url');
+    if (typeof written !== 'string') return [];
+    const variables = ownProperty(server, 'variables');
+    const url = written.replace(/\{([^{}]*)\}/g, (_, name: string) => {
+      const value = ownProperty(ownProperty(variables, name), 'default');
+      return typeof value === 'string' ? value : '';
+    });
+    const mark = /[?#]/.exec(url)?.[0];
+    if (mark === undefined) return [];
+    return {
+      severity: 'warning' as const,
+      code: DIAGNOSTIC_CODES.INVALID_SERVER_URL,
+      message:
+        `A server URL must not have a ${mark === '?' ? 'query' : 'fragment'}: the path of an operation is added to ` +
+        'its end, so buildHttpRequest refuses it; pass a baseUrl',
+      path: appendPointer(pointer, index, 'url'),
+    };
+  });
+}
+
+/**
+ * The `PATH_FRAGMENT_IGNORED` warning for a path key with a `#`, outside the
+ * names of its template expressions. `pointer` locates the path item. Shared
+ * with the generator.
+ */
+export function pathFragmentDiagnostics(path: string, pointer: string): SpecDiagnostic[] {
+  if (!path.replace(/\{[^{}]*\}/g, '').includes('#')) return [];
+  return [
+    {
+      severity: 'warning',
+      code: DIAGNOSTIC_CODES.PATH_FRAGMENT_IGNORED,
+      message: `The path ${describeValue(path)} has a fragment (#), which a request never sends`,
+      path: pointer,
+    },
+  ];
+}
+
+/**
+ * The `INVALID_FIELD_TYPE` warning for an operation's request body, or the
+ * `content` of one, that is not an object: its tool takes no body input.
+ * `pointer` locates the operation. Shared with the generator.
+ */
+export function requestBodyTypeDiagnostics(operation: unknown, pointer: string): SpecDiagnostic[] {
+  const requestBody = ownProperty(operation, 'requestBody');
+  const [field, value] = isSpecObject(requestBody)
+    ? ['content', ownProperty(requestBody, 'content')]
+    : ['requestBody', requestBody];
+  if (value === undefined || isSpecObject(value)) return [];
+  return [
+    {
+      severity: 'warning',
+      code: DIAGNOSTIC_CODES.INVALID_FIELD_TYPE,
+      message: `${field} must be an object, found ${describeValue(value)}; the tool takes no body input`,
+      path: field === 'content' ? appendPointer(pointer, 'requestBody', field) : appendPointer(pointer, field),
+    },
+  ];
+}
+
 /**
  * Validates OpenAPI documents with the rules of the version they declare.
  *
@@ -401,6 +486,10 @@ export function duplicateParameterDiagnostic(
  * - The schemas the operations use are read too (`schemaFindings`): `null`, or
  *   anything else that is no schema, where one belongs is an
  *   `INVALID_SCHEMA` warning, once per place however many operations use it.
+ *   A schema that contains itself is correct, so the result does not list it.
+ * - Warnings for what `buildHttpRequest` refuses or does not send: a server
+ *   URL with a query or a fragment (`INVALID_SERVER_URL`), a path key with a
+ *   fragment (`PATH_FRAGMENT_IGNORED`).
  * - `$self` (3.2 and later) must be a string in the form of a URI reference,
  *   without a fragment (`INVALID_SELF`, an error). In a 3.0 or 3.1 document
  *   it is a `FEATURE_NEWER_THAN_DECLARED_VERSION` warning. The rules the
@@ -473,7 +562,7 @@ export class Validator {
 
     this.validateFieldTypes(doc, ROOT_FIELD_TYPES, '', context);
     this.validateFieldTypes(doc.info, INFO_FIELD_TYPES, '/info', context);
-    this.validateEntries(ownProperty(doc, 'servers'), '/servers', context, SERVER_FIELD_TYPES);
+    this.validateServers(doc, '', context);
     this.validateEntries(ownProperty(doc, 'security'), '/security', context);
 
     // Check paths
@@ -546,13 +635,19 @@ export class Validator {
     }
 
     // Last, so they never take the place of another warning in a list that is cut
-    warnings.push(...schemaFindings(document).map(toFinding));
+    const findings = schemaFindings(document);
+    warnings.push(...findings.filter(({ severity }) => severity !== 'info').map(toFinding));
 
-    return {
+    const result: ValidationResult = {
       valid: errors.items.length === 0,
       errors: errors.items.length > 0 ? errors.items : undefined,
       warnings: warnings.items.length > 0 ? warnings.items : undefined,
     };
+    infosOfResults.set(
+      result,
+      findings.filter(({ severity }) => severity === 'info'),
+    );
+    return result;
   }
 
   /** `INVALID_FIELD_TYPE` for each field of `object` that is present with another type than `types` gives it. */
@@ -566,8 +661,9 @@ export class Validator {
       const value = ownProperty(object, field);
       // A falsy value reads as absent, to generation and to the checks for a missing field
       if (!value || hasFieldType(value, type)) continue;
+      const found = field === 'servers' ? describeServer(value) : describeValue(value);
       context.errors.push({
-        message: `${field} must be ${FIELD_TYPE_NAMES[type]}, found ${describeValue(value)}`,
+        message: `${field} must be ${FIELD_TYPE_NAMES[type]}, found ${found}`,
         path: appendPointer(pointer, field),
         code: 'INVALID_FIELD_TYPE',
       });
@@ -583,13 +679,14 @@ export class Validator {
     pointer: string,
     context: ValidationContext,
     entryTypes: Readonly<Record<string, FieldType>> = {},
+    describe: (entry: unknown) => string = describeValue,
   ): void {
     if (!isSpecObject(entries) && !Array.isArray(entries)) return;
     for (const [key, entry] of Object.entries(entries)) {
       if (key.startsWith('x-') && !Array.isArray(entries)) continue;
       if (!isSpecObject(entry)) {
         context.errors.push({
-          message: `Each entry must be an object, found ${describeValue(entry)}`,
+          message: `Each entry must be an object, found ${describe(entry)}`,
           path: appendPointer(pointer, key),
           code: 'INVALID_FIELD_TYPE',
         });
@@ -597,6 +694,14 @@ export class Validator {
         this.validateFieldTypes(entry, entryTypes, appendPointer(pointer, key), context);
       }
     }
+  }
+
+  /** The `servers` of the document, a path item or an operation (`owner`, at `pointer`). Swagger 2.0 has none */
+  private validateServers(owner: unknown, pointer: string, context: ValidationContext): void {
+    const servers = ownProperty(owner, 'servers');
+    const listPointer = appendPointer(pointer, 'servers');
+    this.validateEntries(servers, listPointer, context, SERVER_FIELD_TYPES, describeServer);
+    if (!context.swagger) context.warnings.push(...serverUrlDiagnostics(servers, listPointer).map(toFinding));
   }
 
   /**
@@ -680,7 +785,8 @@ export class Validator {
       if (!isSpecObject(pathItem)) continue;
 
       this.validateFieldTypes(pathItem, PATH_ITEM_FIELD_TYPES, pointer, context);
-      this.validateEntries(pathItem['servers'], appendPointer(pointer, 'servers'), context, SERVER_FIELD_TYPES);
+      this.validateServers(pathItem, pointer, context);
+      warnings.push(...pathFragmentDiagnostics(path, pointer).map(toFinding));
 
       // Operation fields the declared version does not define: not read, reported
       warnings.push(...skippedOperationDiagnostics(pathItem, context.layout, context.version, pointer).map(toFinding));
@@ -742,9 +848,10 @@ export class Validator {
     const label = operationLabel(method, path);
     this.validateFieldTypes(operation, OPERATION_FIELD_TYPES, pointer, context);
     warnings.push(...operationTextDiagnostics(operation, pointer).map(toFinding));
-    for (const field of ['servers', 'security', 'responses']) {
-      const entryTypes = field === 'servers' ? SERVER_FIELD_TYPES : {};
-      this.validateEntries(ownProperty(operation, field), appendPointer(pointer, field), context, entryTypes);
+    this.validateServers(operation, pointer, context);
+    if (!context.swagger) warnings.push(...requestBodyTypeDiagnostics(operation, pointer).map(toFinding));
+    for (const field of ['security', 'responses']) {
+      this.validateEntries(ownProperty(operation, field), appendPointer(pointer, field), context);
     }
 
     // Check for operationId

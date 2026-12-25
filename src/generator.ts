@@ -116,7 +116,11 @@ import {
   operationLabel,
   operationPointer,
   parameterContentDiagnostics,
+  pathFragmentDiagnostics,
+  requestBodyTypeDiagnostics,
+  serverUrlDiagnostics,
   skippedOperationDiagnostics,
+  validationInfos,
   versionError,
 } from './validator';
 import { GenerationError, LoadError, OverlayError, ParseError, SchemaError, SsrfError } from './errors';
@@ -1385,8 +1389,11 @@ export class OpenAPIToolGenerator {
    * 2. at the first generation with validation on: the validator's warnings
    *    (`NO_OPERATION_ID`, `NO_SERVERS`, `FEATURE_NEWER_THAN_DECLARED_VERSION`,
    *    `INVALID_SCHEMA`, ...; with validation off, at the first generation or
-   *    `lint()`, `INVALID_SCHEMA` alone, since it says what a tool's schema
-   *    leaves out). Validation errors never reach it: they throw `ParseError`.
+   *    `lint()`, only those that say what a tool leaves out or a request
+   *    cannot be built from: `INVALID_SCHEMA`, and `INVALID_SERVER_URL` for
+   *    the servers of the document), and a `RECURSIVE_SCHEMA` for each schema
+   *    that contains itself, an info that `validate()` does not list.
+   *    Validation errors never reach it: they throw `ParseError`.
    *    Validation runs once per generator and is not re-run if the document
    *    returned by `getDocument()` is changed;
    * 2b. for a Swagger 2.0 document, at the first generation or `lint()`
@@ -1431,6 +1438,10 @@ export class OpenAPIToolGenerator {
    *      the tool is made, but some calls cannot be built (a JSON cookie
    *      value other than a number, boolean or null; a credential in the
    *      query next to a whole query string that is not form-encoded);
+   *    - `INVALID_SERVER_URL`: a server URL has a query or a fragment, so
+   *      `buildHttpRequest` refuses it. `PATH_FRAGMENT_IGNORED`: a path has a
+   *      fragment, which a request never sends. Both are also validator
+   *      warnings;
    *    - `UNSUPPORTED_STREAMING_REQUEST_BODY`: a request body declares only
    *      `itemSchema` (a streamed upload); the tool takes no body input;
    *    - `INVALID_FIELD_TYPE`: a field has another type than the
@@ -1438,7 +1449,8 @@ export class OpenAPIToolGenerator {
    *      `operationId`, `summary`, `description` or a response, a `scheme`
    *      of an `http` security scheme that is `0` or `false`) or with what
    *      can be read of it (the operation's `tags`, the scopes of a Security
-   *      Requirement); for the `parameters` of an operation or a path item
+   *      Requirement), and without a body input for a `requestBody` or its
+   *      `content`; for the `parameters` of an operation or a path item
    *      it makes no tool, unless they hold nothing (`null`, `0`, `false`,
    *      `''`, `{}`: read as absent), and for `paths` there are none.
    *
@@ -1450,7 +1462,8 @@ export class OpenAPIToolGenerator {
    * `DIAGNOSTICS_TRUNCATED` entry then says how many warnings and infos were
    * not recorded. Every severity is `warning`, except Swagger 2.0 conversion
    * notes that change nothing a tool does (`SWAGGER_UNKNOWN_FIELD`,
-   * `SWAGGER_ASSUMED_MEDIA_TYPE`, ...), which are `info`.
+   * `SWAGGER_ASSUMED_MEDIA_TYPE`, ...) and `RECURSIVE_SCHEMA`, which a
+   * correct document can have: these are `info`.
    *
    * For a Swagger 2.0 document every entry with a `path` has `document`:
    * `'source'` when `path` points into the 2.0 document as written, which
@@ -1970,7 +1983,6 @@ export class OpenAPIToolGenerator {
    * `$RefParser` (file/http resolvers, which pull Node builtins). A document
    * with only internal refs can be dereferenced with the runtime-agnostic
    * resolver below — so it works on V8 isolates (Cloudflare Workers) too.
-   *
    */
   private static hasExternalRefs(root: unknown): boolean {
     return OpenAPIToolGenerator.referencesIn(root) === 'external';
@@ -2342,7 +2354,9 @@ export class OpenAPIToolGenerator {
     } else if (!this.options.validate && !this.schemasRead) {
       // Without validation too, a schema that is not read as written is never read so without a trace
       this.schemasRead = true;
-      for (const diagnostic of schemaFindings(this.declaredDocument())) this.addDiagnostic(diagnostic);
+      const document = this.declaredDocument();
+      for (const diagnostic of schemaFindings(document)) this.addDiagnostic(diagnostic);
+      if (!this.swagger) this.checkServers(document, '');
     }
 
     if (this.swagger) this.upgradeOnce();
@@ -2378,7 +2392,8 @@ export class OpenAPIToolGenerator {
 
   /**
    * Validates the document generation reads (dereferenced when dereferencing
-   * is on) once per generator, recording its warnings as diagnostics. Every
+   * is on) once per generator, recording its warnings, and what is worth
+   * knowing of a correct document, as diagnostics. Every
    * `generateTool` call goes through `initialize()`; without this the
    * validator re-ran for each operation. A Swagger 2.0 document is validated
    * in its declared version, never its OpenAPI 3.0 conversion.
@@ -2386,6 +2401,7 @@ export class OpenAPIToolGenerator {
   private validateOnce(): Promise<ValidationResult> {
     this.validation ??= new Validator().validate(this.declaredDocument()).then((result) => {
       for (const warning of result.warnings ?? []) this.addDiagnostic(fromValidationWarning(warning));
+      for (const info of validationInfos(result)) this.addDiagnostic(info);
       return result;
     });
     return this.validation;
@@ -2515,8 +2531,17 @@ export class OpenAPIToolGenerator {
       for (const diagnostic of skippedOperationDiagnostics(pathItem, this.operationLayout, this.specVersion, pointer)) {
         this.addDiagnostic(diagnostic);
       }
+      for (const diagnostic of pathFragmentDiagnostics(pathStr, pointer)) this.addDiagnostic(diagnostic);
+      this.checkServers(pathItem, pointer);
     }
     return listed.operations;
+  }
+
+  /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
+  private checkServers(owner: unknown, pointer: string): void {
+    for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
+      this.addDiagnostic(diagnostic);
+    }
   }
 
   /**
@@ -3120,6 +3145,10 @@ export class OpenAPIToolGenerator {
     const parameterCheck = this.checkParameters(pathStr, entry, pathItem);
     if (parameterCheck.skip !== undefined) {
       throw this.skipOperation(parameterCheck.skip, { path: pathStr, method });
+    }
+    this.checkServers(operation, operationPointer(pathStr, entry));
+    for (const diagnostic of requestBodyTypeDiagnostics(operation, operationPointer(pathStr, entry))) {
+      this.addDiagnostic(diagnostic);
     }
     this.checkUnresolvedReferences(pathStr, entry);
     const ignoredBody = this.ignoredRequestBodyDiagnostic(pathStr, entry);

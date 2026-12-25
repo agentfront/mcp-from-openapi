@@ -1,7 +1,7 @@
 import Ajv2020 from 'ajv/dist/2020';
 import { OpenAPIToolGenerator } from '../generator';
 import { schemaFindings } from '../schema-findings';
-import type { LoadOptions } from '../types';
+import { MAX_DIAGNOSTICS, type LoadOptions } from '../types';
 import { Validator } from '../validator';
 
 const json = (schema: unknown) => ({ 'application/json': { schema } });
@@ -20,6 +20,9 @@ const found = (doc: object) => schemaFindings(doc).map(({ path, message }) => `$
 const paths = (doc: object) => schemaFindings(doc).map(({ path }) => path);
 const notASchema = (value: string, consequence = 'any value is accepted') =>
   `A schema must be an object or a boolean, found ${value}; ${consequence}`;
+
+const containsItself = (at: string) =>
+  `The schema contains itself (at "${at}"); a tool describes it once, and accepts any value where it comes again`;
 
 describe('a value that is no schema, where a schema belongs (issue #123)', () => {
   it('is found wherever a schema holds one, with its place', () => {
@@ -315,6 +318,8 @@ describe('references', () => {
       '/components/pathItems/E/parameters/0/schema',
       '/components/requestBodies/B/content/application~1json/schema',
       '/components/schemas/a~1b/items',
+      // The pet that has a friend
+      '/components/schemas/Pet',
     ]);
   });
 
@@ -338,7 +343,7 @@ describe('references', () => {
         },
       },
     );
-    expect(found(doc)).toEqual([]);
+    expect(found(doc)).toEqual([`/components/schemas/Loop: ${containsItself('/components/schemas/Loop')}`]);
   });
 
   it('reads what stands beside a $ref only where the version applies it', () => {
@@ -914,5 +919,150 @@ describe('without validation', () => {
     expect(generator.getDiagnostics()).toEqual([]);
     await generator.generateTools();
     expect(generator.getDiagnostics()).toHaveLength(1);
+  });
+});
+
+describe('a schema that contains itself', () => {
+  const to = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+  /** `Name: [names]`: an object with a property for each name, which refers to it */
+  const schemasOf = (graph: Record<string, string[]>) =>
+    Object.fromEntries(
+      Object.entries(graph).map(([name, others]) => [
+        name,
+        { type: 'object', properties: Object.fromEntries(others.map((other) => [other, to(other)])) },
+      ]),
+    );
+  const using = (starts: string[], graph: Record<string, string[]>) =>
+    document(Object.fromEntries(starts.map((name) => [`/${name}`, { get: answers(to(name)) }])), {
+      components: { schemas: schemasOf(graph) },
+    });
+  const names = (doc: object) => paths(doc).map((path) => path!.split('/').pop());
+
+  it('is found once, with its place and where it comes again, with and without validation', async () => {
+    const doc = using(['Node'], { Node: ['Node'], Other: ['Node'] });
+    doc.paths = { ...(doc.paths as object), '/list': { get: answers({ type: 'array', items: to('Node') }) } };
+    const finding = {
+      severity: 'info',
+      code: 'RECURSIVE_SCHEMA',
+      message: containsItself('/components/schemas/Node/properties/Node'),
+      path: '/components/schemas/Node',
+    };
+    expect(schemaFindings(doc)).toEqual([finding]);
+    for (const validate of [true, false]) {
+      const generator = await OpenAPIToolGenerator.fromJSON(doc, { validate });
+      const tools = await generator.generateTools();
+      expect(tools).toHaveLength(2);
+      expect(tools[0].outputSchema!.properties).toEqual({ Node: {} });
+      expect(generator.getDiagnostics().filter(({ code }) => code === 'RECURSIVE_SCHEMA')).toEqual([finding]);
+    }
+  });
+
+  it('is nothing to correct, so validate() does not list it', async () => {
+    const recursive = using(['Node'], { Node: ['Node'] });
+    const generator = await OpenAPIToolGenerator.fromJSON(recursive);
+    const same = await OpenAPIToolGenerator.fromJSON(using(['Node'], { Node: [] }));
+    expect(await generator.validate()).toEqual(await same.validate());
+    await generator.generateTools();
+    expect(await generator.validate()).toEqual(await same.validate());
+  });
+
+  it('takes the place of no warning in a full list', async () => {
+    const paths = Object.fromEntries(
+      Array.from({ length: MAX_DIAGNOSTICS }, (_, index) => [`/${index}#part`, { get: answers(to('Node')) }]),
+    );
+    const doc = document(paths, { components: { schemas: schemasOf({ Node: ['Node'] }) } });
+    const generator = await OpenAPIToolGenerator.fromJSON(doc, { validate: false });
+    await generator.generateTools();
+    const listed = generator.getDiagnostics();
+    expect(listed.filter(({ code }) => code === 'PATH_FRAGMENT_IGNORED')).toHaveLength(MAX_DIAGNOSTICS);
+    expect(listed.some(({ code }) => code === 'RECURSIVE_SCHEMA')).toBe(false);
+  });
+
+  it('is named where a tool comes to it, through others, and once for each circle', () => {
+    // A tool of Owner ends at the Owner of its pets
+    expect(names(using(['Owner'], { Owner: ['Pet'], Pet: ['Owner'] }))).toEqual(['Owner']);
+    // Each of the two is where a tool begins
+    expect(names(using(['Pet', 'Owner'], { Owner: ['Pet'], Pet: ['Owner'] }))).toEqual(['Pet', 'Owner']);
+    // The circle is B, C, D: A leads into it
+    expect(names(using(['A'], { A: ['B'], B: ['C'], C: ['D'], D: ['B'] }))).toEqual(['B']);
+    // Two circles, and one that no tool uses
+    expect(names(using(['A'], { A: ['A', 'B'], B: ['B'], C: ['C'] }))).toEqual(['A', 'B']);
+    // Two ways into one circle, and a circle in another
+    expect(names(using(['A'], { A: ['B', 'C'], B: ['C'], C: ['B', 'D'], D: ['D'] }))).toEqual(['B', 'C', 'D']);
+    expect(names(using(['A'], { A: ['B'], B: ['C'], C: ['A', 'B'] }))).toEqual(['A', 'B']);
+  });
+
+  it('is not one that is only used twice', () => {
+    expect(names(using(['A', 'B'], { A: ['B', 'C'], B: ['C', 'D'], C: ['D'], D: [] }))).toEqual([]);
+  });
+
+  it('is the schema behind a reference, also through other references', () => {
+    const alias = to('Node');
+    const doc = document(
+      { '/a': { get: answers(to('Alias')) }, '/b': { get: answers(alias) } },
+      { components: { schemas: { Alias: alias, Node: { items: to('Alias') } } } },
+    );
+    expect(found(doc)).toEqual([`/components/schemas/Node: ${containsItself('/components/schemas/Node/items')}`]);
+    // References that lead round are one circle, which holds no schema
+    const round = document(
+      { '/a': { get: answers(to('A')) }, '/b': { get: answers(to('B')) } },
+      { components: { schemas: { A: to('B'), B: to('A') } } },
+    );
+    expect(found(round)).toEqual([`/components/schemas/A: ${containsItself('/components/schemas/A')}`]);
+    // A keyword beside a reference leads back to it, and what it refers to does not
+    const beside = document(
+      { '/a': { get: answers(to('A')) } },
+      { components: { schemas: { A: { ...to('Leaf'), items: to('A') }, Leaf: { type: 'string', items: {} } } } },
+    );
+    expect(paths(beside)).toEqual(['/components/schemas/A']);
+  });
+
+  it('is not looked for behind a reference that stays in the tool, with `dereference: false`', async () => {
+    const doc = using(['Node'], { Node: ['Node'] });
+    const generator = await OpenAPIToolGenerator.fromJSON(doc, { dereference: false });
+    const [tool] = await generator.generateTools();
+    expect(JSON.stringify(tool.outputSchema)).toContain('#/components/schemas/Node');
+    expect(generator.getDiagnostics().filter(({ code }) => code === 'RECURSIVE_SCHEMA')).toEqual([]);
+  });
+
+  it('is found in a Swagger 2.0 document, at its place in the document as written', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      swagger: '2.0',
+      info: { title: 'Pets', version: '1' },
+      host: 'api.example.com',
+      schemes: ['https'],
+      produces: ['application/json'],
+      paths: {
+        '/a': {
+          get: { operationId: 'a', responses: { 200: { description: 'OK', schema: { $ref: '#/definitions/N' } } } },
+        },
+      },
+      definitions: { N: { type: 'object', properties: { next: { $ref: '#/definitions/N' } } } },
+    });
+    await generator.generateTools();
+    expect(generator.getDiagnostics()).toEqual([
+      expect.objectContaining({ code: 'RECURSIVE_SCHEMA', path: '/definitions/N', document: 'source' }),
+    ]);
+  });
+
+  it('is listed a hundred times at most, apart from the mistakes', () => {
+    const graph = (size: number) =>
+      Object.fromEntries(Array.from({ length: size }, (_, index) => [`S${index}`, [`S${index}`]]));
+    const listed = (size: number) => schemaFindings(using(Object.keys(graph(size)), graph(size)));
+    expect(listed(100).map(({ code }) => code)).toEqual(Array(100).fill('RECURSIVE_SCHEMA'));
+    expect(listed(101).at(-1)).toEqual({
+      severity: 'info',
+      code: 'DIAGNOSTICS_TRUNCATED',
+      message: '1 more schema contains itself; only the first 100 are listed',
+    });
+    expect(listed(102).at(-1)!.message).toBe('2 more schemas contain themselves; only the first 100 are listed');
+  });
+
+  it('is found in a circle of 20,000 schemas without a deep call', () => {
+    const size = 20_000;
+    const graph = Object.fromEntries(
+      Array.from({ length: size }, (_, index) => [`S${index}`, [`S${(index + 1) % size}`]]),
+    );
+    expect(names(using(['S0'], graph))).toEqual(['S0']);
   });
 });

@@ -212,3 +212,106 @@ describe('validate() reads a component where it is used, as generateTools() does
   });
 });
 
+describe('a text where servers belong', () => {
+  it('is not quoted, as the URL can hold a password', async () => {
+    const url = 'https://user:s3cret@api.example.test';
+    const list = 'servers must be an array, found';
+    const entry = 'Each entry must be an object, found';
+    for (const [servers, expected] of [
+      [url, { '/servers': `${list} a string` }],
+      [[{ url: '/' }, url, 5], { '/servers/1': `${entry} a string`, '/servers/2': `${entry} 5` }],
+      [{ url }, { '/servers': `${list} an object`, '/servers/url': `${entry} a string` }],
+    ] as const) {
+      const document = documentWith({ root: { servers }, pathItem: { servers }, operation: { servers } });
+      const generator = await OpenAPIToolGenerator.fromJSON(document);
+      const errors = (await generator.validate()).errors!.filter(({ code }) => code === 'INVALID_FIELD_TYPE');
+      expect(Object.fromEntries(errors.map(({ path, message }) => [path, message]))).toEqual(
+        Object.fromEntries(
+          ['', '/paths/~1p', '/paths/~1p/get'].flatMap((owner) =>
+            Object.entries(expected).map(([at, message]) => [`${owner}${at}`, message]),
+          ),
+        ),
+      );
+      const refusal = await generator.generateTools().catch((error: ParseError) => error);
+      expect(`${refusal} ${JSON.stringify(refusal)}`).not.toContain('s3cret');
+    }
+  });
+});
+
+describe('what buildHttpRequest refuses or does not send is a warning', () => {
+  const found = async (document: object, options?: LoadOptions) => {
+    const generator = await OpenAPIToolGenerator.fromJSON(document, options);
+    const { valid, warnings = [] } = await generator.validate();
+    expect(valid).toBe(true);
+    await generator.generateTools();
+    const recorded = generator.getDiagnostics().map(({ code, path, message }) => ({ code, path, message }));
+    // The same finding counts once, whoever makes it
+    expect(recorded).toEqual(expect.arrayContaining(warnings));
+    expect(recorded).toHaveLength(warnings.length);
+    return recorded.map(({ code, path }) => [code, path]);
+  };
+
+  describe.each([[{ validate: true }], [{ validate: false }]])('with %p', (options) => {
+    it('a server URL with a query or a fragment, wherever servers stand', async () => {
+      const servers = [
+        { url: 'https://user:s3cret@api.example.test/v1?key=s3cret' },
+        { url: 'https://{host}/v1{rest}', variables: { host: { default: 'h.test' }, rest: { default: '#top' } } },
+        { url: 'https://{no?default}.test' },
+        { url: '/relative' },
+      ];
+      const document = documentWith({ root: { servers }, pathItem: { servers }, operation: { servers } });
+      expect((await found(document, options)).sort()).toEqual(
+        ['/paths/~1p/get', '/paths/~1p', ''].flatMap((owner) => [
+          ['INVALID_SERVER_URL', `${owner}/servers/0/url`],
+          ['INVALID_SERVER_URL', `${owner}/servers/1/url`],
+        ]),
+      );
+
+      const generator = await OpenAPIToolGenerator.fromJSON(document, options);
+      await generator.generateTools();
+      const messages = generator.getDiagnostics().map(({ message }) => message);
+      expect(messages[0]).toBe(
+        'A server URL must not have a query: the path of an operation is added to its end, so buildHttpRequest ' +
+          'refuses it; pass a baseUrl',
+      );
+      expect(messages[1]).toContain('must not have a fragment');
+      expect(messages.join()).not.toContain('s3cret');
+    });
+
+    it('a path with a fragment, but not one with a query, which is sent', async () => {
+      const get = { operationId: 'p', responses: ok };
+      const paths = { '/bucket#acl': { get }, '/feed?format=json': { get: { ...get, operationId: 'q' } } };
+      expect(await found({ ...documentWith({}), paths }, options)).toEqual([
+        ['PATH_FRAGMENT_IGNORED', '/paths/~1bucket#acl'],
+      ]);
+    });
+
+    it('a `#` in the name of a path parameter is no fragment', async () => {
+      const parameters = [{ name: 'a#b', in: 'path', required: true, schema: { type: 'string' } }];
+      const paths = { '/p/{a#b}': { get: { operationId: 'p', parameters, responses: ok } } };
+      expect(await found({ ...documentWith({}), paths }, options)).toEqual([]);
+    });
+
+    it.each<[string, unknown, string]>([
+      ['a text', 'none', 'requestBody'],
+      ['a number', 5, 'requestBody'],
+      ['a list', [{ content: {} }], 'requestBody'],
+      ['null', null, 'requestBody'],
+      ['an object whose content is a text', { content: 'json' }, 'requestBody/content'],
+    ])('a request body that is %s: the tool takes no body', async (_what, requestBody, field) => {
+      const document = documentWith({ operation: { requestBody } });
+      expect(await found(document, options)).toEqual([['INVALID_FIELD_TYPE', `/paths/~1p/get/${field}`]]);
+      const [tool] = await (await OpenAPIToolGenerator.fromJSON(document, options)).generateTools();
+      expect(tool.mapper).toEqual([]);
+    });
+
+    it('nothing for a body without content, or a Swagger 2.0 document, which has neither field', async () => {
+      expect(await found(documentWith({ operation: { requestBody: {} } }), options)).toEqual([]);
+      const swagger = { swagger: '2.0', openapi: undefined, host: 'api.example.test', schemes: ['https'] };
+      const document = documentWith({ root: swagger, operation: { requestBody: 'none', servers: [{ url: 'x?y' }] } });
+      const generator = await OpenAPIToolGenerator.fromJSON(JSON.parse(JSON.stringify(document)), options);
+      await generator.generateTools();
+      expect(generator.getDiagnostics().filter(({ severity }) => severity === 'warning')).toEqual([]);
+    });
+  });
+});

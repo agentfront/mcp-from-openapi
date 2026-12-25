@@ -627,10 +627,17 @@ const UNPROCESSED_CODES: ReadonlySet<string> = new Set([
   // off, since the official schemas say `string`), anything else cannot be sent and the operation makes no tool
   'PARAMETER_NAME_NOT_STRING',
   'INVALID_PARAMETER_NAME',
-  // an operation's `summary` or `description` that is not text: the tool is made without it
+  // an operation's `summary` or `description` that is not text, a request body that is no object: the tool is made
+  // without it
   'INVALID_FIELD_TYPE',
   // something else where a schema belongs (`null`): read as `{}`. Seen with `validate: false` too
   'INVALID_SCHEMA',
+  // a schema that contains itself: described once, any value is accepted where it comes again
+  'RECURSIVE_SCHEMA',
+  // the tool is made, but buildHttpRequest needs a `baseUrl`: the server URL has a query or a fragment
+  'INVALID_SERVER_URL',
+  // the tool is made; the fragment in the key of its path is never sent
+  'PATH_FRAGMENT_IGNORED',
   // the tool is made, but no call of it can succeed: a required input whose schema is `false` or `{ not: {} }`
   'REQUIRED_INPUT_ACCEPTS_NOTHING',
   // the tool is made, with a schema cut shallower than maxSchemaDepth: at that depth it exceeds maxSchemaNodes

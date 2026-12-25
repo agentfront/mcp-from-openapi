@@ -1,6 +1,7 @@
 /**
- * What is wrong in the schemas a document's tools are made from, each mistake
- * with where the document wrote it.
+ * What is wrong in the schemas a document's tools are made from, and what a
+ * tool cannot say of them (a schema that contains itself), each with where the
+ * document wrote it.
  *
  * `toJsonSchema` reads a broken schema as well as it can (`null` as `{}`, a
  * keyword with a wrong value not at all), so one mistake does not cost a tool.
@@ -38,6 +39,7 @@ import { readStatusKey, responseMediaType } from './response-builder';
 import { referenceFollower } from './base-uri';
 import { writtenDocument, type WrittenDocument } from './reference-sites';
 import { readKeywords } from './schema-keywords';
+import { recursiveSchemas, type SchemaNode } from './schema-recursion';
 import { at, pointerOf, rootPlace, schemaTargets, type Place } from './schema-resources';
 
 /**
@@ -53,6 +55,9 @@ const MAX_PLACE_DEPTH = 1_000;
  * which keeps no place for what is found later: that a tool could not be made.
  */
 const MAX_SCHEMA_FINDINGS = 100;
+
+/** The longest pointer a message quotes */
+const MAX_POINTER_LENGTH = 256;
 
 /** The dialects of JSON Schema in which `items` can be a list: all before 2020-12 */
 const TUPLE_DIALECT = /^https?:\/\/json-schema\.org\/(?:draft-\d\d|draft\/2019-09)\//;
@@ -96,6 +101,8 @@ function keysOf(place: Place): string[] {
 /**
  * The findings of `document`, each once, in the order of the operations: the
  * first `MAX_SCHEMA_FINDINGS`, and then one that says how many more there are.
+ * After the mistakes, and counted apart, the schemas that contain themselves:
+ * each is an `info`, as nothing is wrong with the document.
  *
  * A dereferenced document is read as it was written, when that is known
  * (`writtenDocument`): a component used by a hundred operations then has one
@@ -140,6 +147,10 @@ class SchemaWalk {
   private readonly targets: ReadonlyMap<object, Place>;
   /** The schemas still to read, as they are found */
   private pending: Place[] = [];
+  /** The schemas read that hold or refer to others, in the order read */
+  private readonly inner = new Map<object, SchemaNode>();
+  /** The schemas a parameter, a body, a response or a stream has: where a tool's schema begins */
+  private readonly starts = new Set<unknown>();
 
   constructor(private readonly written: WrittenDocument) {
     const { document, follow } = written;
@@ -186,7 +197,28 @@ class SchemaWalk {
       const message = `The schemas hold ${more}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
       this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
     }
+    this.reportRecursion();
     return this.findings;
+  }
+
+  /** One `RECURSIVE_SCHEMA` info for each schema that contains itself, at its own place: the document is correct */
+  private reportRecursion(): void {
+    const recursive = recursiveSchemas(this.inner, this.starts);
+    for (const schema of recursive.slice(0, MAX_SCHEMA_FINDINGS)) {
+      const again = describeValue(pointerOf(schema.again()), MAX_POINTER_LENGTH);
+      this.findings.push({
+        severity: 'info',
+        code: DIAGNOSTIC_CODES.RECURSIVE_SCHEMA,
+        message: `The schema contains itself (at ${again}); a tool describes it once, and accepts any value where it comes again`,
+        path: pointerOf(schema.place),
+      });
+    }
+    const more = recursive.length - MAX_SCHEMA_FINDINGS;
+    if (more > 0) {
+      const what = more === 1 ? 'schema contains itself' : 'schemas contain themselves';
+      const message = `${more} more ${what}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
+      this.findings.push({ severity: 'info', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
+    }
   }
 
   /** `place[key]`, or what it refers to in this document */
@@ -319,11 +351,18 @@ class SchemaWalk {
 
   /** Reads the schemas found, and those they hold, level by level: the shortest way to each is its place */
   private readPending(): void {
+    for (const { value } of this.pending) this.starts.add(value);
     for (const place of this.pending) {
       const { value } = place;
       if (value === undefined || typeof value === 'boolean') continue;
       if (!isSpecObject(value)) this.reportValue(place, ANY_VALUE);
-      else if (this.first(value, 'schema') && place.depth < MAX_PLACE_DEPTH) this.readSchema(place, value);
+      else if (this.first(value, 'schema') && place.depth < MAX_PLACE_DEPTH) {
+        const found = this.pending.length;
+        this.readSchema(place, value);
+        // A reference that stays in the tool as written ends the way there
+        const stays = isReferenceObject(value) && this.written.keepsReferences;
+        if (this.pending.length > found && !stays) this.inner.set(value, { place, leads: this.pending.slice(found) });
+      }
     }
     this.pending = [];
   }
