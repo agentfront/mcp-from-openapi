@@ -3,11 +3,11 @@ import { MAX_REPEATED_VALUES } from './json-copy';
 /** Values `$RefParser` may copy for the references of a document: real API descriptions copy a few thousand */
 export const MAX_COPIED_VALUES = 1_000_000;
 
-/** Values it may copy for the keys beside one `$ref`: it cannot be stopped in the middle of that */
+/**
+ * Values it may copy to merge what is beside one `$ref` with what that leads to, and for all of those that pointers
+ * lead through: real API descriptions have two such pointers at most.
+ */
 export const MAX_MERGED_VALUES = 2_000_000;
-
-/** How long it may merge what pointers only lead through, which no count sees: real ones do that twice at most */
-export const MAX_MERGE_TIME_MS = 1_000;
 
 /** Steps it may take, of about 0.3 µs, beside `STEPS_PER_VALUE` for each value of the documents */
 export const MAX_REFERENCE_STEPS = 1_000_000;
@@ -47,7 +47,15 @@ export class ReferenceLimitError extends Error {
 
 /** What `$RefParser` has read, of which only the method that follows a pointer matters here */
 interface Refs {
-  _resolve(path: string, from: string, options: unknown, visited?: unknown, merges?: boolean): { value: unknown };
+  _resolve(path: string, from: string, options: unknown, visited?: unknown, merges?: boolean): Pointer;
+}
+
+/** What following a pointer gave */
+interface Pointer {
+  value: unknown;
+  /** Whether it leads back to itself, itself or through others: nothing is merged on its way then */
+  circular: boolean;
+  chainCircular: boolean;
 }
 
 /** What is watched of a `$RefParser` */
@@ -62,8 +70,71 @@ interface DocumentParser {
 
 type Container = Record<string, unknown>;
 
-const isContainer = (value: unknown): value is Container =>
-  value !== null && typeof value === 'object' && !ArrayBuffer.isView(value);
+const isObject = (value: unknown): value is Container => value !== null && typeof value === 'object';
+
+const isContainer = (value: unknown): value is Container => isObject(value) && !ArrayBuffer.isView(value);
+
+/** The entries of an object or a list, or the bytes of a file that is no document: `$RefParser` copies those too */
+const entriesOf = (value: Container): number =>
+  ArrayBuffer.isView(value) ? value.byteLength : Object.keys(value).length;
+
+/** The entries of an object with those of the lists in it, which are copied with it */
+export const weightOf = (value: Container): number =>
+  Object.values(value).reduce<number>(
+    (weight, child) => weight + (Array.isArray(child) ? child.length : 0),
+    Object.keys(value).length,
+  );
+
+/**
+ * The values `$RefParser` copies to merge what `holder` has beside its `$ref` with `target`, counted up to `most`. An
+ * object both have is merged in turn.
+ */
+export function countMerge(holder: Container, target: Container, most: number): number {
+  let values = 0;
+  const pairs: [Container, Container][] = [[holder, target]];
+  for (let pair = pairs.pop(); pair !== undefined && values <= most; pair = pairs.pop()) {
+    const [own, other] = pair;
+    const below = own !== holder;
+    values += entriesOf(own);
+    // A list takes the place of the other
+    if (below && (Array.isArray(own) || Array.isArray(other))) continue;
+    values += entriesOf(other);
+    if (ArrayBuffer.isView(own)) continue;
+    for (const [key, child] of Object.entries(own)) {
+      if (!isObject(child)) continue;
+      const met = Object.hasOwn(other, key) ? other[key] : undefined;
+      if (isObject(met)) pairs.push([child, met]);
+      else if (below && Array.isArray(child)) values += child.length;
+    }
+  }
+  return values;
+}
+
+/** The most values `countMerge` can give when nobody knows what is beside the `$ref`, but that no object weighs more */
+export function countAnyMerge(target: Container, weight: number, most: number): number {
+  let values = 0;
+  const objects = [target];
+  for (let node = objects.pop(); node !== undefined && values <= most; node = objects.pop()) {
+    values += entriesOf(node) + weight;
+    // Nothing in a list is merged
+    if (!isContainer(node) || (Array.isArray(node) && node !== target)) continue;
+    for (const child of Object.values(node)) if (isObject(child)) objects.push(child);
+  }
+  return values;
+}
+
+/** A `$ref` that tells `onRead` which of the `holders` it is read from */
+const observedReference = (holders: Map<object, unknown>, onRead: (holder: Container) => void): PropertyDescriptor => ({
+  configurable: true,
+  enumerable: true,
+  get(this: Container) {
+    onRead(this);
+    return holders.get(this);
+  },
+  set(this: Container, value: unknown) {
+    holders.set(this, value);
+  },
+});
 
 /** The characters of `value` in an address, where others than ASCII are escapes */
 const lengthOf = (value: unknown): number => {
@@ -91,7 +162,6 @@ interface Place {
 /** What a container holds, a value as often as a path leads to it, and the steps it took */
 interface Content {
   values: number;
-  objects: number;
   steps: number;
   /** The characters the longest address in it has beyond the path that leads to the container */
   reach: number;
@@ -113,12 +183,21 @@ export class ReferenceLimits {
   private values = 0;
   private steps = 0;
   private copied = 0;
-  private mergeTime = 0;
-  /** When it began to merge what a pointer leads through */
-  private merging: number | undefined;
-  /** The most keys of one object, and the most objects in what one `$ref` has beside it */
-  private widest = 0;
-  private beside = 0;
+  /** The values merged for what pointers lead through, which no count of copies sees */
+  private mergedOnTheWay = 0;
+  /** How many merges the pointer it follows now led through so far, without those of the pointers on its way */
+  private merges = 0;
+  /** The most `weightOf` gives for one object or list */
+  private heaviest = 0;
+  /** The value it came to last on its walk */
+  private visiting: unknown;
+  /** The object whose `$ref` it read last, of those in `holders` */
+  private reading: Container | undefined;
+  /** Every object with other keys beside its `$ref`, and that `$ref` */
+  private readonly holders = new Map<Container, unknown>();
+  private readonly observed = observedReference(this.holders, (holder) => {
+    this.reading = holder;
+  });
   /** The longest path of what has an address to resolve, and the most characters of `$id`s in one */
   private longest = 0;
   private ids = 0;
@@ -137,7 +216,8 @@ export class ReferenceLimits {
 
   /** Measures a document before `$RefParser` walks it */
   read(document: unknown): void {
-    if (isContainer(document)) this.measure(document, { length: 0, ids: 0, spaces: false, draft4: false }, 0);
+    if (ArrayBuffer.isView(document)) this.heaviest = Math.max(this.heaviest, document.byteLength);
+    else if (isContainer(document)) this.measure(document, { length: 0, ids: 0, spaces: false, draft4: false }, 0);
   }
 
   private measure(node: Container, above: Place, depth: number): Content {
@@ -146,21 +226,19 @@ export class ReferenceLimits {
     this.known.set(node, undefined);
     const place = this.arrive(node, above);
     const keys = Object.keys(node);
-    const isList = Array.isArray(node);
     const reach = place.length - above.length + lengthOf(node['$ref']);
-    const content: Content = { values: keys.length, objects: isList ? 0 : 1, steps: 0, reach };
+    const content: Content = { values: keys.length, steps: 0, reach };
     this.values += keys.length;
-    if (!isList) this.widest = Math.max(this.widest, keys.length);
+    this.heaviest = Math.max(this.heaviest, weightOf(node));
     for (const key of keys) {
       const child = node[key];
       if (!isContainer(child)) continue;
       const below = { ...place, length: place.length + lengthOf(key) + 1, spaces: place.spaces || SPACES.test(key) };
       const held = this.known.has(child) ? this.repeat(child, below) : this.measure(child, below, depth + 1);
       content.values += held.values;
-      content.objects += held.objects;
       if (held.reach > 0) content.reach = Math.max(content.reach, below.length + held.reach - above.length);
     }
-    if (typeof node['$ref'] === 'string') this.beside = Math.max(this.beside, content.objects - 1);
+    this.observe(node);
     content.steps = this.steps - steps;
     this.known.set(node, content);
     return content;
@@ -169,8 +247,8 @@ export class ReferenceLimits {
   /** Counts a YAML alias at each place it leads to */
   private repeat(node: Container, place: Place): Content {
     const content = this.known.get(node);
-    // It holds itself: beside a `$ref` it would be copied without end
-    if (content === undefined) return { values: 0, objects: Infinity, steps: 0, reach: 0 };
+    // It holds itself
+    if (content === undefined) return { values: 0, steps: 0, reach: 0 };
     if (content.reach > 0) this.checkAddress(place.length + content.reach);
     this.repeated += content.values;
     if (this.repeated > MAX_REPEATED_VALUES) {
@@ -229,14 +307,25 @@ export class ReferenceLimits {
     const watched = parser as unknown as Parser;
     const { resolve } = watched;
     watched.resolve = async (...args) => {
+      // A merge reads the `$ref`s of what it copies. `$RefParser` asks for this option before it begins and once it ends
+      const { dereference } = args[2] as { dereference: object };
+      Object.defineProperty(dereference, 'mergeKeys', {
+        get: () => {
+          this.reading = undefined;
+          return true;
+        },
+      });
       const refs = await resolve.apply(watched, args);
-      this.checkMerges();
       const follow = refs._resolve;
       refs._resolve = (path, from, options, visited, merges) => {
+        // The walk follows the reference it came to, and a pointer those on its way
+        const walking = visited === undefined;
+        const holder = walking ? this.visiting : this.reading;
+        this.reading = undefined;
         const hash = path.indexOf('#');
         const fragment = hash < 0 ? '' : path.slice(hash);
         const parts = fragment.split(/\/|%2f/i).length;
-        const { around } = this;
+        const { around, merges: before } = this;
         this.spend(
           FOLLOW +
             (path.length + from.length + around + parts * this.ids) / ADDRESS_CHARACTERS +
@@ -244,15 +333,30 @@ export class ReferenceLimits {
             (parts ** 2 * fragment.length) / POINTER_CHARACTERS,
         );
         this.around = from.length;
+        this.merges = 0;
         const pointer = follow.call(refs, path, from, options, visited, merges);
         this.around = around;
+        this.merges = before;
         const { value } = pointer;
         this.spend(isContainer(value) ? Object.keys(value).length : 0);
         if (isContainer(value)) {
           this.countNew(value);
           this.target = value;
         }
-        if (visited !== undefined && merges === true) this.merging = Date.now();
+        if (!isObject(value)) return pointer;
+        if (walking) {
+          if (isObject(holder) && Object.keys(holder).length > 1) {
+            this.checkMerged(countMerge(holder, value, MAX_MERGED_VALUES));
+          }
+        } else if (merges === true && !pointer.circular && !pointer.chainCircular) {
+          this.merges++;
+          const most = MAX_MERGED_VALUES - this.mergedOnTheWay;
+          // Only a copy that was made on the way is not observed
+          this.mergedOnTheWay += isObject(holder)
+            ? countMerge(holder, value, most)
+            : countAnyMerge(value, this.heaviest * this.merges, most);
+          this.checkMerged(this.mergedOnTheWay);
+        }
         return pointer;
       };
       return refs;
@@ -262,6 +366,7 @@ export class ReferenceLimits {
 
   /** Counts the path of a value it walks, which it writes with every reference on the way; it leaves none out */
   walked(path: string, value: unknown): false {
+    this.visiting = value;
     this.spend(path.length / PATH_CHARACTERS);
     if (isContainer(value)) this.countNew(value);
     return false;
@@ -288,31 +393,37 @@ export class ReferenceLimits {
       if (this.copied > MAX_COPIED_VALUES) this.stop(`they copy more than ${MAX_COPIED_VALUES} values`);
       // The references and the keys in it count once more
       this.spend((1 + children.length) * (this.longest / ADDRESS_CHARACTERS + chain / COPIES));
-      if (!Array.isArray(node) && children.length > this.widest) {
-        this.widest = children.length;
-        this.checkMerges();
-      }
+      this.heaviest = Math.max(this.heaviest, weightOf(node));
+      this.observe(node);
       for (const child of children) if (isContainer(child)) stack.push(child);
     }
   }
 
-  /** Each object beside a `$ref` can have the widest object of all copied into it */
-  private checkMerges(): void {
-    if (this.beside * this.widest > MAX_MERGED_VALUES) {
-      this.stop(`the keys beside a $ref can copy more than ${MAX_MERGED_VALUES} values at once`);
+  /** Makes an object with other keys beside its `$ref` tell when that is read: `$RefParser` has no hook that does */
+  private observe(node: Container): void {
+    const reference = node['$ref'];
+    if (typeof reference !== 'string' || Object.keys(node).length === 1) return;
+    this.holders.set(node, reference);
+    Object.defineProperty(node, '$ref', this.observed);
+  }
+
+  /** Makes every `$ref` a plain value again, once `$RefParser` is done */
+  release(): void {
+    for (const [holder, value] of this.holders) {
+      Object.defineProperty(holder, '$ref', { value, writable: true, enumerable: true, configurable: true });
     }
+  }
+
+  /** `values` are counted before they are merged: it cannot be stopped in the middle of that */
+  private checkMerged(values: number): void {
+    if (values > MAX_MERGED_VALUES)
+      this.stop(`merging the keys beside a $ref copies more than ${MAX_MERGED_VALUES} values`);
   }
 
   private spend(steps: number): void {
     this.steps += steps;
     const allowed = MAX_REFERENCE_STEPS + this.values * STEPS_PER_VALUE;
     if (this.steps > allowed) this.stop(`following them takes more than ${allowed} steps`);
-    if (this.merging === undefined) return;
-    this.mergeTime += Date.now() - this.merging;
-    this.merging = undefined;
-    if (this.mergeTime > MAX_MERGE_TIME_MS) {
-      this.stop(`merging the keys beside a $ref that others lead through takes longer than ${MAX_MERGE_TIME_MS} ms`);
-    }
   }
 
   private stop(reason: string): never {

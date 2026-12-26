@@ -2409,6 +2409,7 @@ export class OpenAPIToolGenerator {
       this.dereferencedDocument = (await (root === undefined
         ? parser.dereference(copy, refParserOptions)
         : parser.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
+      work.release();
       putBack(this.dereferencedDocument);
       // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
       const document = this.dereferencedDocument;

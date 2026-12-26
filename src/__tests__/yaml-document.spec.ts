@@ -6,7 +6,7 @@ import { ArazzoError, LoadError, ParseError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import { MAX_REPEATED_VALUES, assertBoundedExpansion } from '../json-copy';
 import { parse } from 'yaml';
-import { MAX_YAML_ALIASES, parseYamlText } from '../yaml-document';
+import { MAX_REPEATED_CHARACTERS, MAX_YAML_ALIASES, MAX_YAML_LEVELS, parseYamlText } from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
 
 const header = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\n";
@@ -60,6 +60,7 @@ describe('parseYamlText', () => {
     ['a mistake alone', 'a: [1\n'],
     ['one in a map before one in the map around it', 'a:\n  x: 1\n  x: 2\nb: 1\nb: 2\n'],
     ['one in a map behind one in the map around it', 'b: 1\nb: 2\na:\n  x: 1\n  x: 2\n'],
+    ['a second document', 'a: 1\n---\nb: 2\n---\nc: 3\n'],
   ])('throws the first YAML error, as `yaml` words it: %s', (_, text) => {
     const error = errorOf(parseYamlText, text);
     expect(error).toMatchObject({
@@ -97,6 +98,91 @@ describe('parseYamlText', () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
+  it.each(['', '# nothing\n', '---\n', '~'])('reads a text without a value as null (%j)', (text) => {
+    expect(parseYamlText(text)).toBeNull();
+    expect(parse(text)).toBeNull();
+  });
+
+  describe('a key that is no text', () => {
+    it.each([
+      [
+        'a template that is not filled in',
+        'info: {version: {{ version }}}\n',
+        { info: { version: { '{ version }': null } } },
+      ],
+      ['a list', '? - a\n  - b\n: 1\n', { '- a\n  - b': 1 }],
+      ['a map with keys of its own kind', '{{{a: 1}: 2}: 3}\n', { '{{a: 1}: 2}': 3 }],
+      ['two lists', '? [a]\n: 1\n? [ b ]\n: 2\n', { '[a]': 1, '[ b ]': 2 }],
+      ['an alias of a list', 'x: &x [a]\ny: {*x : 1}\n', { x: ['a'], y: { '*x': 1 } }],
+      ['bytes', '{!!binary "aGk=": 1}\n', { '"aGk="': 1 }],
+      ['a date of YAML 1.1, in any time zone', '%YAML 1.1\n---\n2001-12-14: 1\n', { '2001-12-14': 1 }],
+      // A merge key would be refused
+      ['bytes that look like a merge key', '%YAML 1.1\n---\n{!!binary <<: 1}\n', { '<<': 1 }],
+      ['no value at all', '{[a]}\n', { '[a]': null }],
+    ])('is its text: %s', (_, text, expected) => {
+      expect(parseYamlText(text)).toEqual(expected);
+    });
+
+    it('stays what it was if JSON has it', () => {
+      const text = '1: a\n1.50: b\ntrue: c\n~: d\n"": e\n.inf: f\n';
+      expect(parseYamlText(text)).toEqual(parse(text));
+    });
+  });
+
+  describe('a text that aliases repeat', () => {
+    const uses = (name: string, count: number) => `[${Array(count).fill(name).join(',')}]`;
+
+    it(`is refused past ${MAX_REPEATED_CHARACTERS} characters`, () => {
+      const text = (length: number) => `x: &x ${'t'.repeat(length)}\ny: ${uses('*x', MAX_YAML_ALIASES)}\n`;
+      const length = MAX_REPEATED_CHARACTERS / MAX_YAML_ALIASES;
+      expect(parseYamlText(text(length))).toHaveProperty(['y', MAX_YAML_ALIASES - 1], 't'.repeat(length));
+      expect(() => parseYamlText(text(length + 1))).toThrow(
+        `The aliases of the YAML document expand to more than ${MAX_REPEATED_CHARACTERS} characters`,
+      );
+    });
+
+    it('counts as often as a path leads to it', () => {
+      const text = (length: number) =>
+        `x: &x {k: ${'t'.repeat(length)}}\ny: &y ${uses('*x', 300)}\nz: {k: ${uses('*y', 300)}}\n`;
+      expect(() => parseYamlText(text(10))).not.toThrow();
+      expect(() => parseYamlText(text(200))).toThrow('expand to more than');
+    });
+
+    it('is the one its name had last', () => {
+      const text = `x: &x ${'t'.repeat(1_000_000)}\ny: &x a\nz: ${uses('*x', 1_000)}\n`;
+      expect(parseYamlText(text)).toHaveProperty('z', Array(1_000).fill('a'));
+    });
+  });
+
+  describe('nested values', () => {
+    const shapes: Record<string, (levels: number) => string> = {
+      'lists in brackets': (levels) => '['.repeat(levels) + ']'.repeat(levels),
+      'maps in brackets': (levels) => `${'{a: '.repeat(levels)}1${'}'.repeat(levels)}`,
+      lists: (levels) => `${'- '.repeat(levels)}1`,
+      maps: (levels) => `${Array.from({ length: levels }, (_, i) => `${' '.repeat(i)}a:`).join('\n')} 1`,
+    };
+
+    it.each(Object.keys(shapes))(`may have ${MAX_YAML_LEVELS} levels: %s`, (shape) => {
+      expect(parseYamlText(shapes[shape](MAX_YAML_LEVELS))).toEqual(expect.any(Object));
+      expect(() => parseYamlText(shapes[shape](MAX_YAML_LEVELS + 1))).toThrow(
+        `The YAML document is nested more than ${MAX_YAML_LEVELS} levels deep`,
+      );
+    });
+
+    it('may have comments behind them, up to a limit', () => {
+      const text = (levels: number, comments: number) => `x:\n  ${'- '.repeat(levels)}a\n${'# b\n'.repeat(comments)}`;
+      const started = Date.now();
+      expect(() => parseYamlText(text(20, 100_000))).not.toThrow();
+      const message = 'The YAML document has too many comment lines behind nested values';
+      expect(() => parseYamlText(text(400, 100_000))).toThrow(message);
+      expect(() => parseYamlText(`${text(400, 100_000)}y: 1\n`)).toThrow(message);
+      const groups = Array.from({ length: 100 }, (_, i) => `x${i}:\n  ${'- '.repeat(400)}a\n${'# b\n'.repeat(200)}`);
+      expect(() => parseYamlText(groups.join(''))).toThrow(message);
+      expect(() => parseYamlText(groups.slice(0, 50).join(''))).not.toThrow();
+      expect(Date.now() - started).toBeLessThan(8000);
+    });
+  });
+
   it(`refuses more than ${MAX_YAML_ALIASES} aliases before resolving them`, () => {
     const started = Date.now();
     expect(() => parseYamlText(scalarAliasesYaml(MAX_YAML_ALIASES + 1))).toThrow(
@@ -129,6 +215,11 @@ describe('parseYamlText', () => {
     const text = (length: number) => `${start}%TAG ! ${'t'.repeat(length)}\n---\nx: !a 1\n`;
     expect(parseYamlText(text(256))).toEqual({ x: '1' });
     expect(() => parseYamlText(text(257))).toThrow('The YAML document has a %TAG prefix of more than 256 characters');
+  });
+
+  it('reads a long tag prefix that is no directive', () => {
+    const prefix = `%TAG ! ${'t'.repeat(300)}`;
+    expect(parseYamlText(`# ${prefix}\nx: |\n  ${prefix}\ny: 1 # ${prefix}\n`)).toEqual({ x: `${prefix}\n`, y: 1 });
   });
 
   it.each(['\n', ' \r\n'])('refuses blank lines that every comment behind them reads again (%j)', (line) => {

@@ -191,6 +191,8 @@ function takeOut(schema: SchemaRecord, keywords: readonly string[]): void {
 function leaveOutTaken(holders: readonly Holder[]): void {
   for (let index = holders.length - 1; index >= 0; index--) {
     const { schema, within, key, in: container = within?.schema } = holders[index];
+    // What was the value of a name stays out with it
+    if (container !== undefined && (container as SchemaRecord)[key!] !== schema) continue;
     const isTaken = (keyword: string): boolean => schema[keyword] === undefined && REMOVABLE.has(keyword);
     const taken = Object.keys(schema).filter(isTaken);
     if (taken.length === 0) continue;
