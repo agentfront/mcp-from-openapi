@@ -49,11 +49,11 @@
 - A path key is checked, filtered and sent as a URL parser reads it: without tabs, line breaks and the spaces at its end. `/pets ` with an input `q` is sent as `/pets?q=a`; it was `/pets ?q=a`.
 - **`excludePaths` also leaves out a path key whose part before its query and fragment matches**: `/admin` leaves out `/admin?all=1` and `/admin#x`. It kept them. `includePaths` compares the whole key, as before.
 - **Limits for documents, far above what real APIs hold:**
-  - Replacing the references to other documents may copy at most 1,000,000 values more than the documents hold, and a `$ref` or `$id` may have an address of at most 14,000 characters with the keys above it. Past it, loading throws a `ParseError` whose `context.rule` is `too-complex`.
+  - Replacing the references to other documents may copy at most 1,000,000 values more than the documents hold, merging the keys beside a `$ref` at most 2,000,000, and a `$ref` or `$id` may have an address of at most 14,000 characters with the keys above it. Past it, loading throws a `ParseError` whose `context.rule` is `too-complex`.
   - `maxTotalSchemaNodes`, unlimited by default and 10,000,000 with `secureDefaults`, also bounds the work of a run and the text its tools hold, and `fromArazzo()` keeps to it. `docs/configuration.md` says how much a large API needs.
   - The updates of an overlay add at most 2,000,000 values together (`OverlayError`).
   - The defaults of server variables make a URL of at most 65,536 characters (`INVALID_BASE_URL`).
-  - A YAML text has at most 1,000 blank lines in a row, also at its end, and 256 characters in the prefix of a `%TAG`, and its merge keys repeat at most 500,000 values. An anchor may be used more than 100 times now.
+  - A YAML text nests at most 500 levels (real descriptions have up to 23), has at most 1,000 blank lines in a row, also at its end, and 256 characters in the prefix of a `%TAG`. Its aliases repeat at most 10,000,000 characters and its merge keys at most 500,000 values. Tens of thousands of comment lines right behind deeply nested values are refused. An anchor may be used more than 100 times now.
 - The `timeout` of a request for a document also covers the name lookup before it.
 - A type declaration too long for one string throws a `SchemaError` that says what to do. It was a `RangeError`.
 - The README and the examples send requests with `redirect: 'manual'`. A redirect can lead to another host, and `fetch` keeps a credential in a header such as `X-API-Key`. Copy the line into your handler.
@@ -62,6 +62,7 @@
 - A credential that is a whole `Cookie` header is sent together with the cookie parameters: `Cookie: s=1; theme=dark`. The parameters took its place.
 - YAML maps of many keys and long lists of security alternatives are read in linear time.
 - A YAML `!!omap` is read as a list of its pairs. It was an empty object.
+- A list, a map or a date as a YAML key is its text, as it stands in the document: `{[a]: 1}` has the key `[a]`. It was `[ a ]`, and a date depended on the time zone.
 - An error about a reference no longer shows the query of the document's URL or a folder above the working directory, and no error message holds a line break, a terminal escape or an invisible character of the document or the input.
 - A security scheme that no operation uses and whose name is not text no longer costs every tool.
 - A large `x-speakeasy-mcp` that many paths share is no longer copied for each tool, which made such a document slow.
