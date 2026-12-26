@@ -3,7 +3,7 @@ import { MAX_REPEATED_VALUES } from './json-copy';
 import { RepeatedEntries, TOO_MANY_ENTRIES } from './repeated-entries';
 import { SeenByKeys, keysBelow, type Keys } from './reference-places';
 import { referenceIn } from './reference-sites';
-import { hasMergeKey, parseYamlText } from './yaml-document';
+import { hasMergeKey, mayHaveMergeKey, parseYamlText } from './yaml-document';
 
 /** Values `$RefParser` may copy for the references of a document: real API descriptions copy a few thousand */
 export const MAX_COPIED_VALUES = 1_000_000;
@@ -45,11 +45,9 @@ const MAX_DEPTH = 500;
 /** Spaces in a row: no real `$ref`, `$id` or key holds so many */
 const SPACES = /\s{100}/;
 
-/**
- * Characters of a YAML document with merge keys, which takes as much memory as one of the largest that may be read
- * without them, and of all such documents, whose time adds up
- */
+/** Characters of a YAML document with merge keys, which takes as much memory as one of the largest without them */
 const MAX_MERGED_CHARACTERS = 2_000_000;
+/** Characters of all YAML documents that may have merge keys: the time to look for them and to read them adds up */
 const MAX_ALL_MERGED_CHARACTERS = 10_000_000;
 
 /** Why `ReferenceLimits` stopped `$RefParser`, carried out as the `cause` of its error */
@@ -321,7 +319,7 @@ export class ReferenceLimits {
           // After an error the next parser is tried: none may read what was refused
           if (this.stopped !== undefined) throw this.stopped;
           const text = name === 'yaml' ? String(file.data) : '';
-          const document = hasMergeKey(text) ? this.merge(text) : await parser.parse(file);
+          const document = this.hasMergeKeys(text) ? this.merge(text) : await parser.parse(file);
           visit(document);
           this.read(document);
           return document;
@@ -331,14 +329,20 @@ export class ReferenceLimits {
     return Object.fromEntries(measured) as T;
   }
 
+  /** Whether a YAML document has merge keys. Each one that is searched for them counts, as that takes time too. */
+  private hasMergeKeys(text: string): boolean {
+    if (!mayHaveMergeKey(text)) return false;
+    this.mergedCharacters += text.length;
+    if (this.mergedCharacters > MAX_ALL_MERGED_CHARACTERS) {
+      this.stop(`the YAML documents with "<<" have more than ${MAX_ALL_MERGED_CHARACTERS} characters`);
+    }
+    return hasMergeKey(text);
+  }
+
   /** What a YAML document with merge keys holds: the parser of `$RefParser` reads one as a field called `<<` */
   private merge(text: string): unknown {
     if (text.length > MAX_MERGED_CHARACTERS) {
       this.stop(`a YAML document with merge keys has more than ${MAX_MERGED_CHARACTERS} characters`);
-    }
-    this.mergedCharacters += text.length;
-    if (this.mergedCharacters > MAX_ALL_MERGED_CHARACTERS) {
-      this.stop(`the YAML documents with merge keys have more than ${MAX_ALL_MERGED_CHARACTERS} characters`);
     }
     let document: unknown;
     try {

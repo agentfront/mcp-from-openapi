@@ -19,9 +19,6 @@ const WORD = /^[\w-]+$/;
 /** What .NET calls an object, and nobody a schema or a file */
 const NUMBER = /^\d+$/;
 
-/** What a `$ref` is called while it is taken out: to whoever follows references it is a key like any other */
-const TAKEN_OUT = '$ref of an example';
-
 /** Gives a key of `object` another name, in its place */
 function rename(object: object, from: string, to: string): void {
   const entries = Object.entries(object);
@@ -73,17 +70,22 @@ const holdsValues = (value: unknown): value is object =>
 /** Keeps them from being followed */
 export class ExampleReferences {
   private isAny = false;
+  /**
+   * What a `$ref` is called while it is taken out: to whoever follows references it is a key like any other, and it is
+   * in every copy that is made meanwhile. No document can know it, and give another `$ref` that name.
+   */
+  private readonly takenOut = `$ref of an example ${Math.random()}`;
 
   /**
-   * Takes those of `document` out. Its other name for `$ref` is in every copy that is made meanwhile.
+   * Takes those of `document` out.
    *
    * The object has to stand in the same kind of place as the `$ref`: one in a schema is followed, whatever an example
-   * holds. In an extension, and in a file that can be an example, only a number counts: both can hold schemas, whose
-   * names are words too. What looks like data in such a file (`value`) can name an object anywhere in it.
+   * holds. In an extension and in a file only a number counts: both can hold schemas, whose names are words, also below
+   * a key such as `value` or `default`. In a file that can be an example, what is there can name an object anywhere.
    */
   takeOut(document: unknown, isFile = false): void {
     const isUnknown = isFile && canBeExample(document);
-    const data = new Found(WORD);
+    const data = new Found(isFile ? NUMBER : WORD);
     const extension = new Found(NUMBER);
     const file = new Found(NUMBER);
     const seen: Record<Place, Set<object>> = {
@@ -116,7 +118,7 @@ export class ExampleReferences {
     }
     // The same one can stand in places of two kinds
     const named = new Set([...data.named(file), ...extension.named(), ...file.named()]);
-    for (const reference of named) rename(reference, '$ref', TAKEN_OUT);
+    for (const reference of named) rename(reference, '$ref', this.takenOut);
     this.isAny ||= named.size > 0;
   }
 
@@ -126,7 +128,7 @@ export class ExampleReferences {
     // A set grows while it is read
     const seen = new Set<object>([document]);
     for (const value of seen) {
-      if (Object.hasOwn(value, TAKEN_OUT)) rename(value, TAKEN_OUT, '$ref');
+      if (Object.hasOwn(value, this.takenOut)) rename(value, this.takenOut, '$ref');
       for (const child of Object.values(value)) if (holdsValues(child)) seen.add(child);
     }
   }

@@ -598,9 +598,9 @@ describe('the limits of what $RefParser does for the references of a document', 
         ).rejects.toMatchObject(refusal('the merge keys of the YAML documents repeat more than 500000 values$'));
       });
 
-      it('reads at most 2,000,000 characters of such a document, and 10,000,000 of all', async () => {
-        const text = (characters: number, more = '') =>
-          `# ${'x'.repeat(characters)}\nm: { <<: {} }\nx: { type: string }\n${more}`;
+      it('reads at most 2,000,000 characters of such a document, and 10,000,000 of all that may be one', async () => {
+        const text = (characters: number, more = '', key = 'm: { <<: {} }') =>
+          `# ${'x'.repeat(characters)}\n${key}\nx: { type: string }\n${more}`;
         await expect(generate(text(2_000_000))).rejects.toMatchObject(
           refusal('a YAML document with merge keys has more than 2000000 characters'),
         );
@@ -608,9 +608,12 @@ describe('the limits of what $RefParser does for the references of a document', 
         const uses = (count: number) =>
           text(1_900_000, `y: [${list(count, (i) => `{ $ref: "f${i}.yaml" }`).join(', ')}]\n`);
         expect(await generate(uses(4), '#/x', files(4))).toHaveLength(1);
-        await expect(generate(uses(5), '#/x', files(5))).rejects.toMatchObject(
-          refusal('the YAML documents with merge keys have more than 10000000 characters'),
-        );
+        const tooMany = refusal('the YAML documents with "<<" have more than 10000000 characters');
+        await expect(generate(uses(5), '#/x', files(5))).rejects.toMatchObject(tooMany);
+        // One that has none is searched for them, whatever its length
+        const comment = (characters: number) => generate(text(characters, '', '# <<: *a'));
+        expect(await comment(9_900_000)).toHaveLength(1);
+        await expect(comment(10_000_000)).rejects.toMatchObject(tooMany);
       });
     });
   });

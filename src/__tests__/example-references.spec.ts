@@ -32,7 +32,6 @@ describe('ExampleReferences', () => {
     ['the examples of a schema', { components: { schemas: { Pet: { ...pet, examples: [rex(), rex('2')] } } } }],
     ['the default of a schema', { components: { schemas: { Pet: { ...pet, default: rex() } } } }],
     ['an extension', { 'x-examples': { rex: rex() } }],
-    ['an example, where a word is the name', { content: { 'application/json': { example: rex('pet_rex-1') } } }],
     ['two examples, one of which has the name', { a: { example: rex() }, b: { example: { pet: { $ref: '1' } } } }],
     [
       'an example with other keys around them',
@@ -41,6 +40,22 @@ describe('ExampleReferences', () => {
   ])('takes out those in %s', (_, document) => {
     expect(left(document)).toEqual([]);
     expect(left(document, true)).toEqual([]);
+  });
+
+  it('takes out one that is a word in an example of the document, but not in a file, which can hold schemas', () => {
+    const media = { 'application/json': { example: rex('pet_rex-1') } };
+    expect(left({ content: media })).toEqual([]);
+    expect(left({ content: media }, true)).toEqual(['pet_rex-1']);
+    // `value` and `default` are the names of schemas here
+    const value = { $id: 'value', properties: { unit: { $ref: 'unit' }, next: { $ref: 'value' } } };
+    expect(left({ $id: 'https://api.example.com/all.json', value, default: { $id: 'unit' } }, true)).toEqual([
+      'unit',
+      'value',
+    ]);
+  });
+
+  it('knows its own from a key of the document that is called alike', () => {
+    expect(left({ example: { ...rex(), '$ref of an example': '#/x' } })).toEqual([]);
   });
 
   it.each<[string, object, string]>([
@@ -73,7 +88,7 @@ describe('ExampleReferences', () => {
     ['an object with keys that mean something in OpenAPI', named],
     ['objects beside each other', { total: 3, items: [named, { $ref: '1' }, { $ref: '2' }] }],
     ['an object without a name, with a list that has one', { items: { $id: '1', $values: [7] }, value: { $ref: '1' } }],
-    ['a map of schemas with names and examples', { pet: { $id: 'Pet', example: rex('pet_rex-1') } }],
+    ['a map of schemas with names and examples', { pet: { $id: 'Pet', example: rex() } }],
   ])('takes out those in a file that is %s', (_, document) => {
     expect(left(document, true)).toEqual([]);
   });
@@ -248,6 +263,14 @@ describe('an example as .NET writes it', () => {
     const files = { 'openapi.json': api('3.1.0', { $ref: 'all.json#/pet' }), 'all.json': all };
     const [tool] = await (await fromFiles(files, local)).generateTools();
     expect(tool.outputSchema).toMatchObject({ properties: { name: { type: 'string' }, age: { type: 'integer' } } });
+  });
+
+  it('takes no word from a file of schemas, where one can be called like a field', async () => {
+    const value = { $id: 'value', type: 'object', properties: { name: { $ref: 'unit' } } };
+    const all = { $id: 'https://api.example.com/all.json', value, default: { $id: 'unit', type: 'string' } };
+    const files = { 'openapi.json': api('3.0.3', { $ref: 'all.json#/value' }), 'all.json': all };
+    const [tool] = await (await fromFiles(files, local)).generateTools();
+    expect(tool.outputSchema).toMatchObject({ properties: { name: { type: 'string' } } });
   });
 
   it('is a file when no object there has the name', async () => {

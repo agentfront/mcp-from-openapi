@@ -269,9 +269,14 @@ function readDocument({ contents }: Document.Parsed, text: string): Findings {
   return found;
 }
 
-/** Whether a YAML text has a merge key (`<<: *name`), and not only its signs in a comment or in another text */
+/** Whether a YAML text has the signs of a merge key (`<<: *name`), which a comment or another text can have too */
+export function mayHaveMergeKey(text: string): boolean {
+  return /<<\s*[:#]/.test(text);
+}
+
+/** Whether a YAML text has a merge key, and not only its signs. This can take a good part of the time to read it. */
 export function hasMergeKey(text: string): boolean {
-  if (!/<<\s*[:#]/.test(text)) return false;
+  if (!mayHaveMergeKey(text)) return false;
   for (const lexeme of new Lexer().lex(text)) if (lexeme === '<<') return true;
   return false;
 }

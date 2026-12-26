@@ -1802,7 +1802,7 @@ Programs that make one document of several files write such references: `swagger
 
 The library took `"1"` for the name of a file. The load failed (`Cannot read $ref "1"`), or, in OpenAPI 3.1, the example held itself. Now such an example stays as it is written, in every version, also in a file that a `$ref` leads to.
 
-This is so where the text of the `$ref` is a plain word (letters, digits, `_` and `-`) and an object in an example or a `default` of the same document has it as its `$id`. In an extension, and in a file that can be the example itself, the object has to stand there too, and only a number counts, since both can hold schemas. Any other `$ref` is read as before: `rex.json` is a file.
+This is so where the text of the `$ref` is a plain word (letters, digits, `_` and `-`) and an object in an example or a `default` of the same document has it as its `$id`. In an extension, and in a file that a `$ref` leads to, only a number counts, since both can hold schemas, whose names are words. Any other `$ref` is read as before: `rex.json` is a file.
 
 ### Merge keys are read in every YAML document
 
@@ -1816,7 +1816,7 @@ Dog: { <<: *animal, title: A dog }
 ```
 
 - A field of the map itself counts before one that is merged into it, and of several maps (`<<: [*a, *b]`) the first counts.
-- A file that a `$ref` leads to is read the same way, if it has at most 2,000,000 characters.
+- A file that a `$ref` leads to is read the same way. One with merge keys and more than 2,000,000 characters is refused.
 - A `<<` that is neither a map nor a list of maps is a `ParseError` now: `Failed to parse YAML: Merge sources must be maps or map aliases at line 3, column 5`. To have a field of that name, put it in quotes.
 
 ### Fields that only add
