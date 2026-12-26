@@ -7,11 +7,13 @@
 
 import {
   MAX_BASE_URI_LENGTH,
+  MAX_HOST_NAME,
   findRelativeReference,
   findSelfReferences,
   fragmentPointerTokens,
   isSameDocument,
   localReferenceReader,
+  namesLongHost,
   referenceFollower,
   parseDocumentUri,
   pointerTargetProblem,
@@ -111,6 +113,7 @@ describe('parseDocumentUri', () => {
     ['https://example.com/openapi.yaml#', 'must not contain a fragment'],
     ['file://fileserver/share/openapi.yaml', 'must not name a host in a file URI'],
     [`https://example.com/${'a'.repeat(MAX_BASE_URI_LENGTH)}`, `must be at most ${MAX_BASE_URI_LENGTH} characters`],
+    [`https://example.com/?${"'".repeat(1000)}`, `must be at most ${MAX_BASE_URI_LENGTH} characters once normalized`],
   ])('rejects %p (%s)', (value, problem) => {
     expect(() => parseDocumentUri(value)).toThrow(LoadError);
     expect(() => parseDocumentUri(value)).toThrow(`LoadOptions.documentUri ${problem}`);
@@ -250,6 +253,65 @@ describe('userInfoOf', () => {
     ['a:b@c.yaml', []],
   ])('finds the user information of %p', (text, parts) => {
     expect(userInfoOf(text)).toEqual(parts);
+  });
+});
+
+describe('namesLongHost', () => {
+  const longest = `${'a'.repeat(MAX_HOST_NAME - 4)}.com`;
+  const long = 'a'.repeat(300);
+
+  it.each([
+    `https://${longest}${longest}/x`,
+    `https://${long}`,
+    `https:${long}/x`,
+    `HTTPS:\\\\${long}\\x`,
+    `//${long}/x`,
+    `/\\${long}?x`,
+    ` https:/\t/${long}#x`,
+    `https://user:pw@${long}:8080/`,
+    // One more than the longest, with a port or without
+    `https://a${longest}`,
+    `https://a${longest}:65535/x`,
+    `https://a${longest}:/x`,
+    `file://${long}/x`,
+    `foo://${long}/x`,
+  ])('finds one in %s', (text) => {
+    expect(namesLongHost(text)).toBe(true);
+  });
+
+  it.each([
+    'https://example.com/x',
+    `https://${longest}/${long}`,
+    `https://${longest}:65535/${long}`,
+    `https://example.com/${long}`,
+    `https://example.com?${long}`,
+    `https://${long}:${long}@example.com/x`,
+    `https://exam\n${'\t'.repeat(300)}ple.com/x`,
+    // No host: a path of this machine, or next to the document
+    `file:///${long}/x`,
+    `file:/${long}/x`,
+    `file:${long}`,
+    `/${long}/x`,
+    `${long}/x`,
+    `#/${long}`,
+    `urn:${long}`,
+    `C:\\${long}`,
+  ])('finds none in %s', (text) => {
+    expect(namesLongHost(text)).toBe(false);
+  });
+
+  it('makes a text no URL', () => {
+    const url = `https://${long}/openapi.yaml`;
+    expect(() => parseDocumentUri(url)).toThrow('LoadOptions.documentUri must be an absolute URI');
+    expect(readSelfField({ $self: url }, V32)).toMatchObject({
+      kind: 'invalid',
+      diagnostic: { code: 'INVALID_SELF', message: expect.stringContaining('must be a URI reference (RFC 3986)') },
+    });
+    const base = baseOf('https://example.com/openapi.yaml');
+    expect(resolveSecuritySchemeUri(`${url}#/components/securitySchemes/k`, base)).toEqual({
+      problem: 'is neither a component name nor a URI reference',
+    });
+    expect(findSelfReferences({ a: { $ref: `${url}#/b` } }, base).references).toEqual([]);
   });
 });
 
@@ -934,31 +996,48 @@ describe('referenceFollower', () => {
   const OWN = 'https://example.com/api/openapi.yaml';
   const { base } = resolveDocumentBase({}, v('3.0.3'), OWN);
 
-  it('reads a `#` reference as dereferencing does, or decoded', () => {
-    const undecoded = referenceFollower();
-    const decoded = referenceFollower(undefined, true);
-    for (const [ref, as, asDecoded] of [
+  it('reads a `#` reference as dereferencing does, or as a JSON Pointer and nothing else', () => {
+    const local = referenceFollower();
+    const strict = referenceFollower(undefined, true);
+    const root = { a: { 'b/c~d': 1 }, 'a b': 1, 'c%20d': 1, 'e f': 1, 'e%20f': 1, g: { '': 1 }, 'h%': 1, 'i j': { k: 1 } };
+    for (const [ref, asLocal, asPointer] of [
       ['#', [], []],
       ['#/a/b~1c~0d', ['a', 'b/c~d'], ['a', 'b/c~d']],
-      ['#/a%20b', ['a%20b'], ['a b']],
+      ['#/a%20b', ['a b'], ['a b']],
+      ['#%2Fa%2Fb~1c~0d', ['a', 'b/c~d'], ['a', 'b/c~d']],
+      // A key that only looks encoded, when there is no other
+      ['#/c%20d', ['c%20d'], ['c d']],
+      ['#/e%20f', ['e f'], ['e f']],
+      ['#/e%2520f', ['e%20f'], ['e%20f']],
+      ['#/h%', ['h%'], ['h%']],
+      // A slash too many, unless there is a key without a name
       ['#//a/', ['a'], ['', 'a', '']],
+      ['#/i%20j//k/', ['i j', 'k'], ['i j', '', 'k', '']],
+      ['#/g/', ['g', ''], ['g', '']],
+      // None at the start
       ['#a', ['a'], undefined],
+      ['#i%20j/k', ['i j', 'k'], undefined],
+      // Nothing there
+      ['#/x', ['x'], ['x']],
+      ['#/x%20y/', ['x y'], ['x y', '']],
+      ['#constructor', ['constructor'], undefined],
     ] as const) {
-      expect([ref, undecoded(ref), decoded(ref)]).toEqual([ref, as, asDecoded]);
+      expect([ref, local(ref, root), strict(ref, root)]).toEqual([ref, asLocal, asPointer]);
     }
   });
 
-  it.each([false, true])('reads one that names the document decoded, whatever `decoded` is: %p', (decoded) => {
-    const follow = referenceFollower(base, decoded);
-    const tokens = follow(`${OWN}#/a%20b`);
+  it.each([false, true])('reads one that names the document as a JSON Pointer, whatever `strict` is: %p', (strict) => {
+    const follow = referenceFollower(base, strict);
+    const root = { 'a%20b': 1 };
+    const tokens = follow(`${OWN}#/a%20b`, root);
     expect(tokens).toEqual(['a b']);
-    expect(follow('openapi.yaml#/a')).toEqual(['a']);
+    expect(follow('openapi.yaml#/a', root)).toEqual(['a']);
     // Resolved once
-    expect(follow(`${OWN}#/a%20b`)).toBe(tokens);
+    expect(follow(`${OWN}#/a%20b`, root)).toBe(tokens);
   });
 
   it('does not follow one into another document, or without a URI to tell', () => {
-    expect(referenceFollower(base)('other.yaml#/a')).toBeUndefined();
-    expect(referenceFollower()(`${OWN}#/a`)).toBeUndefined();
+    expect(referenceFollower(base)('other.yaml#/a', { a: 1 })).toBeUndefined();
+    expect(referenceFollower()(`${OWN}#/a`, { a: 1 })).toBeUndefined();
   });
 });

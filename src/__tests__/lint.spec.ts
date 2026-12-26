@@ -931,7 +931,8 @@ describe('lintDocument on a Swagger 2.0 document', () => {
         message:
           'The Swagger 2.0 document cannot be converted to OpenAPI 3.0: it needs more than 1000000 media type, ' +
           'encoding, header and form property entries (MAX_CONVERSION_ENTRIES), as its `consumes`, `produces` and ' +
-          'path-level parameters apply to every operation. No operation was linted, and no tool can be generated from it.',
+          'path-level parameters apply to every operation, and an object counts in every place that shares it. ' +
+          'No operation was linted, and no tool can be generated from it.',
         path: '',
         hint: 'Shorten the root `consumes`/`produces` lists (or give the operations their own), or convert the document to OpenAPI 3 first.',
       },

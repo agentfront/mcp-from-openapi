@@ -2,7 +2,7 @@ import { isSpecObject, jsonPointer, ownProperty, wireMethod, type OperationEntry
 import type { GenerateOptions, McpOpenAPITool, ParameterMapper, ValidationErrorDetail } from './types';
 import { isReferenceObject, MAX_DIAGNOSTICS } from './types';
 import { extractExtensionSettings } from './annotations';
-import { hasExample, listNames, paginationParameters, returnsList, UNLIMITED, type LintSeverity, type Reads } from './lint';
+import { hasExample, listNames, onceBySchema, paginationParameters, returnsList, UNLIMITED, type LintSeverity, type Reads } from './lint';
 import { classifyBodyMediaType } from './media-type';
 import { once } from './once';
 import { outsideReferences, referenceTexts, type ReferenceTexts } from './outside-references';
@@ -327,7 +327,7 @@ export const CHECKS = {
     category: 'inputs',
     hint:
       'Describe each parameter and each property of the body; a body that is a list, a text or a file, in its ' +
-      'requestBody. A description next to a $ref is not read: put the $ref in an allOf.',
+      'requestBody. OpenAPI 3.0 and Swagger 2.0 do not read a description next to a $ref: put the $ref in an allOf.',
   },
   'missing-request-example': {
     severity: 'info',
@@ -1305,7 +1305,7 @@ export function scoreOperations(
       return once((name) => (properties.get(name) ?? []).some((property) => leadsBack(property, name, reads)));
     }),
     answerOf: once((response) => readAnswer(response, { reads, ...names })),
-    endlessList: once((schema) => endlessList(schema, { reads, ...names })),
+    endlessList: onceBySchema((schema) => endlessList(schema, { reads, ...names })),
     isOpenInTool: once((schema) => isOpen(schema, closesObjects, { reads })),
     placeOf: once(readPlace),
     lettersOf: once(lettersOf),

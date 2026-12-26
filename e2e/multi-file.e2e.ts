@@ -1355,3 +1355,39 @@ describe('story: an API described over several files', () => {
     });
   });
 });
+
+/**
+ * The same kind of API published as one document that a program made of its files. `bundled/` holds the files and, as
+ * `swagger-cli.json`, what `swagger-cli bundle` 4.0.4 makes of them, unchanged. It percent-encodes the braces of a path
+ * in its pointers (`#/paths/~1orders~1%7BorderId%7D/get/...`, RFC 6901 section 6), and has a `$ref` for a list.
+ */
+describe('story: the files of an API bundled into one document', () => {
+  const FOLDER = fixturePath('supplementary/bundled');
+  const bundle = readFileSync(join(FOLDER, 'swagger-cli.json'), 'utf8');
+
+  async function toolsOf(generator: OpenAPIToolGenerator): Promise<McpOpenAPITool[]> {
+    const tools = await generator.generateTools();
+    expect(generator.getDiagnostics()).toEqual([]);
+    expect(await generator.validate()).toMatchObject({ valid: true });
+    return tools;
+  }
+
+  it('gives the tools of the files, with the default options', async () => {
+    const tools = await toolsOf(await OpenAPIToolGenerator.fromJSON(JSON.parse(bundle)));
+    expect(tools).toEqual(await toolsOf(await OpenAPIToolGenerator.fromFile(join(FOLDER, 'openapi.yaml'), FILES)));
+
+    expect(tools.map(({ name }) => name)).toEqual(['listOrders', 'getOrder', 'getReceipt']);
+    const [listOrders, , getReceipt] = tools;
+    // The parameters of `getReceipt` are a reference to the list `getOrder` has
+    expect(Object.keys(getReceipt.inputSchema.properties ?? {})).toEqual(['orderId', 'currency']);
+    expect(at(getReceipt, 'inputSchema', 'properties', 'currency', 'maxLength')).toBe(3);
+    for (const price of ['total', 'paid']) {
+      expect(at(listOrders, 'outputSchema', 'items', 'properties', price, 'properties', 'cents', 'maximum')).toBe(99);
+    }
+  });
+
+  it('has the pointers it is there for', () => {
+    expect(bundle).toContain('"parameters": {\n          "$ref": "#/paths/~1orders~1%7BorderId%7D/get/parameters"');
+    expect(bundle).toContain('schema/properties/paid"');
+  });
+});

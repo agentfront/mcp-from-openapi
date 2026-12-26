@@ -243,6 +243,8 @@ Each relative reference is resolved against the URIs of its document, so the wor
 - a longer `$self`, or one that resolves to a longer URI, is ignored with `REFUSED_SELF`;
 - a longer retrieval URI (the final URL of `fromURL` after its redirects, or the `file:` URL of a `fromFile` path, which percent-encoding can make several times longer than the path) is not used. The generator records `BASE_URI_TOO_LONG` at load, a reference to the document by that URI is not recognised as local, and a relative reference to another document fails the load with rule `base-too-long`: it is never resolved against the working directory instead.
 
+A URI that names a host of more than **253 characters** is read as no URI, since no host name is longer: a `documentUri` is a `LoadError`, a `$self` is ignored with `INVALID_SELF`, and a Security Requirement names no scheme by it.
+
 ### References to the document itself
 
 A `$ref` that names the document's own URI is resolved from the document itself, with no fetch. That includes `secureDefaults`, which turns every external reference off. The document's own URIs are its retrieval URI (`documentUri` replaces it) and, in a 3.2 document, its `$self`. A relative reference counts when, resolved against either of them, it is one of the two.
@@ -264,9 +266,9 @@ The reference becomes a local one before dereferencing, and it is held to this:
 - **No fragment, an empty one (`#`) and `""` mean the whole document.** `""` counts only when the document has a base; without one it is left as written.
 - **The target must exist as written.** A pointer that leads nowhere fails the load with a `ParseError` of rule `missing-target`: `it names this document, but "#/components/schemas/Nope" points to nothing in it`. It never becomes `{}`.
 - **The pointer may not pass through another `$ref`.** `#/components/schemas/Alias/properties`, where `Alias` is `{ "$ref": "#/components/schemas/Pet" }`, is refused with the same rule (`its pointer goes through another $ref (at "#/components/schemas/Alias"), which is not followed`): the two dereferencers the library uses would not agree on it.
-- **Keywords next to the `$ref` are dropped**, as for any `#/...` reference (the siblings were kept when the document was fetched again). In a document declaring 3.1 or later, the constraints beside a schema's `$ref` apply instead ([`$ref` beside other keywords](./openapi-versions.md#ref-beside-other-keywords)).
+- **Keywords next to the `$ref` are read as for any `#/...` reference.** OpenAPI 3.0 ignores them. In a document declaring 3.1 or later, a description there counts in place of the target's, and a schema's constraints apply too ([`$ref` beside other keywords](./openapi-versions.md#ref-beside-other-keywords)).
 
-An ordinary local reference (`#/...`) keeps the reading it always had: its percent-escapes are not decoded, and one that leads nowhere becomes `{}`, with a warning (`UNRESOLVED_REFERENCE`) and no error. Only a reference that names the document by URI is checked.
+An ordinary local reference (`#/...`) is percent-decoded too. One that leads nowhere becomes `{}`, with a warning (`UNRESOLVED_REFERENCE`) and no error. Only a reference that names the document by URI is checked.
 
 The limits:
 
@@ -319,7 +321,7 @@ Failed to dereference OpenAPI document: Cannot read $ref "<reference>" [at "<poi
 
 - `<reference>` is the `$ref` as written, `<base>` what it was resolved against and `<resolved>` the URL or path it became. For a file base, `<base>` and `<resolved>` are local paths. The document's author may read the message, so none of the three shows:
   - a query, shown as `?...`, because a URL can carry a token there;
-  - user information, shown as `***`, also where resolving moved it into a path (percent-encoded or not);
+  - user information, shown as `***`, also where resolving moved it into a path (percent-encoded or not). Of a reference that holds more than 16 user names nothing else is shown;
   - the process working directory, shown as `<working directory>/`, and the folders above it, shown as `<working directory>/../`.
   A name that resolves to an internal address is refused without naming the address. `at "<pointer>"` is added when the reference resolver says where in the document the reference is (it does not for a document declaring 3.1, or one with no base).
 - Each quoted part is cut at 256 characters and written with control and bidirectional characters escaped, because the document controls all of them, in the message and in `error.context` alike.
@@ -362,7 +364,7 @@ try {
 | `missing-target` | A pointer leads nowhere: in the document itself (a reference by its own URI, see [above](#references-to-the-document-itself)), in a referenced document (`Missing $ref pointer "#/nothing". Token "nothing" does not exist.`), or a plain-name fragment | Fix the pointer |
 | `invalid-document` | A referenced document is not JSON or YAML | |
 | `base-too-long` | A relative reference of a document whose retrieval URI is longer than 2,048 characters | See [Length limits](#length-limits) |
-| `too-complex` | Replacing the references would copy or read far more than the documents hold: more than 1,000,000 copied values, more than 2,000,000 to merge the keys beside a `$ref` with what it leads to, or more than 1,000,000 steps and 8 for each value (real APIs need up to 3). A `$ref` or `$id` whose address, with the keys above it, has more than 14,000 characters is refused too (the longest in a real API has 372). Only a document with a `$ref` to another document can fail so, also when that one is left unread (`secureDefaults`) | Put the whole API into one document: there a `$ref` is replaced without a copy, and nothing is limited |
+| `too-complex` | Replacing the references would copy or read far more than the documents hold. A document with a `$ref` to another document, also when that one is left unread (`secureDefaults`), can fail over more than 1,000,000 copied values, more than 2,000,000 to merge the keys beside a `$ref` with what it leads to, or more than 1,000,000 steps and 8 for each value (real APIs need up to 3). A `$ref` or `$id` whose address, with the keys above it, has more than 14,000 characters is refused there too (the longest in a real API has 372), and, when other documents may be read, one that names a host of more than 253 characters. A document of its own can fail over two things. In every version: the lists, maps by names and texts that its `$ref`s repeat (`required: { $ref: '#/x-names' }`) have more than 500,000 entries together after the first use of each, where ten characters of a text are one entry (real APIs have up to 4,785). With a `$ref` to another document this counts too, and each `$ref` with a `description` beside it copies the schema, whose lists and maps then count a fifth, all but an `enum`. From OpenAPI 3.1 on: objects with more than 1,000,000 fields together are copied for a `title` or `description` beside a `$ref` | Put the whole API into one document: there a plain `$ref` to a schema, a parameter or another component is replaced without a copy, as often as you like. Write a long list or text once, in a component that the others refer to |
 | `unreadable` | Anything else (`Invalid URL`) | |
 
 `generator.validate()` does not throw for these: it returns `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`. See [API Reference](./api-reference.md#instance-methods).

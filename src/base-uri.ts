@@ -135,8 +135,9 @@ export function uriComparisonKey(url: URL): string | undefined {
   return `${url.protocol}//${userInfo}${url.host}${normalizeEscapes(url.pathname)}${query}`;
 }
 
-/** `new URL(reference, base)`, or `undefined` when it does not parse. */
+/** `new URL(reference, base)`, or `undefined` when it does not parse or names a host that cannot exist. */
 function parseUri(reference: string, base?: string): URL | undefined {
+  if (namesLongHost(reference)) return undefined;
   try {
     return new URL(reference, base);
   } catch {
@@ -161,6 +162,35 @@ const SPECIAL_SCHEMES: ReadonlySet<string> = new Set(['http', 'https', 'ws', 'ws
  * strips them), a scheme, and the slashes or backslashes after it.
  */
 const URI_START = /^([\u0000-\u0020]*)(?:([A-Za-z][A-Za-z0-9+.-]*):)?([\\/]*)/;
+
+/** The most characters of a host name (RFC 1035) */
+export const MAX_HOST_NAME = 253;
+
+/** Whether `text`, a URI-like text, names a host of more characters, as it is written, than a name can have. */
+export function namesLongHost(text: string): boolean {
+  if (text.length <= MAX_HOST_NAME) return false;
+  const flat = text.replace(/[\t\n\r]/g, '');
+  const [, , scheme, slashes] = URI_START.exec(flat) as RegExpExecArray;
+  // `file:///srv/a.yaml` has no host
+  if (scheme?.toLowerCase() === 'file' && slashes.length !== 2) return false;
+  const authority = flat.slice(...authorityOf(flat));
+  const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '');
+  return host.length > MAX_HOST_NAME;
+}
+
+/**
+ * Where a URL parser reads the authority in `flat`, a URI-like text without tabs and line breaks: after a special
+ * scheme, after another scheme followed by `//`, or after two leading slashes. It is empty in any other text.
+ */
+function authorityOf(flat: string): [start: number, end: number] {
+  const [{ length: start }, , scheme, slashes] = URI_START.exec(flat) as RegExpExecArray;
+  const special = scheme !== undefined && SPECIAL_SCHEMES.has(scheme.toLowerCase());
+  // Without a scheme, any two slashes or backslashes start an authority, as against a special base
+  if (!special && (scheme === undefined ? slashes.length < 2 : !slashes.startsWith('//'))) return [start, start];
+  // A special URL's authority also ends at a backslash; another's does not
+  const length = flat.slice(start).search(special ? /[/\\?#]/ : /[/?#]/);
+  return [start, length === -1 ? flat.length : start + length];
+}
 
 /**
  * A path segment that starts with a special scheme and holds an `@` before
@@ -256,19 +286,12 @@ export function asUrlPath(text: string): string {
 function scanUserInfo(text: string): { flat: string; redacted: string; parts: string[] } {
   const flat = text.replace(/[\t\n\r]/g, '');
   const parts: string[] = [];
-  const [start, , scheme, slashes] = URI_START.exec(flat) as RegExpExecArray;
+  const [start, end] = authorityOf(flat);
+  const at = flat.slice(start, end).lastIndexOf('@');
   let redacted = flat;
-  const special = scheme !== undefined && SPECIAL_SCHEMES.has(scheme.toLowerCase());
-  // Without a scheme, any two slashes or backslashes start an authority, as against a special base
-  if (special || (scheme === undefined ? slashes.length >= 2 : slashes.startsWith('//'))) {
-    const rest = flat.slice(start.length);
-    // A special URL's authority also ends at a backslash; another's does not
-    const end = rest.search(special ? /[/\\?#]/ : /[/?#]/);
-    const at = (end === -1 ? rest : rest.slice(0, end)).lastIndexOf('@');
-    if (at !== -1) {
-      parts.push(rest.slice(0, at));
-      redacted = `${flat.slice(0, start.length)}***${rest.slice(at)}`;
-    }
+  if (at !== -1) {
+    parts.push(flat.slice(start, start + at));
+    redacted = `${flat.slice(0, start)}***${flat.slice(start + at)}`;
   }
   redacted = redacted.replace(SEGMENT_WITH_USER_INFO, (match: string, before: string, prefix: string) => {
     parts.push(match.slice(before.length + prefix.length, -1));
@@ -838,35 +861,45 @@ function localReferenceTarget(root: unknown, ref: string, base: DocumentBase | u
 }
 
 /**
- * The place a `#` reference leads to as dereferencing has always read it, as
- * reference tokens: no percent-decoding, and empty tokens are skipped.
+ * The keys from `root` to what `ref`, which starts with `#`, leads to: its
+ * fragment is a JSON Pointer, percent-encoded (RFC 6901 section 6). One that
+ * leads to nothing that way is read as documents have it too: with a slash
+ * too many (`#/a/`), without the first (`#a/b`), or with a key that only looks
+ * encoded (`#/a%20b` for the key `a%20b`).
  */
-export function undecodedTokens(ref: string): string[] {
-  return ref
+export function localTokens(root: unknown, ref: string): readonly string[] {
+  const isNamed = (token: string): boolean => token !== '';
+  const written = ref
     .slice(1)
     .split('/')
-    .filter((token) => token !== '')
+    .filter(isNamed)
     .map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
+  // Nearly every reference, for which all readings are the same
+  if (!/%|\/(?:\/|$)/.test(ref)) return written;
+  const fragment = ref.slice(1);
+  const pointer = fragmentPointerTokens(fragment) ?? (fragmentPointerTokens(`/${fragment}`) as string[]);
+  const named = pointer.filter(isNamed);
+  return [pointer, named, written].find((tokens) => tokens.reduce(ownProperty, root) !== undefined) ?? named;
 }
 
 /**
- * Where a reference leads inside its own document, as reference tokens (there
- * can be nothing there); `undefined` when it names another document, or no
- * place.
+ * Where a reference leads inside its own document, as the keys from `root`
+ * (there can be nothing there); `undefined` when it names another document, or
+ * no place.
  */
-export type ReferenceFollower = (ref: string) => readonly string[] | undefined;
+export type ReferenceFollower = (ref: string, root: unknown) => readonly string[] | undefined;
 
 /**
  * Follows references as tools are made with them: one that names the document
- * by a URI of `base` percent-decoded, and one that starts with `#` as
- * dereferencing reads it (`undecodedTokens`) or, with `dereference: false`
- * (`decoded`), as `localReferenceReader` does.
+ * by a URI of `base` as a JSON Pointer and nothing else, and one that starts
+ * with `#` as dereferencing reads it (`localTokens`) or, with
+ * `dereference: false` (`strict`), as `localReferenceReader` does.
  */
-export function referenceFollower(base?: DocumentBase, decoded = false): ReferenceFollower {
+export function referenceFollower(base?: DocumentBase, strict = false): ReferenceFollower {
   // Resolving a URI is slow, and a document can hold one reference many times
   const own = new Map<string, readonly string[] | undefined>();
-  return (ref) => {
-    if (ref.startsWith('#')) return decoded ? fragmentPointerTokens(ref.slice(1)) : undecodedTokens(ref);
+  return (ref, root) => {
+    if (ref.startsWith('#')) return strict ? fragmentPointerTokens(ref.slice(1)) : localTokens(root, ref);
     if (!own.has(ref)) {
       const fragment = ownFragment(ref, base);
       own.set(ref, fragment === undefined ? undefined : fragmentPointerTokens(fragment));

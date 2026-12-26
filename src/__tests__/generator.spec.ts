@@ -10735,6 +10735,17 @@ describe('Swagger 2.0 documents', () => {
       expect((await generator.validate()).valid).toBe(true);
     });
 
+    it('counts a path item that many paths share in each of them', async () => {
+      const fields = Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`x-${i}`, i]));
+      const paths = Object.fromEntries(Array.from({ length: 2_000 }, (_, i) => [`/p${i}`, { $ref: '#/x-item' }]));
+      const document = minimal(paths, { 'x-item': { get: { responses: ok }, ...fields } });
+      const generator = await OpenAPIToolGenerator.fromJSON(document);
+      await expect(generator.generateTools()).rejects.toMatchObject({
+        message: expect.stringMatching(/ and an object counts in every place that shares it$/),
+        context: { code: 'SWAGGER_CONVERSION_TOO_LARGE', maxEntries: MAX_CONVERSION_ENTRIES },
+      });
+    });
+
     it('generates 2,000 operations under 2,000-type consumes and produces lists in bounded time and size', async () => {
       const types = Array.from({ length: 2000 }, (_, i) => `application/vnd.t${i}+json`);
       const paths: Record<string, unknown> = {};
@@ -11121,26 +11132,31 @@ describe('parameter names that are not strings', () => {
   });
 });
 
-describe('credentials in references read as local paths', () => {
-  it('never quotes them, in the message or the context', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON({
-      openapi: '3.0.3',
-      info: { title: 'T', version: '1' },
-      paths: {
-        '/a': {
-          get: {
-            responses: {
-              200: { description: 'ok', content: { 'application/json': { schema: { $ref: 'https:user:secret@host/pet.json' } } } },
-            },
-          },
-        },
-      },
-    });
-    const error = await generator.generateTools().catch((e: unknown) => e as ParseError);
+describe('credentials in references that cannot be read', () => {
+  const errorOf = async ($ref: string): Promise<ParseError> => {
+    const responses = { 200: { description: 'ok', content: { 'application/json': { schema: { $ref } } } } };
+    const document = { openapi: '3.0.3', info: { title: 'T', version: '1' }, paths: { '/a': { get: { responses } } } };
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    const error = await generator.generateTools().catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ParseError);
+    return error as ParseError;
+  };
+
+  it('never quotes them, in the message or the context, also of one read as a local path', async () => {
+    const error = await errorOf('https:user:secret@host/pet.json');
     expect(error.context).toMatchObject({ rule: 'protocol', reference: 'https:***@host/pet.json' });
     // `$RefParser` resolved it to `<cwd>/user:secret@host/pet.json`: the credential is removed there too
     expect(String(error.context?.['resolved'])).toMatch(/\/\*\*\*@host\/pet\.json$/);
     expect(JSON.stringify({ message: error.message, context: error.context })).not.toContain('secret');
+  });
+
+  it('shows nothing of a reference that holds many', async () => {
+    const reference = (count: number, shown = (name: string): string => name): string =>
+      `https://localhost/x${Array.from({ length: count }, (_, i) => `/ws:${shown(`user${i}`)}@`).join('')}`;
+    const few = await errorOf(reference(16));
+    expect(few.context).toMatchObject({ rule: 'internal-address', reference: reference(16, () => '***') });
+    const many = await errorOf(reference(17));
+    expect(many.context).toMatchObject({ rule: 'internal-address', reference: '***', resolved: '***' });
+    expect(many.message).toContain('Cannot read $ref "***"');
   });
 });

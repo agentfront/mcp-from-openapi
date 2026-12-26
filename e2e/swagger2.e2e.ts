@@ -2063,14 +2063,14 @@ describe('story: invalid Swagger 2.0 documents are converted, and say what they 
     const { converted, diagnostics } = await convert(document, { validate: false });
     expect((converted['paths']['/b/{id}'].parameters as Doc[]).map(({ required }) => required)).toEqual([true]);
     expect((converted['components'].parameters['Id'] as Doc).required).toBe(true);
-    // one finding of one kind (a path parameter that is `required: false`), found in three places (the global parameter,
-    // the path-level `$ref` to it and the inline one): one diagnostic, at the first, which is the global parameter (the
-    // components are read first)
+    // one finding of one kind (a path parameter that is `required: false`), found in two places (the global parameter,
+    // to which the path-level `$ref` leads, and the inline one): one diagnostic, at the first, which is the global
+    // parameter (the components are read first)
     const found = diagnostics.filter(({ code }) => code === 'SWAGGER_INVALID_VALUE');
     expect(found.map(({ path }) => path)).toEqual(['/parameters/Id/required']);
     expect(found[0].message).toBe(
       'A path parameter must be required (`required: true`), found false; it is converted as required ' +
-        '(in 3 places: /parameters/Id/required, /paths/~1a~1{id}/parameters/0/required, /paths/~1b~1{id}/parameters/0/required)',
+        '(in 2 places: /parameters/Id/required, /paths/~1b~1{id}/parameters/0/required)',
     );
   });
 

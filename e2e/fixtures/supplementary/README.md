@@ -123,6 +123,10 @@ multi-file/
 
 Every root declares four tools, in this order: `getOwner` (`GET /owners/{ownerId}`), `listPets` (`GET /pets`), `createPet` (`POST /pets`), `getPet` (`GET /pets/{petId}`); loading one makes 14 requests for the files next to the root (15 with the root itself, when it is fetched), each file once. The files are version-neutral, so the three roots share them. Each root is valid by the official schema of its version with its references unresolved (the story checks it). Adding or removing a file changes the pinned list in the story on purpose.
 
+## A bundled API (`bundled/`)
+
+A small API over six files (`openapi.yaml`, `paths/`, `schemas/`) and, as `swagger-cli.json`, the one document that `swagger-cli bundle openapi.yaml` makes of them. That file is not hand-written: it is what `@apidevtools/swagger-cli` 4.0.4 wrote (with `json-schema-ref-parser` 11.7.2), unchanged. `e2e/multi-file.e2e.ts` holds that the bundle gives the tools of the files with the default options, although its pointers percent-encode the braces of a path (`#/paths/~1orders~1%7BorderId%7D/get/...`) and the `parameters` of `getReceipt` are a `$ref` to a list. After a change of the files, write the bundle again with that version.
+
 ## The equivalence API (`equivalence/`)
 
 One small API, the Lending Library, written five times with the same meaning. The library reads a Swagger 2.0 document by converting it to OpenAPI 3.0 when it loads it, so these five files are the proof: a correct conversion of `swagger-2.0.yaml` and of `swagger-2.0-split/` gives the tools of `openapi-3.0.yaml`, and the 3.0 form gives those of `openapi-3.1.yaml` and `openapi-3.2.yaml`. Hand-written, not vendored, and not in `oas/sources.json`. The operation ids, parameter names, summaries and descriptions are the same in all five.

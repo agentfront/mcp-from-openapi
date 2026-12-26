@@ -9,6 +9,7 @@
 import { isSpecObject, listOperations, ownProperty, type OperationLayout } from 'openapi-spec';
 import { ParseError } from './errors';
 import { MAX_REPEATED_VALUES } from './json-copy';
+import { undescribed } from './reference-sites';
 import { DEFAULT_MAX_SCHEMA_NODES } from './schema-builder';
 import { isReferenceObject, type OpenAPIDocument } from './types';
 
@@ -25,17 +26,19 @@ const OF_SERVERS = 1 / 5;
 const textSize = (text: string): number => (text.length + 3) / 100;
 
 /**
- * What is read of a value: `all` of it (a name, or what a tool copies), every
- * entry of a list or map (`[...]`, a long key by its length), or some members
- * of an object (`{...}`).
+ * What is read of a value: `all` of it (a name, or what a tool copies, which
+ * has a limit of its own), all of it `without limit`, every entry of a list or
+ * map (`[...]`, a long key by its length), or some members of an object
+ * (`{...}`).
  */
-type Reading = 'all' | readonly [Reading?] | { readonly [member: string]: Reading };
+type Reading = 'all' | 'without limit' | readonly [Reading?] | { readonly [member: string]: Reading };
 
 const MEMBERS: Reading = [];
 const CONTENT: Reading = [{ encoding: 'all' }];
 const PARAMETERS: Reading = [{ name: 'all', in: 'all', content: CONTENT }];
 const SERVERS: Reading = [{ variables: 'all' }];
-const SECURITY: Reading = [['all']];
+/** The scopes are read before a tool copies them: a list can name one map of them thousands of times */
+const SECURITY: Reading = [['without limit']];
 
 /** What is read of each operation. Its schemas are not here: they have limits of their own (`maxSchemaNodes`) */
 const OPERATION: Reading = {
@@ -90,7 +93,9 @@ export function assertBoundedOperations(
 
   const readings = new Map<unknown, Map<object, number>>();
   /** What `count` gives for `object`, counted once: where it is read again, its values are repeated */
-  const once = (reading: unknown, object: object, count: () => number): number => {
+  const once = (reading: unknown, described: object, count: () => number): number => {
+    // A copy that a `$ref` with a text beside it became holds the same
+    const object = undescribed(described);
     let sizes = readings.get(reading);
     if (sizes === undefined) readings.set(reading, (sizes = new Map()));
     const known = sizes.get(object);
@@ -105,7 +110,7 @@ export function assertBoundedOperations(
    * Everything a copy of `value` holds. An object that an earlier copy holds
    * too, at any depth, is copied again; one inside itself is left out.
    */
-  const sizeOfAll = (value: object): number => {
+  const sizeOfAll = (value: object, most: number): number => {
     // The objects around the one being read; each is on the stack a second time, below what it holds
     const around = new Set<object>();
     const objects = [value];
@@ -125,7 +130,7 @@ export function assertBoundedOperations(
       seen.add(object);
       // A tool copies no more: past `maxSchemaNodes` it fails, and not the run. Without that limit (`Infinity`) shared
       // values could expand without end, so reading stops where the document is refused.
-      if (size > maxCopied || again > MAX_REPEATED_VALUES) break;
+      if (size > most || again > MAX_REPEATED_VALUES) break;
     }
     repeat(again);
     return size;
@@ -133,10 +138,10 @@ export function assertBoundedOperations(
 
   const sizeOf = (written: unknown, reading: Reading | undefined): number => {
     const value = read(written);
-    if (typeof value === 'string') return reading === 'all' ? textSize(value) : 0;
+    if (typeof value === 'string') return typeof reading === 'string' ? textSize(value) : 0;
     if (typeof value !== 'object' || value === null || reading === undefined) return 0;
     return once(reading, value, () => {
-      if (reading === 'all') return sizeOfAll(value);
+      if (typeof reading === 'string') return sizeOfAll(value, reading === 'all' ? maxCopied : Infinity);
       let size = 0;
       if (reading instanceof Array) {
         for (const [key, entry] of Object.entries(value)) {
@@ -158,12 +163,16 @@ export function assertBoundedOperations(
     return has;
   };
 
+  const operationsRead = new Set<object>();
   for (const [path, pathItem] of Object.entries(document.paths ?? {})) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;
     const { operations } = listOperations(pathItem, { layout });
     once('path item', pathItem, () => {
       let size = generating ? 0 : sizeOf(pathItem, PATH_ITEM);
+      // Path items can share their operations too
+      repeat(TOOL * operations.filter(({ operation }) => operationsRead.has(undescribed(operation))).length);
       for (const { operation } of operations) {
+        operationsRead.add(undescribed(operation));
         size += TOOL + sizeOf(operation, MEMBERS) + sizeOf(operation, OPERATION);
         if (!generating) continue;
         size += sizeOf(pathItem, ITS_PARAMETERS);
