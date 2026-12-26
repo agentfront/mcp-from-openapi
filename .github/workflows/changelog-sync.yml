@@ -23,8 +23,8 @@ jobs:
     name: Add the missing entries
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    # Pushes the changelog/sync branch, opens the pull request, and starts CI on it: a pull request
-    # opened with this token starts no workflow by itself. Reads the tags as data, runs no tagged code
+    # Pushes the changelog/sync branch, opens the pull request, and starts CI on the branch: the runs
+    # of a pull request opened with this token wait for an approval. Reads the tags as data, runs no tagged code
     permissions:
       contents: write
       pull-requests: write

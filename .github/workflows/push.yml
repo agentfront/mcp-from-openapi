@@ -11,7 +11,8 @@ on:
       - main
       - "next/**"
       - "release/**"
-  # prepare-release.yml and changelog-sync.yml start it on the pull requests they open, which a pull_request event never reaches
+  # prepare-release.yml and changelog-sync.yml start it on the branches of the pull requests they open, whose own runs wait
+  # for an approval. It does not count for the required checks of a pull request
   workflow_dispatch:
 
 permissions:

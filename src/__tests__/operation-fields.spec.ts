@@ -189,12 +189,16 @@ describe('an operation field of another type than the specification gives it (is
     expect(pathLevel.tools.map(({ name }) => name)).toEqual(['listPets']);
     expect(pathLevel.findings).toEqual([wrongType('/paths/~1pets~1{id}/parameters', reading)]);
 
+    // Once for each generateTools()
+    const failed = ['Failed to generate tool for GET /pets/{id}:', reading];
+    expect(warn.mock.calls).toEqual([failed, failed]);
+
     const generator = await OpenAPIToolGenerator.fromJSON(document, { validate: false });
     await expect(generator.generateTool('/pets/{id}', 'get')).rejects.toMatchObject({
       message: reading,
       context: { path: '/pets/{id}', method: 'get', pointer: `${PET}/parameters` },
     });
-    expect(warn).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(2);
     warn.mockRestore();
   });
 
@@ -319,6 +323,8 @@ describe('an operation field of another type than the specification gives it (is
     const { tool, findings } = await generate(documentWith({ operationId: undefined, tags: null, parameters: null }));
     expect(tool.name).toBe('get_pets_By_id');
     expect(findings).toEqual([]);
+    // As for an operation that has none
+    expect(tool.metadata.tags).toBeUndefined();
   });
 
   it('returns an operation without such a field as it is', () => {
@@ -470,9 +476,18 @@ describe('a Security Requirement that cannot be read', () => {
   });
 
   it('names every place, and generateTool throws with the first', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const document = secured('3.1.0', [{ other: 5 }, { key: { a: 1 }, login: [] }], { scheme: 7 });
     const generator = await OpenAPIToolGenerator.fromJSON(document);
     expect((await generator.generateTools()).map(({ name }) => name)).toEqual(['addPet']);
+    // One line for the operation, however many places there are
+    expect(warn.mock.calls).toEqual([
+      [
+        'Failed to generate tool for GET /pets:',
+        'the scopes of security scheme "other" must be an array, found 5; the operation makes no tool',
+      ],
+    ]);
+    warn.mockRestore();
     expect(generator.getDiagnostics().map(({ severity, path }) => [severity, path])).toEqual([
       ['warning', `${PETS}/security/0/other`],
       ['warning', `${PETS}/security/1/key`],

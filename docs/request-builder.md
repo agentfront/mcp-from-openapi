@@ -116,7 +116,7 @@ The names of such a query belong to the operation:
 
 ## Path values
 
-A path parameter's value fills one segment of the path, so it cannot contain `/` or `\`. This holds for every style, for each item of an array, for the property names and values of an object, and for the text of a parameter defined with `content`. Such a value is a `RequestBuildError` that names the parameter. An empty value, `.` and `..` are refused too, and so are these with something after a `;` (`;v=1`, `..;`, `..;v=1`): some servers take that for parameters of the segment, leave it out and read an empty segment or `..`. A `;` after anything else is sent as `%3B`.
+A path parameter's value fills one segment of the path, so it cannot contain `/` or `\`. This holds for every style, for each item of an array, for the property names and values of an object, and for the text of a parameter defined with `content`. Such a value is a `RequestBuildError` that names the parameter. An empty value, `.` and `..` are refused too, and so are these with something after a `;` (`;v=1`, `..;`, `..;v=1`): some servers take that for parameters of the segment, leave it out and read an empty segment or `..`. A `;` after anything else is sent as `%3B`. What the document itself writes before a parameter is filled as it stands, also when it starts a segment with `;` or `.;` (`/files/;v={id}`, `/files/%3Bv={id}`).
 
 For an API whose ids contain a slash (`group/project`, `@scope/name`), set `allowPathSlashes`, which sends it as `%2F`:
 

@@ -66,13 +66,16 @@ const ITS_SECURITY: Reading = { security: SECURITY };
  * `layout` says which operations the document has, `read` gives what a
  * Reference Object names where the reader follows it, and `generating` is
  * whether tools are made of the operations, or they are only validated.
+ * `maxSchemaNodes` is the most values the caller lets one tool copy.
  */
 export function assertBoundedOperations(
   document: OpenAPIDocument,
   layout: OperationLayout,
   read: (value: unknown) => unknown,
   generating: boolean,
+  maxSchemaNodes = DEFAULT_MAX_SCHEMA_NODES,
 ): void {
+  const maxCopied = Math.max(maxSchemaNodes, DEFAULT_MAX_SCHEMA_NODES);
   let repeated = 0;
   const repeat = (values: number, cost = 1): void => {
     if (values > SMALL) repeated += values * cost;
@@ -120,8 +123,9 @@ export function assertBoundedOperations(
       size += values;
       if (seen.has(object)) again += values;
       seen.add(object);
-      // A tool copies no more, unless the caller raises `maxSchemaNodes` for it: past that it fails, and not the run
-      if (size > DEFAULT_MAX_SCHEMA_NODES) break;
+      // A tool copies no more: past `maxSchemaNodes` it fails, and not the run. Without that limit (`Infinity`) shared
+      // values could expand without end, so reading stops where the document is refused.
+      if (size > maxCopied || again > MAX_REPEATED_VALUES) break;
     }
     repeat(again);
     return size;

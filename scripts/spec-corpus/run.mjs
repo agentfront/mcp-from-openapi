@@ -172,15 +172,17 @@ function compareOps(st, keys, warnedSet) {
   for (const [code, severity, p] of keys.diagnostics ?? []) {
     // An info is never the reason that there is no tool
     if (severity === 'info') continue;
+    // Of the operation it is in, or else of the path: a finding in one operation is no reason for another one's missing tool
     const o = opFromPointer(p);
-    if (o && !/\/(parameters|servers|security)(\/|$)/.test(p.split('/').slice(3).map((x) => '/' + x).join('')) && p.split('/').length >= 4 && !p.split('/')[3].startsWith('parameters')) { const l = diagByOp.get(o) ?? new Set(); l.add(code); diagByOp.set(o, l); }
+    if (docKeys.has(o)) { const l = diagByOp.get(o) ?? new Set(); l.add(code); diagByOp.set(o, l); }
     else { const pp = pathFromPointer(p); if (pp !== null) { const l = diagByPath.get(pp) ?? new Set(); l.add(code); diagByPath.set(pp, l); } }
   }
   for (const o of missing) {
-    const dk = `${o.method} ${o.path}`;
+    const codes = new Set([...(diagByOp.get(`${o.method} ${o.path}`) ?? []), ...(diagByPath.get(o.path) ?? [])]);
+    // The console has a line for each of them. TOOL_GENERATION_FAILED: the generator tried to build it
     if (o.deprecated) out.missingBecauseDeprecated++;
-    else if (warnedSet.has(`${o.method.toLowerCase()} ${o.path}`)) out.missingWithWarning++;
-    else if (diagByOp.has(dk) || diagByPath.has(o.path)) { out.missingWithDiagnostic++; for (const c of new Set([...(diagByOp.get(dk) ?? []), ...(diagByPath.get(o.path) ?? [])])) out.missingDiagnosticCodes[c] = (out.missingDiagnosticCodes[c] || 0) + 1; }
+    else if (warnedSet.has(`${o.method.toLowerCase()} ${o.path}`) && (codes.size === 0 || codes.has('TOOL_GENERATION_FAILED'))) out.missingWithWarning++;
+    else if (codes.size > 0) { out.missingWithDiagnostic++; for (const c of codes) out.missingDiagnosticCodes[c] = (out.missingDiagnosticCodes[c] || 0) + 1; }
     else unexplained.push(o);
   }
   out.missingUnexplained = unexplained.length;
