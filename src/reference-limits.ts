@@ -185,7 +185,7 @@ export class ReferenceLimits {
   private copied = 0;
   /** The values merged for what pointers lead through, which no count of copies sees */
   private mergedOnTheWay = 0;
-  /** How many merges the pointer it follows led through so far */
+  /** How many merges the pointer it follows now led through so far, without those of the pointers on its way */
   private merges = 0;
   /** The most `weightOf` gives for one object or list */
   private heaviest = 0;
@@ -320,13 +320,12 @@ export class ReferenceLimits {
       refs._resolve = (path, from, options, visited, merges) => {
         // The walk follows the reference it came to, and a pointer those on its way
         const walking = visited === undefined;
-        if (walking) this.merges = 0;
         const holder = walking ? this.visiting : this.reading;
         this.reading = undefined;
         const hash = path.indexOf('#');
         const fragment = hash < 0 ? '' : path.slice(hash);
         const parts = fragment.split(/\/|%2f/i).length;
-        const { around } = this;
+        const { around, merges: before } = this;
         this.spend(
           FOLLOW +
             (path.length + from.length + around + parts * this.ids) / ADDRESS_CHARACTERS +
@@ -334,8 +333,10 @@ export class ReferenceLimits {
             (parts ** 2 * fragment.length) / POINTER_CHARACTERS,
         );
         this.around = from.length;
+        this.merges = 0;
         const pointer = follow.call(refs, path, from, options, visited, merges);
         this.around = around;
+        this.merges = before;
         const { value } = pointer;
         this.spend(isContainer(value) ? Object.keys(value).length : 0);
         if (isContainer(value)) {
