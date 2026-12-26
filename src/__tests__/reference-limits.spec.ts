@@ -27,14 +27,15 @@ const elsewhere = { elsewhere: { $ref: 'https://example.com/other.json' } };
 const load = (document: object, options: LoadOptions = {}) =>
   OpenAPIToolGenerator.fromJSON(document, { secureDefaults: true, validate: false, ...options });
 
+/** The error of a limit; `reason` is the source of a pattern */
 const refusal = (reason: string) => ({
   name: 'ParseError',
-  message: expect.stringMatching(new RegExp(`Its references are too complex: ${reason.replace(/\$/g, '\\$')}`)),
+  message: expect.stringMatching(new RegExp(`Its references are too complex: ${reason}`)),
   context: { rule: 'too-complex' },
 });
 const STEPS = 'following them takes more than [0-9.]+ steps';
-const TIME = `merging the keys beside a $ref that others lead through takes longer than ${MAX_MERGE_TIME_MS} ms`;
-const MERGED = `the keys beside a $ref can copy more than ${MAX_MERGED_VALUES} values at once`;
+const TIME = `merging the keys beside a \\$ref that others lead through takes longer than ${MAX_MERGE_TIME_MS} ms`;
+const MERGED = `the keys beside a \\$ref can copy more than ${MAX_MERGED_VALUES} values at once`;
 const COPIED = `they copy more than ${MAX_COPIED_VALUES} values`;
 
 /** `n` characters, but no more than an address may have */
@@ -175,7 +176,7 @@ describe('the limits of what $RefParser does for the references of a document', 
       (await load(documentOf({ ...schemas(' '.repeat(spaces)), ...elsewhere }, 't'))).generateTools();
     expect(await generate(99)).toHaveLength(1);
     await expect(generate(100)).rejects.toMatchObject(
-      refusal('a $ref or $id, or a key above it, holds 100 spaces in a row'),
+      refusal('a \\$ref or \\$id, or a key above it, holds 100 spaces in a row'),
     );
   });
 
