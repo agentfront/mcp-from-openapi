@@ -227,6 +227,69 @@ describe('path filters compare the path a client sends', () => {
   });
 });
 
+describe('excludePaths leaves out every key a request sends to an excluded path', () => {
+  const kept = async (key: string, options: { includePaths?: string[]; excludePaths?: string[] }) => {
+    const document = {
+      openapi: '3.0.3',
+      info: { title: 't', version: '1' },
+      paths: { [key]: { get: { operationId: 'odd', responses: ok } }, '/other': { get: { operationId: 'other', responses: ok } } },
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON(document, { validate: false });
+    return (await generator.generateTools(options)).map((tool) => tool.name).includes('odd');
+  };
+
+  it.each([
+    '/admin',
+    '/admin?all=1',
+    '/admin?',
+    '/admin#purge',
+    '/admin#a/b',
+    '/admin ',
+    '/admin\u001f',
+    '/admin\n',
+    '/ad\tmin',
+    '/admin\r\n?all=1',
+    '/admin/users?beta=true',
+    '/admin/{id}#x',
+  ])('%j', async (key) => {
+    await expect(kept(key, { excludePaths: ['/admin', '/admin/**'] })).resolves.toBe(false);
+    await expect(kept(key, { excludePaths: ['/administrators', '/x/admin'] })).resolves.toBe(true);
+  });
+
+  it('still takes a glob that names the query or the fragment', async () => {
+    await expect(kept('/#Action=Delete', { excludePaths: ['/#Action=D*'] })).resolves.toBe(false);
+    await expect(kept('/#Action=List', { excludePaths: ['/#Action=D*'] })).resolves.toBe(true);
+    await expect(kept('/#Action=List', { excludePaths: ['/'] })).resolves.toBe(false);
+  });
+
+  it('while includePaths takes a key only as it is written', async () => {
+    await expect(kept('/users?admin=true', { includePaths: ['/users'] })).resolves.toBe(false);
+    await expect(kept('/users?admin=true', { includePaths: ['/users?admin=*'] })).resolves.toBe(true);
+    await expect(kept('/#Action=List', { includePaths: ['/#Action=L*'] })).resolves.toBe(true);
+  });
+
+  it.each([
+    ['/%C3%A4rzte', '/\u00e4rzte'],
+    ['/\u00e4rzte', '/%c3%a4rzte'],
+    ['/%E2%82%AC/%F0%9F%90%95', '/\u20ac/\u{1f415}'],
+    ['/open%20hours', '/open hours'],
+    ['/open hours', '/open%20hours'],
+  ])('reads %j and the glob %j alike, as a URL parser writes both the same', async (key, glob) => {
+    await expect(kept(key, { excludePaths: [glob] })).resolves.toBe(false);
+    await expect(kept(key, { includePaths: [glob] })).resolves.toBe(true);
+  });
+
+  it.each([
+    ['/a%2Fb', '/a/b'],
+    ['/a%3Fb', '/a?b'],
+    ['/a%25b', '/a%b'],
+    ['/%E0%80%AF', '/\u002f'],
+    ['/%C3', '/\u00c3'],
+  ])('but not %j and %j, which are two paths', async (key, glob) => {
+    await expect(kept(key, { excludePaths: [glob.replace('?', '[?]')] })).resolves.toBe(true);
+  });
+});
+
 describe('readOnlyOnly decides from the method, which an extension can only narrow', () => {
   const document = {
     paths: {

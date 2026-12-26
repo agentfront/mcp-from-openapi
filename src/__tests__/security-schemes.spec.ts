@@ -36,6 +36,14 @@ describe('a security scheme the library cannot send drops its requirement, with 
     );
   });
 
+  it('costs no tool that does not use it, whatever its name is', async () => {
+    const bad = { type: 'apiKey', in: 'header', name: { toString: 1, valueOf: 1 } };
+    const document = documentWith({ bad, good }, [{ good: [] }]);
+    const generator = await OpenAPIToolGenerator.fromJSON(document, { validate: false });
+    await expect(generator.generateTools()).resolves.toHaveLength(1);
+    expect(generator.getDiagnostics()).toEqual([]);
+  });
+
   it('keeps the tool for the alternative that can be sent', async () => {
     const document = documentWith({ bad: { type: 'apiKey', in: 'body', name: 'k' }, good }, [
       { bad: [] },

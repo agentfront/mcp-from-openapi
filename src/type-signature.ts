@@ -123,7 +123,8 @@ function jsdocLines(prop: unknown): string[] {
   const lines: string[] = [];
   const description = prop['description'];
   if (typeof description === 'string' && description !== '') {
-    lines.push(...escapeJsdoc(description).split('\n'));
+    // One by one: a call takes no more than about 120,000 arguments
+    for (const line of escapeJsdoc(description).split('\n')) lines.push(line);
   }
   const format = prop['format'];
   if (typeof format === 'string' && format !== '') {

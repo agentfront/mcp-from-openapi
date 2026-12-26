@@ -250,6 +250,59 @@ describe('each alternative asks for what it needs', () => {
   });
 });
 
+describe('many client certificates beside many credentials', () => {
+  const names = (prefix: string) => Array.from({ length: 100 }, (_, i) => `${prefix}${i}`);
+  const document = {
+    openapi: '3.1.0',
+    info,
+    security: [{}, Object.fromEntries([...names('h'), ...names('m')].map((name) => [name, []]))],
+    components: {
+      securitySchemes: Object.fromEntries([
+        ...names('h').map((name) => [name, { type: 'http', scheme: 'bearer' }]),
+        ...names('m').map((name) => [name, { type: 'mutualTLS' }]),
+      ]),
+    },
+    paths: { '/p': { get: { operationId: 'p', responses: ok } }, '/q': { get: { operationId: 'q', responses: ok } } },
+  };
+
+  it('are listed once for a tool, whose entries all have that list', async () => {
+    const [first, second] = await (await OpenAPIToolGenerator.fromJSON(document)).generateTools();
+    const listsOf = (tool: McpOpenAPITool) => tool.mapper.map((entry) => entry.security?.clientCertificates);
+    const [list] = listsOf(first);
+    expect(list).toEqual(names('m').map((scheme) => ({ scheme, alternatives: [1] })));
+    expect(listsOf(first)).toHaveLength(100);
+    expect(new Set(listsOf(first))).toEqual(new Set([list]));
+    expect(listsOf(second)[0]).not.toBe(list);
+    expect(Object.keys(first.mapper[0].security!)).toEqual([
+      ...['scheme', 'type', 'scopes', 'alternatives', 'clientCertificates', 'optional', 'httpScheme'],
+    ]);
+  });
+});
+
+describe('many alternatives', () => {
+  it('are each read a few times, however many schemes they name', () => {
+    let reads = 0;
+    const requirement = (scheme: string, type: 'http' | 'mutualTLS'): SecurityRequirement => ({
+      get scheme() {
+        reads++;
+        return scheme;
+      },
+      type,
+    });
+    const count = 300;
+    const alternatives = Array.from({ length: count }, (_, i) => [
+      requirement(`s${i}`, 'http'),
+      requirement(`s${i}`, 'http'),
+      requirement(`c${i}`, 'mutualTLS'),
+    ]);
+    const { mapper } = new ParameterResolver().resolve({}, [], alternatives.flat(), false, alternatives);
+    expect(mapper).toHaveLength(count);
+    expect(mapper[7].security).toMatchObject({ scheme: 's7', alternatives: [7] });
+    expect(mapper[7].security!.clientCertificates![9]).toEqual({ scheme: 'c9', alternatives: [9] });
+    expect(reads).toBeLessThanOrEqual(3 * count * 2);
+  });
+});
+
 describe('a security scheme map that is present but not a map defines no scheme', () => {
   const required = { get: { operationId: 'p', security: [{ key: [] }], responses: ok } };
 

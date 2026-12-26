@@ -245,6 +245,12 @@ describe('emitToolTypeScript assembly', () => {
     );
   });
 
+  it('renders a description of more lines than a call takes arguments', () => {
+    const description = 'line\n'.repeat(200_000);
+    const { declaration } = emitToolTypeScript('t', 'd', { type: 'object', properties: { a: { description } } }, undefined);
+    expect(declaration.split('\n').filter((line) => line.trim() === '* line')).toHaveLength(200_000);
+  });
+
   it('renders single-line JSDoc compactly and skips unserializable defaults', () => {
     const { declaration } = emitToolTypeScript(
       't',

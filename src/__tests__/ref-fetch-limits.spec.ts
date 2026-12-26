@@ -155,4 +155,52 @@ describe('external $ref fetching is bounded', () => {
       failureOf(documentReferencing([`${baseUrl}/x.json`]), { maxDocuments, maxTotalBytes: maxDocuments }),
     ).resolves.toBeUndefined();
   });
+
+  describe('a failure the resolver words itself', () => {
+    const failure = async (generator: OpenAPIToolGenerator) => {
+      const error = await generator.generateTools().catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(ParseError);
+      const { message, context } = error as ParseError;
+      const { errors } = await generator.validate();
+      expect(errors).toMatchObject([{ code: 'UNREADABLE_REFERENCE' }]);
+      return { message, everything: JSON.stringify([message, context, errors]) };
+    };
+
+    it.each(['file:///x.json', 'c:/x.json', 'data:,x', 'urn:example:pet'])(
+      'shows no query of the spec URL, for the reference %s',
+      async (reference) => {
+        handler = answerJson(documentReferencing([reference]));
+        const url = `${baseUrl}/openapi.json?signature=S3CRET`;
+        const options = { refResolution: { allowInternalIPs: true } };
+        const { message, everything } = await failure(await OpenAPIToolGenerator.fromURL(url, options));
+        expect(message).toContain(`"${reference}" from remote schema "${baseUrl}/openapi.json?..."`);
+        expect(everything).not.toContain('S3CRET');
+      },
+    );
+
+    it('shows no user information and no working directory', async () => {
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{ "a": ] }');
+      };
+      const url = `${baseUrl.replace('//', '//user:S3CRET@')}/other.json?signature=S3CRET`;
+      const document = documentReferencing([url]);
+      const options = { refResolution: { allowInternalIPs: true } };
+      const unparsed = await failure(await OpenAPIToolGenerator.fromJSON(document, options));
+      expect(unparsed.message).toContain('/other.json?...');
+      expect(unparsed.everything).not.toContain('S3CRET');
+
+      const chain = Object.fromEntries(
+        Array.from({ length: 600 }, (_, index) => [`s${index}`, { $ref: `#/components/schemas/s${index + 1}` }]),
+      );
+      const deep = { ...documentReferencing(['#/components/schemas/s0', url]), components: { schemas: chain } };
+      const { message, everything } = await failure(
+        await OpenAPIToolGenerator.fromJSON(deep, { secureDefaults: true }),
+      );
+      expect(message).toContain(
+        'Maximum dereference depth (500) exceeded at <working directory>/#/components/schemas/',
+      );
+      expect(everything).not.toContain(process.cwd());
+    });
+  });
 });

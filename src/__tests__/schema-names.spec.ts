@@ -8,6 +8,8 @@ const ID = 'https://api.example.com/schemas/node';
 function dropped(schema: unknown): unknown {
   const copy = JSON.parse(JSON.stringify(schema)) as JsonSchema;
   dropSchemaNames(copy);
+  // Nothing is left of a keyword, no `undefined` either
+  expect(copy).toStrictEqual(JSON.parse(JSON.stringify(copy)));
   return copy;
 }
 
@@ -102,6 +104,15 @@ describe('dropSchemaNames', () => {
     expect(dropped({ allOf: [{ $dynamicAnchor: 'a' }, { $dynamicAnchor: 'a' }, both] })).toEqual({
       allOf: [{ $dynamicAnchor: 'a' }, {}, both],
     });
+  });
+
+  it('takes a name out below another, and out of a property of any name', () => {
+    const inner = { $id: ID, title: 'inner' };
+    const properties = JSON.parse('{"__proto__":{"$anchor":"a","items":{"$anchor":"b","type":"string"}}}') as object;
+    expect(dropped({ $id: ID, items: { $id: ID, not: { $anchor: 'c', allOf: [inner, { items: inner }] } } })).toEqual({
+      items: { not: { allOf: [{ title: 'inner' }, { items: { title: 'inner' } }] } },
+    });
+    expect(JSON.stringify(dropped({ properties }))).toBe('{"properties":{"__proto__":{"items":{"type":"string"}}}}');
   });
 
   it('reads any depth', () => {

@@ -474,12 +474,14 @@ describe('story: an API described over several files', () => {
         expect(message).toContain('it is read as a local file');
         expect(message).toContain('does not include "file"');
         expect(message).toContain('add "file" to refResolution.allowedProtocols to read it');
-        // the reference, what it was resolved against and to, where it is, and the rule, as data
+        // the reference, what it was resolved against and to, where it is, and the rule, as data. A file is named by
+        // its way from the working directory, so that no folder above that is told
+        const fromHere = (...parts: string[]) => `<working directory>/${relative(process.cwd(), join(TREE, ...parts))}`;
         expect(context).toEqual({
           rule: 'protocol',
           reference: './paths/pets.yaml',
-          base: join(TREE, ROOT_32),
-          resolved: join(TREE, 'paths', 'pets.yaml'),
+          base: fromHere(ROOT_32),
+          resolved: fromHere('paths', 'pets.yaml'),
           path: '/paths/~1pets',
         });
 

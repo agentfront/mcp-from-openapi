@@ -66,7 +66,32 @@ describe('example: http-requests', () => {
     expect(captured.headers.authorization).toBe('Bearer jwt-token');
   });
 
+  it('does not follow a redirect, which would take the credentials to another host', async () => {
+    const other = createLoopbackServer(() => handler);
+    const elsewhere = await other.listen();
+    const redirecting = createLoopbackServer(() => (_req, res) => {
+      res.writeHead(302, { location: `${elsewhere}/search` });
+      res.end();
+    });
+    try {
+      const search = (await loadTools(spec)).get('search')!;
+      const result = await callTool(search, {}, { apiBaseUrl: await redirecting.listen(), auth: { jwt: 'jwt-token' } });
+
+      expect(result).toEqual({ status: 302, body: undefined });
+      expect(redirecting.requests.map((request) => request.headers.authorization)).toEqual(['Bearer jwt-token']);
+      expect(other.requests).toEqual([]);
+    } finally {
+      await Promise.all([other.close(), redirecting.close()]);
+    }
+  });
+
   describe('cookies from the security context', () => {
+    it('sends every value the request builder does, such as a comma in a session', async () => {
+      const profile = (await loadTools(spec)).get('profile')!;
+      await callTool(profile, {}, { apiBaseUrl, auth: { apiKeys: { sid: 'a,b' }, cookies: { theme: 'x,y' } } });
+      expect(loopback.requests.at(-1)!.headers.cookie).toBe('sid=a,b; theme=x,y');
+    });
+
     it('sends a context cookie that no mapper entry names, without touching the query', async () => {
       const search = (await loadTools(spec)).get('search')!;
 
@@ -86,6 +111,20 @@ describe('example: http-requests', () => {
 
       await callTool(profile, {}, { apiBaseUrl, auth: { apiKeys: { sid: 'k1' }, cookies: { sid: 'from-context', session: 's1' } } });
       expect(loopback.requests.at(-1)!.headers.cookie).toBe('sid=from-context; session=s1');
+    });
+
+    it('sends the context cookie, not a value the model gives for a cookie parameter of its name', async () => {
+      const parameters = [
+        { name: 'session', in: 'cookie', schema: { type: 'string' } },
+        { name: 'locale', in: 'cookie', schema: { type: 'string' } },
+      ];
+      const paths = { '/notes': { get: { operationId: 'notes', parameters, responses: { '200': { description: 'OK' } } } } };
+      const notes = (await loadTools({ ...spec, paths })).get('notes')!;
+
+      await callTool(notes, { session: 'mine', locale: 'en' }, { apiBaseUrl, auth: { cookies: { session: 's1' } } });
+      expect(loopback.requests.at(-1)!.headers.cookie).toBe('locale=en; session=s1');
+      await callTool(notes, { session: 'mine' }, { apiBaseUrl });
+      expect(loopback.requests.at(-1)!.headers.cookie).toBe('session=mine');
     });
 
     it('refuses a context cookie that would forge another, and sends nothing', async () => {
