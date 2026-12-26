@@ -475,8 +475,13 @@ describe('story: an API described over several files', () => {
         expect(message).toContain('does not include "file"');
         expect(message).toContain('add "file" to refResolution.allowedProtocols to read it');
         // the reference, what it was resolved against and to, where it is, and the rule, as data. A file is named by
-        // its way from the working directory, so that no folder above that is told
-        const fromHere = (...parts: string[]) => `<working directory>/${relative(process.cwd(), join(TREE, ...parts))}`;
+        // its way from the working directory, so that no folder above that is told; one that shares only the root with
+        // it is named as it is
+        const fromHere = (...parts: string[]) => {
+          const file = join(TREE, ...parts);
+          const sharesFolder = file.split('/')[1] === process.cwd().split('/')[1];
+          return sharesFolder ? `<working directory>/${relative(process.cwd(), file)}` : file;
+        };
         expect(context).toEqual({
           rule: 'protocol',
           reference: './paths/pets.yaml',
