@@ -2,7 +2,7 @@
  * Tests for OpenAPI Overlay 1.0 application and its JSONPath subset
  */
 
-import { applyOverlay } from '../overlay';
+import { MAX_OVERLAY_VALUES, applyOverlay } from '../overlay';
 import type { OverlayDocument } from '../overlay';
 import { OverlayError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
@@ -364,6 +364,78 @@ describe('applyOverlay', () => {
     it('rejects removing or scalar-replacing the document root', () => {
       expect(() => applyOverlay(baseDoc(), overlayWith([{ target: '$', remove: true }]))).toThrow(/document root/);
       expect(() => applyOverlay(baseDoc(), overlayWith([{ target: '$', update: 42 }]))).toThrow(/document root/);
+    });
+
+    it('refuses an update that cannot be copied, once something would receive it', () => {
+      const cyclic: Record<string, unknown> = {};
+      cyclic['self'] = cyclic;
+      let shared: object = {};
+      for (let level = 0; level < 40; level++) shared = { a: shared, b: shared };
+
+      for (const [update, why] of [
+        [cyclic, 'it holds a cycle, a value JSON cannot hold, or nesting too deep'],
+        [shared, 'its shared objects expand to more than 500000 values'],
+      ] as const) {
+        const failing = () => applyOverlay(baseDoc(), overlayWith([{ target: '$.x', update }, { target: '$.info', update }]));
+        expect(failing).toThrow(OverlayError);
+        expect(failing).toThrow(`The update of overlay action #1 cannot be copied to apply the overlay: ${why}`);
+        expect(() => applyOverlay(baseDoc(), overlayWith([{ target: '$.x', update }]))).not.toThrow();
+      }
+      expect(() => applyOverlay({ shared }, overlayWith([]))).toThrow(
+        'The document cannot be copied to apply the overlay: its shared objects expand to more than 5000000 values',
+      );
+    });
+
+    it('takes a dereferenced document, where each use of a component is the same object', async () => {
+      const properties = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`p${i}`, { type: 'string' }]));
+      const content = { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } };
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.0.3',
+        info: { title: 't', version: '1' },
+        paths: Object.fromEntries(
+          Array.from({ length: 1_500 }, (_, i) => [`/${i}`, { get: { responses: { 200: { description: 'ok', content } } } }]),
+        ),
+        components: { schemas: { Order: { type: 'object', properties } } },
+      });
+      await generator.initialize();
+
+      const update = { description: 'Orders' };
+      const patched = applyOverlay(generator.getDocument(), overlayWith([{ target: '$.info', update }]));
+      expect(patched.info).toMatchObject(update);
+      expect(Object.keys(patched.paths ?? {})).toHaveLength(1_500);
+    });
+
+    it('merges an update of any depth JSON can hold', () => {
+      const nested = (levels: number, end: string) =>
+        JSON.parse(`${'{"a":'.repeat(levels)}{"${end}":1}${'}'.repeat(levels)}`) as Record<string, unknown>;
+      let merged: unknown = applyOverlay(nested(3_000, 'b'), overlayWith([{ target: '$', update: nested(3_000, 'c') }]));
+      for (let level = 0; level < 3_000; level++) merged = (merged as { a: unknown }).a;
+      expect(merged).toEqual({ b: 1, c: 1 });
+    });
+
+    it('refuses a few actions that would each double what the one before added', () => {
+      const update = { b: { 'x-a': {} }, c: { 'x-a': {} } };
+      const doubling = (actions: number) =>
+        applyOverlay({ 'x-a': {} }, overlayWith(Array.from({ length: actions }, () => ({ target: '$..x-a', update }))));
+
+      expect(JSON.stringify(doubling(3)).match(/x-a/g)).toHaveLength(15);
+      expect(() => doubling(40)).toThrow(
+        new OverlayError(
+          'The updates of the overlay add more than 2000000 values to the document, up to action #17 with 262143 targets',
+        ),
+      );
+    });
+
+    it('counts the copy of each target, and its text', () => {
+      const paths = Object.fromEntries(Array.from({ length: 1000 }, (_, index) => [`/${index}`, {}]));
+      const withUpdate = (update: unknown) => () => applyOverlay({ paths }, overlayWith([{ target: '$.paths.*', update }]));
+      const perTarget = MAX_OVERLAY_VALUES / 1000;
+
+      // a list of n values is n + 1 of them, and 100 characters of text count as one more
+      const list = (text: string) => [...Array(perTarget - 3).fill(0), text];
+      expect(withUpdate(list('x'.repeat(100)))).not.toThrow();
+      expect(withUpdate(list('x'.repeat(101)))).toThrow(OverlayError);
+      expect(withUpdate([...list(''), 0, 0])).toThrow(OverlayError);
     });
   });
 });

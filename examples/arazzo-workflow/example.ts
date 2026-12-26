@@ -130,7 +130,12 @@ export async function runWorkflow(
       input,
       { baseUrl: apiBaseUrl },
     );
-    const response = await fetch(built.url, { method: built.method, headers: built.headers, body: built.body as never });
+    const response = await fetch(built.url, {
+      method: built.method,
+      headers: built.headers,
+      body: built.body as never,
+      redirect: 'manual', // it may lead to another host
+    });
     const current: StepState = { statusCode: response.status, body: await response.json().catch(() => undefined), outputs: {} };
     for (const [name, ast] of Object.entries(step.outputs ?? {})) {
       current.outputs[name] = evaluate(ast, { inputs, steps, current });

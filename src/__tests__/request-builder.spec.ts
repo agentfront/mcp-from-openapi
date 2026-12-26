@@ -1178,6 +1178,88 @@ function fooTool(mapper: ParameterMapper[]): McpOpenAPITool {
   return makeTool(mapper, { path: '/foo', method: 'get', servers: [{ url: 'https://example.com' }] });
 }
 
+describe('a credential sent as a whole Cookie header', () => {
+  const credential = (key = 'Cookie', scheme = 'login'): ParameterMapper => ({
+    inputKey: scheme,
+    type: 'header',
+    key,
+    security: { scheme, type: 'apiKey', apiKeyIn: 'header' },
+  });
+  const theme: ParameterMapper = { inputKey: 'theme', type: 'cookie', key: 'theme' };
+  const session: ParameterMapper = { inputKey: 'session', type: 'cookie', key: 'session', required: true };
+  const any: ParameterMapper = { inputKey: 'any', type: 'cookie', key: 'any', style: 'cookie', explode: true };
+  const cookies = (mapper: ParameterMapper[], input: Record<string, unknown>) => {
+    const { headers, cookies: record } = buildHttpRequest(fooTool(mapper), input);
+    const sent = Object.entries(headers).filter(([name]) => name.toLowerCase() === 'cookie');
+    return { sent, record };
+  };
+
+  it.each(['Cookie', 'cookie', 'COOKIE'])('stands before the cookie parameters, in one header (%s)', (name) => {
+    const input = { login: 'session=s1; csrf=c1', theme: 'dark' };
+    const both = { sent: [['Cookie', 'session=s1; csrf=c1; theme=dark']], record: { theme: 'dark' } };
+    expect(cookies([credential(name), theme], input)).toEqual(both);
+    expect(cookies([theme, credential(name)], input)).toEqual(both);
+    expect(cookies([credential(name), theme], { login: 'session=s1' })).toEqual({ sent: [[name, 'session=s1']], record: {} });
+    expect(cookies([credential(name), theme], { theme: 'dark' }).sent).toEqual([['Cookie', 'theme=dark']]);
+  });
+
+  it('stands beside a cookie credential and another of its kind', () => {
+    const key: ParameterMapper = { inputKey: 'k', type: 'cookie', key: 'key', security: { scheme: 'k', type: 'apiKey', apiKeyIn: 'cookie' } };
+    expect(cookies([key, credential(), credential('cookie', 'more')], { k: 'v', login: 'a=1', more: 'b=2' }).sent).toEqual([
+      ['Cookie', 'a=1; b=2; key=v'],
+    ]);
+    // both without any other cookie too, in names of the same case and not
+    for (const name of ['Cookie', 'cookie']) {
+      const two = [credential(), credential(name, 'more'), theme];
+      expect(cookies(two, { login: 'a=1', more: 'b=2' })).toEqual({ sent: [['Cookie', 'a=1; b=2']], record: {} });
+      expect(cookies(two, { more: 'b=2' }).sent).toEqual([[name, 'b=2']]);
+    }
+  });
+
+  it('keeps the names of its cookies: a parameter of one is left out, and an input cannot choose one', () => {
+    const input = { login: 'csrf=c1; session=s1', session: 'other' };
+    expect(cookies([credential(), session, theme], { ...input, theme: 'dark' })).toEqual({
+      sent: [['Cookie', 'csrf=c1; session=s1; theme=dark']],
+      record: { theme: 'dark' },
+    });
+    // without the credential the parameter is one like any other
+    expect(cookies([credential(), session], { session: 'other' }).sent).toEqual([['Cookie', 'session=other']]);
+
+    for (const name of ['session', 'SESSION', 'session[a]']) {
+      const error = buildFailure(() => buildHttpRequest(fooTool([credential(), any]), { login: input.login, any: { [name]: 'x' } }));
+      expect(error.code).toBe('RESERVED_NAME');
+      expect(error.message).toContain("reserves for the credential of security scheme 'login'");
+    }
+    expect(cookies([credential(), any], { login: input.login, any: { b: 'x' } }).sent).toEqual([
+      ['Cookie', 'csrf=c1; session=s1; b=x'],
+    ]);
+  });
+
+  // An adapter reads that header again, to refuse a cookie the input must not name
+  it('leaves a header parameter of that name, which is no credential, as it was', () => {
+    const more: ParameterMapper = { inputKey: 'more', type: 'header', key: 'cookie' };
+    const input = { more: 'size=1', theme: 'dark', login: 'session=s1' };
+    expect(cookies([theme, more], input).sent).toEqual([
+      ['cookie', 'size=1'],
+      ['Cookie', 'theme=dark'],
+    ]);
+    expect(cookies([more], input).sent).toEqual([['cookie', 'size=1']]);
+    // beside the credential it is left out, like any parameter sent where a credential is
+    expect(cookies([theme, more, credential()], input).sent).toEqual([['Cookie', 'session=s1; theme=dark']]);
+  });
+
+  it('is only one that is sent: not of another alternative, nor a value that is no text', () => {
+    const alternatives = (mapper: ParameterMapper, index: number): ParameterMapper => ({
+      ...mapper,
+      security: { ...mapper.security!, alternatives: [index] },
+    });
+    const bearer: ParameterMapper = { inputKey: 'token', type: 'header', key: 'Authorization', security: { scheme: 'b', type: 'http', httpScheme: 'bearer' } };
+    const mapper = [alternatives(bearer, 0), alternatives(credential(), 1), session];
+    expect(cookies(mapper, { token: 't', login: 'session=s1', session: 'own' }).sent).toEqual([['Cookie', 'session=own']]);
+    expect(cookies([credential(), theme], { login: 7, theme: 'dark' }).sent).toEqual([['Cookie', 'theme=dark']]);
+  });
+});
+
 describe('style: cookie (OpenAPI 3.2 "Style Values", "Style Examples")', () => {
   // The Style Examples value set: a parameter named `color` with
   //   string -> "blue", array -> ["blue", "black", "brown"], object -> { "R": 100, "G": 200, "B": 150 }
@@ -2569,6 +2651,8 @@ describe('header values hold only what HTTP allows (RFC 9110 field-value)', () =
 describe('lone surrogates are refused by every encoder', () => {
   const message = (location: string, param: string) =>
     `${location} parameter '${param}' contains a lone surrogate (an unpaired UTF-16 code unit), which has no UTF-8 encoding`;
+  /** `text` as a message has it: a lone surrogate as its escape */
+  const shown = (text: string) => JSON.stringify(text).slice(1, -1);
 
   it.each(['a\ud800b', 'a\udc00', '\udc00\ud800', '\ud800'])('in a query value or name (%j), which used to throw a URIError', (lone) => {
     const tool = fooTool([{ inputKey: 'p', type: 'query', key: 'p' }]);
@@ -2577,7 +2661,7 @@ describe('lone surrogates are refused by every encoder', () => {
     expect(value.message).toBe(message('query', 'p'));
     expect(value.context).toEqual({ param: 'p', location: 'query' });
 
-    expect(buildFailure(() => buildHttpRequest(tool, { p: { [lone]: 1 } })).message).toBe(message('query', lone));
+    expect(buildFailure(() => buildHttpRequest(tool, { p: { [lone]: 1 } })).message).toBe(message('query', shown(lone)));
   });
 
   it('in a path value or object key', () => {
@@ -2596,7 +2680,7 @@ describe('lone surrogates are refused by every encoder', () => {
       message('query', 'k'),
     );
     expect(() => buildHttpRequest(whole('application/x-www-form-urlencoded'), { q: { ['k\ud800']: 'v' } })).toThrow(
-      message('query', 'k\ud800'),
+      message('query', shown('k\ud800')),
     );
     const credential: ParameterMapper = { inputKey: 'cred', type: 'query', key: 'api_key', security: { scheme: 'k', type: 'apiKey' } };
     expect(() => buildHttpRequest(whole('application/x-www-form-urlencoded', [credential]), { q: {}, cred: '\ud800' })).toThrow(
@@ -3190,7 +3274,7 @@ describe('form fields follow their Encoding Object', () => {
 
     it('refuses a lone surrogate in a deepObject key', () => {
       expect(() => build([field('m', URLENCODED, { style: 'deepObject' })], { m: { ['k\ud800']: 1 } })).toThrow(
-        "body parameter 'm[k\ud800]' contains a lone surrogate",
+        "body parameter 'm[k\\ud800]' contains a lone surrogate",
       );
     });
   });
@@ -4067,4 +4151,184 @@ describe('names in a mapper written by hand are compared as in a generated one',
       });
     },
   );
+
+  // How qs (Express), Rack (Rails) and PHP read a name with brackets
+  it.each(['api_key[]', 'api_key[x]', '[api_key]', '[api_key][]', '[[api_key]]', ']api_key', 'api_key]', '[API_KEY]'])(
+    'the property %j of an exploded object is the credential `api_key`',
+    (name) => {
+      const tool = fooTool([{ inputKey: 'o', type: 'query', key: 'o', explode: true }, secured('query', 'api_key')]);
+
+      for (const input of [{ o: { [name]: 'mine' } }, { o: { [name]: 'mine' }, cred: 'k' }]) {
+        expect(buildFailure(() => buildHttpRequest(tool, input))).toMatchObject({ code: 'RESERVED_NAME' });
+      }
+    },
+  );
+
+  // How PHP reads a name: a NUL ends it, and a bracket that is not closed is `_`
+  it.each(['api_key\0', 'api_key\0x', 'api[key', 'API[KEY'])('and so is the property %j', (name) => {
+    const tool = fooTool([{ inputKey: 'o', type: 'query', key: 'o', explode: true }, secured('query', 'api_key')]);
+
+    expect(buildFailure(() => buildHttpRequest(tool, { o: { [name]: 'mine' } }))).toMatchObject({ code: 'RESERVED_NAME' });
+  });
+
+  it.each(['filter', 'filter[]', 'filter[owner]', 'filter[owner][]', 'filter[owner][x]', '[filter][owner]', 'filter[owner]]', 'filter[owner]x'])(
+    'the property %j of an exploded object would change the parameter `filter[owner]`',
+    (name) => {
+      const tool = fooTool([
+        { inputKey: 'o', type: 'query', key: 'o', explode: true },
+        { inputKey: 'owner', type: 'query', key: 'filter[owner]' },
+      ]);
+
+      expect(buildFailure(() => buildHttpRequest(tool, { owner: 'me', o: { [name]: 'mine' } }))).toMatchObject({
+        code: 'RESERVED_NAME',
+        message: `The input of query parameter 'o' (input key 'o') names the query parameter '${name}', which this tool reserves for the query parameter 'filter[owner]' (input key 'owner')`,
+      });
+    },
+  );
+
+  it('while other names below the same one are free', () => {
+    const tool = fooTool([
+      { inputKey: 'filter', type: 'query', key: 'filter', style: 'deepObject', explode: true },
+      { inputKey: 'owner', type: 'query', key: 'filter[owner]' },
+      { inputKey: 'size', type: 'query', key: 'page[size]' },
+    ]);
+
+    expect(buildHttpRequest(tool, { filter: { status: 'open', owned: 1 }, owner: 'me', size: 5 }).query).toEqual({
+      'filter[status]': ['open'],
+      'filter[owned]': ['1'],
+      'filter[owner]': ['me'],
+      'page[size]': ['5'],
+    });
+    expect(buildFailure(() => buildHttpRequest(tool, { filter: { owner: 'mine' } }))).toMatchObject({ code: 'RESERVED_NAME' });
+  });
+
+  it('a name in the query of the path or of the base URL is found by its parts too', () => {
+    const tool = makeTool([{ inputKey: 'o', type: 'query', key: 'o', explode: true }], {
+      path: '/foo?item_id=5&filter[owner]=me',
+      method: 'get',
+    });
+    const options = { baseUrl: 'https://example.com/proxy?target[url]=x' };
+
+    for (const [name, place] of [
+      ['item[id', 'the path of this tool'],
+      ['filter', 'the path of this tool'],
+      ['target', 'the base URL'],
+    ]) {
+      expect(buildFailure(() => buildHttpRequest(tool, { o: { [name]: 'mine' } }, options))).toMatchObject({
+        code: 'RESERVED_NAME',
+        message: `The input of query parameter 'o' (input key 'o') names the query parameter '${name}', which ${place} has a value for`,
+      });
+    }
+  });
+
+  it.each(['[', ']', '[]', '[x]', 'x[api_key]', 'my_api_key'])('while %j is another name', (name) => {
+    const tool = fooTool([{ inputKey: 'o', type: 'query', key: 'o', explode: true }, secured('query', 'api_key')]);
+
+    expect(buildHttpRequest(tool, { o: { [name]: 'mine' }, cred: 'k' }).query).toEqual({ [name]: ['mine'], api_key: ['k'] });
+  });
+});
+
+describe('an object where the tool asks for none', () => {
+  const names = { _method: 'DELETE', admin: 'true' };
+  const toolWith = (mapper: Partial<ParameterMapper>, schema?: unknown) =>
+    ({
+      name: 'foo',
+      description: 'foo',
+      inputSchema: { type: 'object', ...(schema !== undefined && { properties: { p: schema } }) },
+      mapper: [{ inputKey: 'p', type: 'query', key: 'p', ...mapper }],
+      metadata: { path: mapper.type === 'path' ? '/foo/{p}' : '/foo', method: 'get', servers: [{ url: 'https://example.com' }] },
+    }) as unknown as McpOpenAPITool;
+
+  it.each([
+    ['query', { type: 'query' }, 'string'],
+    ['query', { type: 'query', explode: false }, 'integer'],
+    ['cookie', { type: 'cookie' }, 'string'],
+    ['cookie', { type: 'cookie', style: 'cookie' }, ['string', 'null']],
+    ['header', { type: 'header' }, 'boolean'],
+    ['path', { type: 'path', style: 'matrix', explode: true }, 'array'],
+  ] as const)('makes no names of its own in the %s: %j with type %j', (location, mapper, type) => {
+    const tool = toolWith(mapper, { type });
+
+    expect(buildFailure(() => buildHttpRequest(tool, { p: names }))).toMatchObject({
+      code: 'UNSUPPORTED_VALUE',
+      message: `${location} parameter 'p' (input key 'p') takes no object; received an object`,
+      context: { param: 'p', inputKey: 'p', location },
+    });
+  });
+
+  // Pydantic and FastAPI write an optional text as the first one
+  it.each([
+    { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    { oneOf: [{ type: 'integer' }, { enum: ['all', 'none'] }] },
+    { allOf: [{ description: 'a text' }, { anyOf: [{ const: 'a' }, { type: ['string', 'null'] }] }] },
+    { enum: ['asc', 'desc', null] },
+    { const: 5 },
+    { anyOf: [false, { type: 'array', items: { type: 'object' } }] },
+    false,
+  ])('is refused where the input schema %j rules it out', (schema) => {
+    expect(buildFailure(() => buildHttpRequest(toolWith({}, schema), { p: names }))).toMatchObject({
+      code: 'UNSUPPORTED_VALUE',
+      message: "query parameter 'p' (input key 'p') takes no object; received an object",
+    });
+  });
+
+  it.each([
+    { type: 'object' },
+    { type: ['object', 'null'] },
+    { anyOf: [{ type: 'object' }] },
+    { anyOf: [{ type: 'string' }, { type: 'object' }] },
+    { oneOf: [{ type: 'string' }, { description: 'anything' }] },
+    { allOf: [{ properties: {} }] },
+    { enum: ['all', { _method: 'DELETE', admin: 'true' }] },
+    { const: { _method: 'DELETE', admin: 'true' } },
+    { enum: [], anyOf: [], oneOf: 'x' },
+    {},
+    true,
+    undefined,
+  ])(
+    'is sent where the input schema %j does not rule it out',
+    (schema) => {
+      expect(buildHttpRequest(toolWith({}, schema), { p: names }).query).toEqual({ _method: ['DELETE'], admin: ['true'] });
+    },
+  );
+
+  // GitLab's description has `type: integer, default: {}`, and a host may fill in the defaults
+  it('is left out when it is empty, as it makes no names', () => {
+    const tool = toolWith({}, { type: 'integer', default: {} });
+    expect(buildHttpRequest(tool, { p: {} }).url).toBe('https://example.com/foo');
+  });
+
+  it.each(['application/x-www-form-urlencoded', 'multipart/form-data'])(
+    'makes no fields of its own in a body of %s, whose Encoding Objects write an object as fields',
+    (contentType) => {
+      for (const encoding of [{ style: 'form', explode: true }, { style: 'deepObject', explode: true }, { allowReserved: true }]) {
+        const field = { type: 'body' as const, serialization: { contentType, encoding: { p: encoding } } };
+
+        expect(buildFailure(() => buildHttpRequest(toolWith(field, { type: 'array' }), { p: names }))).toMatchObject({
+          code: 'UNSUPPORTED_VALUE',
+          message: "body parameter 'p' (input key 'p') takes no object; received an object",
+          context: { param: 'p', inputKey: 'p', location: 'body' },
+        });
+        expect(() => buildHttpRequest(toolWith(field, { type: 'object' }), { p: names })).not.toThrow();
+        expect(() => buildHttpRequest(toolWith(field, { type: 'array' }), { p: ['a', 'b'] })).not.toThrow();
+      }
+      // Without one it is the JSON text of one field, or a value of a JSON body
+      for (const type of [contentType, 'application/json']) {
+        const field = { type: 'body' as const, serialization: { contentType: type } };
+        expect(() => buildHttpRequest(toolWith(field, { type: 'string' }), { p: names })).not.toThrow();
+      }
+    },
+  );
+
+  it('is sent as the text of its media type, which holds no names', () => {
+    const tool = toolWith({ serialization: { contentType: 'application/json' } }, { type: 'string' });
+
+    expect(buildHttpRequest(tool, { p: names }).query).toEqual({ p: [JSON.stringify(names)] });
+  });
+
+  it('is sent for a tool without schemas, and a list is no object', () => {
+    const { inputSchema: _none, ...tool } = toolWith({});
+    expect(buildHttpRequest(tool as McpOpenAPITool, { p: names }).query).toEqual({ _method: ['DELETE'], admin: ['true'] });
+    expect(buildHttpRequest(toolWith({}, { type: 'string' }), { p: ['a', 'b'] }).query).toEqual({ p: ['a', 'b'] });
+  });
 });

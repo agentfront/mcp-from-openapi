@@ -88,7 +88,8 @@ export interface BuiltHttpRequest {
    * Cookie parameters, one value per cookie name (also folded into the
    * `Cookie` header). An exploded array with `style: cookie` sends its name
    * once per item: the `Cookie` header carries every pair and this record
-   * the first value, so the `Cookie` header is the authoritative form.
+   * the first value, so the `Cookie` header is the authoritative form. A
+   * credential sent as a whole `Cookie` header is in that header only.
    */
   cookies: Record<string, string>;
 
@@ -1473,7 +1474,7 @@ interface ReservedNames {
 function checkMapper(mapper: unknown): {
   wholeQuery: ParameterMapper | undefined;
   reserved: ReservedNames;
-  credentialNames: ReadonlySet<string>;
+  credentialNames: Set<string>;
 } {
   if (!Array.isArray(mapper)) {
     throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
@@ -1547,9 +1548,55 @@ function wireName({ type, key }: ParameterMapper): string {
   return `${type}:${type === 'header' ? key.toLowerCase() : key}`;
 }
 
-/** A name as a server reads it that makes `_` of a space and a dot */
-function nameAsRead(name: string): string {
-  return name.trim().replace(/[ .]/g, '_');
+/**
+ * The parts common servers read in a name, one list for each way to read it: `filter[owner]` is `filter` and `owner`, and
+ * `api_key[]`, `[api_key]` and `api_key]` are `api_key`. A space and a dot are `_`, a NUL ends the name, and a bracket
+ * that is not closed is `_` too (`item[id` is `item_id` to PHP, and `item` and `id` to others).
+ */
+function readName(name: string): string[][] {
+  const text = name.split('\0', 1)[0];
+  const open = text.indexOf('[');
+  const isClosed = open === -1 || text.includes(']', open);
+  return (isClosed ? [text] : [text, `${text.slice(0, open)}_${text.slice(open + 1)}`]).map((reading) =>
+    reading
+      .split(/[[\]]+/)
+      .map((part) => part.trim().replace(/[ .]/g, '_'))
+      .filter((part) => part !== ''),
+  );
+}
+
+/** Names that are taken, by their parts ({@link readName}): what holds the name up to here, or else one that goes on */
+interface TakenNames<T> {
+  holder?: T;
+  within?: T;
+  next: Map<string, TakenNames<T>>;
+}
+
+/** Add a name `holder` has; the first holder of a name keeps it */
+function takeName<T>(taken: TakenNames<T>, name: string, holder: T): void {
+  for (const parts of readName(name)) {
+    let node = taken;
+    for (const part of parts) {
+      node.within ??= holder;
+      let next = node.next.get(part);
+      if (next === undefined) node.next.set(part, (next = { next: new Map() }));
+      node = next;
+    }
+    if (node !== taken) node.holder ??= holder;
+  }
+}
+
+/** What holds a name, a name it is a part of (`filter` of `filter[owner]`), or one that is a part of it (`filter[owner][x]`) */
+function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
+  for (const parts of readName(name)) {
+    let node: TakenNames<T> | undefined = parts.length > 0 ? taken : undefined;
+    for (const part of parts) {
+      node = node?.next.get(part);
+      if (node?.holder !== undefined) break;
+    }
+    if (node !== undefined) return node.holder ?? node.within;
+  }
+  return undefined;
 }
 
 /**
@@ -1568,11 +1615,12 @@ function nameAsRead(name: string): string {
  *
  * Names are compared unencoded; percent-encoding and form-encoding are both
  * one-to-one, so names that differ here differ on the wire too. They are
- * compared as common servers read them: a space and a dot are `_`
- * ({@link nameAsRead}), a name whose part before its first `[` is reserved is
- * refused (`api_key[]` and `api_key[x]` are read as `api_key`), and so is a
- * credential's name in another case (`API_KEY`; some servers read names in any
- * case, and a credential is the one to protect).
+ * compared by the parts common servers read in them ({@link readName}): a name
+ * that is a reserved one, a part of it or more than it is refused
+ * (`api_key[]`, `api_key[x]` and `[api_key]` beside `api_key`, `filter` and
+ * `filter[owner][x]` beside `filter[owner]`), and so is a credential's name in
+ * another case (`API_KEY`; some servers read names in any case, and a
+ * credential is the one to protect).
  *
  * `fixed` holds the names nobody gives a value for in the call, and where they
  * are from: those of the query the document wrote behind the path, which say
@@ -1586,24 +1634,19 @@ function nameAsRead(name: string): string {
 function nameClaimer(
   owner: ParameterMapper,
   reserved: Map<string, ParameterMapper[]>,
-  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: ReadonlyMap<string, string> } = {},
+  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: TakenNames<string> } = {},
 ): (name: string) => void {
   const kind = owner.type === 'cookie' ? 'cookie' : owner.type === 'body' ? 'form field' : 'query parameter';
   const source = `The input of ${owner.type} parameter '${owner.key}' (input key '${owner.inputKey}')`;
-  const holders = new Map<string, ParameterMapper>();
-  const credentialsInAnyCase = new Map<string, ParameterMapper>();
+  const holders: TakenNames<ParameterMapper> = { next: new Map() };
+  const credentialsInAnyCase: TakenNames<ParameterMapper> = { next: new Map() };
   for (const holder of [...reserved.values()].flat()) {
     if (holder === owner) continue;
-    const name = nameAsRead(holder.key);
-    if (!holders.has(name)) holders.set(name, holder);
-    if (holder.security) credentialsInAnyCase.set(name.toLowerCase(), holder);
+    takeName(holders, holder.key, holder);
+    if (holder.security) takeName(credentialsInAnyCase, holder.key.toLowerCase(), holder);
   }
   return (name) => {
-    const bracket = name.indexOf('[');
-    const readings = (bracket > 0 ? [name, name.slice(0, bracket)] : [name]).map(nameAsRead);
-    const holder =
-      readings.map((reading) => holders.get(reading)).find((found) => found !== undefined) ??
-      readings.map((reading) => credentialsInAnyCase.get(reading.toLowerCase())).find((found) => found !== undefined);
+    const holder = holderOfName(holders, name) ?? holderOfName(credentialsInAnyCase, name.toLowerCase());
     if (holder !== undefined) {
       throw new RequestBuildError(
         `${source} names the ${kind} '${name}', which this tool reserves for ${
@@ -1615,7 +1658,7 @@ function nameClaimer(
         'RESERVED_NAME',
       );
     }
-    const place = readings.map((reading) => fixed?.get(reading)).find((found) => found !== undefined);
+    const place = fixed && holderOfName(fixed, name);
     if (place !== undefined) {
       throw new RequestBuildError(
         `${source} names the ${kind} '${name}', which ${place} has a value for`,
@@ -1634,6 +1677,37 @@ function nameClaimer(
     }
     claimed.set(name, owner);
   };
+}
+
+/**
+ * Whether a schema says that no object is a value: by its `type`, `const` or `enum`, by one of `allOf`, or by all of
+ * `anyOf` or `oneOf` (`anyOf: [{ type: 'string' }, { type: 'null' }]`). One without any of them says nothing about it.
+ */
+function refusesObjects(schema: unknown): boolean {
+  if (!isPlainObject(schema)) return schema === false;
+  const { type } = schema;
+  if (Array.isArray(type) ? !type.includes('object') : typeof type === 'string' && type !== 'object') return true;
+  if (Object.hasOwn(schema, 'const') && !isPlainObject(schema['const'])) return true;
+  const members = (keyword: string): unknown[] => (Array.isArray(schema[keyword]) ? schema[keyword] : []);
+  if (members('enum').length > 0 && !members('enum').some(isPlainObject)) return true;
+  if (members('allOf').some(refusesObjects)) return true;
+  return ['anyOf', 'oneOf'].some((keyword) => members(keyword).length > 0 && members(keyword).every(refusesObjects));
+}
+
+/**
+ * Refuses an object for an input whose schema rules one out. It would become names of its own (`{ "_method": "DELETE" }`
+ * is `_method=DELETE`), which are the caller's to choose only where the document asks for an object. An empty one makes
+ * no names: a host that fills in defaults gives one where a description says `type: integer, default: {}` (GitLab's).
+ */
+function assertTakesObject(tool: McpOpenAPITool, mapper: ParameterMapper, value: unknown): void {
+  const inputs: unknown = tool.inputSchema?.properties;
+  if (!isPlainObject(value) || Object.keys(value).length === 0) return;
+  if (!isPlainObject(inputs) || !refusesObjects(ownValue(inputs, mapper.inputKey))) return;
+  throw new RequestBuildError(
+    `${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') takes no object; received ${describeValue(value)}`,
+    { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+    'UNSUPPORTED_VALUE',
+  );
 }
 
 /** A body entry's media type, `application/json` when it names none; one that is not text is refused */
@@ -1843,15 +1917,28 @@ export function buildHttpRequest(
   }
   const values: object | undefined = input ?? undefined;
   const unchosen = unchosenCredentials(tool.mapper, values);
+  // Credentials sent as a whole `Cookie` header. The cookies in one are its names, as that of a cookie credential is
+  const cookieHeaders: Array<{ key: string; text: string }> = [];
+  for (const mapper of tool.mapper) {
+    if (!mapper.security || wireName(mapper) !== 'header:cookie' || unchosen.has(mapper)) continue;
+    const text = readInput(values, mapper.inputKey);
+    if (typeof text !== 'string') continue;
+    cookieHeaders.push({ key: mapper.key, text });
+    for (const pair of text.split(';')) {
+      const key = pair.split('=', 1)[0].trim();
+      credentialNames.add(wireName({ ...mapper, type: 'cookie', key }));
+      reserved.cookie.set(key, [...(reserved.cookie.get(key) ?? []), { ...mapper, key }]);
+    }
+  }
 
   const allowPathSlashes = options.allowPathSlashes === true;
   let path = template.path;
   let outline = template.path;
   // The query the document wrote behind the path, sent as it stands there
   let fixedQuery = template.query;
-  const fixed = new Map<string, string>();
-  for (const [name] of readPairs(queryOf(base))) fixed.set(nameAsRead(name), 'the base URL');
-  for (const [name] of readPairs(fixedQuery)) fixed.set(nameAsRead(name), 'the path of this tool');
+  const fixed: TakenNames<string> = { next: new Map() };
+  for (const [name] of readPairs(fixedQuery)) takeName(fixed, name, 'the path of this tool');
+  for (const [name] of readPairs(queryOf(base))) takeName(fixed, name, 'the base URL');
   const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
   // pairs are in queryPairs) or any other (its percent-encoded text)
@@ -1928,6 +2015,8 @@ export function buildHttpRequest(
       }
       continue;
     }
+
+    if (mapper.type !== 'body' && parameterMediaType(mapper) === undefined) assertTakesObject(tool, mapper, value);
 
     // every location in MAPPER_LOCATIONS has a case: none is dropped here
     switch (mapper.type) {
@@ -2090,6 +2179,7 @@ export function buildHttpRequest(
       // the field's own name, or a whole body (no other field to collide with)
       if (name === field || bodyObject === undefined) return;
       const owner = bodyFields.get(field)!;
+      assertTakesObject(tool, owner, bodyObject[field]);
       let claim = fieldClaimers.get(owner);
       if (claim === undefined) fieldClaimers.set(owner, (claim = nameClaimer(owner, reserved.body)));
       claim(name);
@@ -2143,7 +2233,7 @@ export function buildHttpRequest(
   // header always matches the `cookies` record
   const cookieNames = Object.keys(cookieValues);
   const cookies = createRecord<string>();
-  if (cookieNames.length > 0) {
+  if (cookieNames.length > 0 || cookieHeaders.length > 1) {
     const cookiePairs: string[] = [];
     for (const name of cookieNames) {
       for (const cookieValue of cookieValues[name]) {
@@ -2152,7 +2242,9 @@ export function buildHttpRequest(
       }
       cookies[name] = cookieValues[name][0];
     }
-    headers['Cookie'] = cookiePairs.join('; ');
+    // A header parameter of that name, which is no credential, stays where it is
+    for (const { key } of cookieHeaders) delete headers[key];
+    headers['Cookie'] = [...cookieHeaders.map(({ text }) => text), ...cookiePairs].join('; ');
   }
 
   // Serialize the body per content type. Resolve any existing content-type

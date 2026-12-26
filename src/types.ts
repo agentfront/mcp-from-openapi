@@ -254,12 +254,14 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
  * always a fresh object.
  */
 export function toJsonSchema(schema: object | boolean, options: SchemaConversionOptions = {}): JsonSchema {
+  const { sharedBudget } = options;
+  const remembered = sharedBudget && sharedMemory.get(sharedBudget);
   const state: ConversionState = {
     root: schema,
     maxDepth: normalizeConversionLimit(options.maxDepth, 0),
     maxNodes: normalizeConversionLimit(options.maxNodes, 1),
     nodes: 0,
-    sharedBudget: options.sharedBudget,
+    sharedBudget,
     stack: new Map(),
     cache: new Map(),
     cyclic: undefined,
@@ -267,11 +269,22 @@ export function toJsonSchema(schema: object | boolean, options: SchemaConversion
     lowWater: Infinity,
     loosened: new WeakSet(),
     mistaken: undefined,
-    readings: (options.sharedBudget && sharedReadings.get(options.sharedBudget)) ?? new WeakMap(),
+    readings: remembered?.readings ?? new WeakMap(),
   };
-  // Any object converts (a Schema or Reference Object of any version, or a
-  // schema-shaped object the caller built); a boolean becomes its object form
-  return convertSchema(schema as SchemaObject | ReferenceObject, 0, state);
+  const limits = `${state.maxDepth} ${state.maxNodes}`;
+  if (remembered?.tooLarge.get(schema as object)?.has(limits)) throw conversionOverBudget(state.maxNodes);
+  try {
+    // Any object converts (a Schema or Reference Object of any version, or a
+    // schema-shaped object the caller built); a boolean becomes its object form
+    return convertSchema(schema as SchemaObject | ReferenceObject, 0, state);
+  } catch (error: unknown) {
+    if (remembered && isSpecObject(schema) && state.nodes > state.maxNodes) {
+      const known = remembered.tooLarge.get(schema);
+      if (known) known.add(limits);
+      else remembered.tooLarge.set(schema, new Set([limits]));
+    }
+    throw error;
+  }
 }
 
 /**
@@ -332,21 +345,35 @@ interface ConversionState {
   readonly readings: KeywordReadings;
 }
 
-/** What `readKeywords` gave for each schema read so far. Internal */
-export type KeywordReadings = WeakMap<object, ReturnType<typeof readKeywords>>;
+/** What `readKeywords` gave for each schema read so far */
+type KeywordReadings = WeakMap<object, ReturnType<typeof readKeywords>>;
 
-const sharedReadings = new WeakMap<object, KeywordReadings>();
+/** What the conversions of one document know of its schemas. Internal */
+export interface ConversionMemory {
+  /**
+   * `readKeywords` looks at every name of a `required` and compiles every
+   * pattern, which no budget counts, and many tools can share one schema
+   */
+  readonly readings: KeywordReadings;
+  /**
+   * The `maxDepth` and `maxNodes` at which converting a schema on its own took
+   * too many nodes: it fails at once for the next tool that has it. Exactly
+   * those, as a greater depth can take fewer nodes: a result that was cut is
+   * not reused further up
+   */
+  readonly tooLarge: WeakMap<object, Set<string>>;
+}
+
+const sharedMemory = new WeakMap<object, ConversionMemory>();
 
 /**
- * Makes the conversions with this `sharedBudget` keep what they read of a
- * schema's keywords in `readings`, and take it from there. `readKeywords`
- * looks at every name of a `required` and compiles every pattern, which no
- * budget counts, and many tools can share one schema. Only for a document
- * that does not change while `readings` is in use: the generator's. Any other
- * conversion remembers for itself alone. Internal.
+ * Makes the conversions with this `sharedBudget` keep what they learn of a
+ * schema in `memory`, and take it from there. Only for a document that does
+ * not change while `memory` is in use: the generator's. Any other conversion
+ * remembers for itself alone. Internal.
  */
-export function shareReadings(sharedBudget: object, readings: KeywordReadings): void {
-  sharedReadings.set(sharedBudget, readings);
+export function shareMemory(sharedBudget: object, memory: ConversionMemory): void {
+  sharedMemory.set(sharedBudget, memory);
 }
 
 interface CachedConversion {
@@ -507,13 +534,16 @@ function charge(state: ConversionState, cost: number): void {
   const shared = state.sharedBudget;
   const sharedExceeded = shared !== undefined && (shared.nodes += cost) > shared.maxNodes;
   if ((state.nodes += cost) > state.maxNodes || sharedExceeded) {
-    const maxNodes = sharedExceeded ? shared.maxNodes : state.maxNodes;
-    throw new SchemaError(
-      `Schema conversion exceeded the node budget of ${maxNodes} (maxSchemaNodes): shared or recursive ` +
-        `$refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
-      { maxNodes },
-    );
+    throw conversionOverBudget(sharedExceeded ? shared.maxNodes : state.maxNodes);
   }
+}
+
+function conversionOverBudget(maxNodes: number): SchemaError {
+  return new SchemaError(
+    `Schema conversion exceeded the node budget of ${maxNodes} (maxSchemaNodes): shared or recursive ` +
+      `$refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
+    { maxNodes },
+  );
 }
 
 /**
@@ -1865,7 +1895,8 @@ export interface GenerateOptions {
   includePaths?: string[];
 
   /**
-   * Exclude paths matching any of these globs
+   * Exclude paths matching any of these globs, also without the query and the
+   * fragment of a path key: `/admin` leaves out `/admin?all=1` and `/admin#x`
    */
   excludePaths?: string[];
 
@@ -1951,7 +1982,8 @@ export interface GenerateOptions {
   /**
    * The most schema nodes all generated tools may hold together (input, output and stream item schemas).
    * Past it generation stops with a `SchemaError`. Unlimited by default; `SECURE_MAX_TOTAL_SCHEMA_NODES`
-   * for a generator loaded with `secureDefaults: true`.
+   * for a generator loaded with `secureDefaults: true`. A limit also bounds what making the schemas takes,
+   * and the text the tools hold (see `docs/configuration.md`).
    */
   maxTotalSchemaNodes?: number;
 

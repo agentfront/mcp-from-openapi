@@ -129,6 +129,8 @@ export async function callTool(
     // A multipart body has no content-type here: fetch adds it, with the boundary
     headers: built.headers,
     body: built.body as never,
+    // Not followed: `fetch` would take a credential such as X-API-Key along to wherever the redirect leads
+    redirect: 'manual',
   });
   return { status: response.status, body: await response.text() };
 }

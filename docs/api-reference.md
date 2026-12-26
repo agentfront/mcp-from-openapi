@@ -350,7 +350,7 @@ analyzeToolSet(tools: McpOpenAPITool[], options?: AnalyzeToolSetOptions): ToolSe
 
 ### applyOverlay
 
-Apply an OpenAPI Overlay 1.0 document (deep-merge/append/replace updates, removals, JSONPath subset with filters and recursive descent). Also available at load time via `LoadOptions.overlays`. Throws `OverlayError` on malformed overlays or unsupported syntax. An action whose target matches nothing changes nothing and is not an error; only the generator reports it (`OVERLAY_TARGET_UNMATCHED` in `getDiagnostics()`, for `LoadOptions.overlays`). See [Curation](./curation.md).
+Apply an OpenAPI Overlay 1.0 document (deep-merge/append/replace updates, removals, JSONPath subset with filters and recursive descent). Also available at load time via `LoadOptions.overlays`. Throws `OverlayError` on malformed overlays, unsupported syntax, updates that add more than 2,000,000 values together, or a document or update that cannot be copied as JSON ([limits](./curation.md#overlays)). An action whose target matches nothing changes nothing and is not an error; only the generator reports it (`OVERLAY_TARGET_UNMATCHED` in `getDiagnostics()`, for `LoadOptions.overlays`). See [Curation](./curation.md).
 
 ```typescript
 applyOverlay<T extends object>(document: T, overlay: OverlayDocument): T
@@ -1037,6 +1037,7 @@ interface GenerateOptions {
   includeAllResponses?: boolean; // default: true
   maxSchemaDepth?: number; // default: 10 (deeper structures truncated)
   maxSchemaNodes?: number; // default: 25000 (per schema; over it a schema is cut shallower; Infinity disables)
+  maxTotalSchemaNodes?: number; // default: unlimited, 10000000 with secureDefaults (all tools together; past it generation stops)
   includeExamples?: boolean; // default: false (parameter/media-type examples)
   includeSecurityInInput?: boolean | string[]; // default: false; array = per-scheme selection
   target?: ClientTarget; // per-client schema dialect transforms

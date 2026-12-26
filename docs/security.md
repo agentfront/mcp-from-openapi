@@ -36,6 +36,7 @@ const resolved = await resolver.resolve(tools[0].mapper, context);
 const response = await fetch(url, {
   headers: { ...resolved.headers },
   // resolved.query, resolved.cookies also available
+  redirect: 'manual', // it can lead to another host, which must not get the credentials
 });
 ```
 

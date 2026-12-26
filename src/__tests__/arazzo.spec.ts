@@ -3,6 +3,7 @@ import { fromArazzo } from '../arazzo';
 import { collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression } from '../arazzo-expressions';
 import { ArazzoError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
+import { RunBudget } from '../run-budget';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -247,6 +248,17 @@ describe('collectPayloadExpressions', () => {
     };
     const found = collectPayloadExpressions(payload);
     expect(found.map((f) => f.pointer)).toEqual(['/a~1b', '/c~0d/deep', '/list/1']);
+  });
+
+  it('reads a payload of any depth, in the order it is written, and one that holds itself', () => {
+    let nested: unknown = ['$inputs.a', { b: '$inputs.b' }, '$inputs.c'];
+    for (let level = 0; level < 20_000; level++) nested = [nested];
+    const found = collectPayloadExpressions(nested).map((f) => f.pointer.replace(/^(\/0){20000}/, ''));
+    expect(found).toEqual(['/0', '/1/b', '/2']);
+
+    const loop: unknown[] = ['$inputs.a'];
+    loop.push(loop);
+    expect(collectPayloadExpressions(loop)).toHaveLength(1);
   });
 
   it('treats a whole-string payload as pointer ""', () => {
@@ -498,6 +510,133 @@ describe('fromArazzo schema node budget', () => {
     });
 
     expect(findings).toEqual([['OVERLAY_TARGET_UNMATCHED', 'orders']]);
+  });
+});
+
+describe('fromArazzo limits what all tools of a document hold together', () => {
+  /** One operation for each workflow, all with the same 200-property response */
+  const wideSource = (count: number): any => ({
+    openapi: '3.0.3',
+    info: { title: 'Wide', version: '1' },
+    paths: Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `/r${i}`,
+        {
+          get: {
+            operationId: `op${i}`,
+            responses: { 200: { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/Wide' } } } } },
+          },
+        },
+      ]),
+    ),
+    components: {
+      schemas: {
+        Wide: { type: 'object', properties: Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`p${i}`, { type: 'string' }])) },
+      },
+    },
+  });
+  const workflows = (count: number, overrides: any = {}) =>
+    Array.from({ length: count }, (_, i) => ({ workflowId: `w${i}`, steps: [{ stepId: 's', operationId: `op${i}` }], ...overrides }));
+
+  it('the schemas of the steps count, each operation once', async () => {
+    const run = (count: number, maxTotalSchemaNodes?: number) =>
+      fromArazzo(arazzoWith(workflows(count)), {
+        sources: { pets: wideSource(count) },
+        generateOptions: { maxTotalSchemaNodes },
+      });
+    // Each response takes about 400 nodes
+    await expect(run(10, 5000)).resolves.toHaveLength(10);
+    await expect(run(20)).resolves.toHaveLength(20);
+    await expectArazzoError(
+      run(20, 5000),
+      /^Failed to resolve GET \/r12 from source "pets": The generated tools hold more than 5000 schema nodes \(maxTotalSchemaNodes\)/,
+      '/workflows/12/steps/0',
+    );
+
+    const same = workflows(20).map((workflow) => ({ ...workflow, steps: [{ stepId: 's', operationId: 'op0' }] }));
+    await expect(
+      fromArazzo(arazzoWith(same), { sources: { pets: wideSource(1) }, generateOptions: { maxTotalSchemaNodes: 5000 } }),
+    ).resolves.toHaveLength(20);
+  });
+
+  it('and so do the inputs of the workflows, as the tool and as `metadata.workflow` have them', async () => {
+    const inputs = { $ref: '#/components/inputs/Wide' };
+    const same = workflows(5, { steps: [{ stepId: 's', operationId: 'op0' }], inputs });
+    const document = arazzoWith(same, { components: { inputs: { Wide: wideSource(0).components.schemas.Wide } } });
+    const run = (maxTotalSchemaNodes: number) =>
+      fromArazzo(document, { sources: { pets: wideSource(1) }, generateOptions: { maxTotalSchemaNodes } });
+    // About 400 for the operation, then 800 for each workflow
+    await expect(run(5000)).resolves.toHaveLength(5);
+    await expectArazzoError(run(3000), /^Failed to build workflow "w3": The generated tools hold more than 3000/, '/workflows/3');
+  });
+
+  it('has the limit of secureDefaults when a source was loaded with it', async () => {
+    const limits: number[] = [];
+    const keep = jest.spyOn(RunBudget.prototype, 'keep').mockImplementation(function (this: RunBudget) {
+      limits.push(this['maxNodes']);
+    });
+    try {
+      const document = arazzoWith([simpleWorkflow()]);
+      const [pets, strictPets] = await Promise.all([
+        OpenAPIToolGenerator.fromJSON(petstoreDoc()),
+        OpenAPIToolGenerator.fromJSON(petstoreDoc(), { secureDefaults: true }),
+      ]);
+      await fromArazzo(document, { sources: { pets } });
+      await fromArazzo(document, { sources: { pets: strictPets, orders: ordersDoc() } });
+      await fromArazzo(document, { sources: { pets: strictPets }, generateOptions: { maxTotalSchemaNodes: 7 } });
+    } finally {
+      keep.mockRestore();
+    }
+    // The tool of the step, then the one of the workflow
+    expect(limits).toEqual([Infinity, Infinity, 10_000_000, 10_000_000, 7, 7]);
+  });
+
+  it('refuses text that would be written again for a declaration or a client target', async () => {
+    const strict = await OpenAPIToolGenerator.fromJSON(petstoreDoc(), { secureDefaults: true });
+    const held: unknown[][] = [];
+    const hold = jest.spyOn(RunBudget.prototype, 'hold').mockImplementation((...parts) => void held.push(parts));
+    try {
+      const [tool] = await fromArazzo(arazzoWith([simpleWorkflow()]), {
+        sources: { pets: strict },
+        generateOptions: { emitTypeSignatures: true, target: 'claude' },
+      });
+      // Of the workflow: the input and output schema for the target, then all it holds for the declaration
+      expect(held.slice(-3)).toEqual([
+        [tool.inputSchema],
+        [tool.outputSchema],
+        [tool.inputSchema, tool.outputSchema, tool.metadata.workflow!.inputSchema],
+      ]);
+    } finally {
+      hold.mockRestore();
+    }
+  });
+
+  describe('and what they reuse from `components`, which each use copies', () => {
+    const using = (count: number, step: any) =>
+      Array.from({ length: count }, (_, i) => ({ workflowId: `w${i}`, steps: [{ stepId: 's', operationId: 'getPet', ...step }] }));
+    const message =
+      /^The parameters and actions reused from "components" hold more than 500000 values, counted for each use \(100 characters of text as one value\)$/;
+    const petId = { reference: '$components.parameters.petId' };
+
+    it.each([
+      ['values', Array.from({ length: 5000 }, () => 0)],
+      ['text', 'x'.repeat(500_000)],
+    ])('%s', async (_, value) => {
+      const components = { parameters: { petId: { name: 'petId', in: 'path', value } } };
+      const run = (count: number) =>
+        fromArazzo(arazzoWith(using(count, { parameters: [petId] }), { components }), { sources: sources() });
+      await expect(run(90)).resolves.toHaveLength(90);
+      await expectArazzoError(run(110), message, '/workflows/99/steps/0/parameters/0');
+    });
+
+    it('actions', async () => {
+      const criteria = Array.from({ length: 1000 }, () => ({ condition: '$statusCode == 200' }));
+      const components = { successActions: { done: { name: 'done', type: 'end', criteria } } };
+      const step = { parameters: [{ name: 'petId', in: 'path', value: 1 }], onSuccess: [{ reference: '$components.successActions.done' }] };
+      const run = (count: number) => fromArazzo(arazzoWith(using(count, step), { components }), { sources: sources() });
+      await expect(run(200)).resolves.toHaveLength(200);
+      await expectArazzoError(run(300), message);
+    });
   });
 });
 

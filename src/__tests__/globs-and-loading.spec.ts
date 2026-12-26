@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { ParseError, SsrfError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import {
@@ -201,6 +204,56 @@ describe('a refused reference tells nothing about the host it runs on', () => {
       expect(failure.context).toMatchObject({ resolved: '/other.json' });
     } finally {
       cwd.mockRestore();
+    }
+  });
+
+  it.each([
+    ['../other.json', '<working directory>/../other.json'],
+    ['../../other.json', '<working directory>/../../other.json'],
+    ['../../../../other.json', '/other.json'],
+    ['..', '<working directory>/../'],
+    ['../%2e%2e/other.json', '<working directory>/../../other.json'],
+    // What the document says itself is not confirmed
+    ['/home/alice b (c+d)/other.json', '/home/alice%20b%20(c+d)/other.json'],
+    ['https://example.com/home/other.json', 'https://example.com/home/other.json'],
+  ])('shows no folder above the working directory for %j', async (reference, resolved) => {
+    const cwd = jest.spyOn(process, 'cwd').mockReturnValue('/home/alice b (c+d)/app');
+    try {
+      const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing(reference), {
+        refResolution: { blockedHosts: ['example.com'] },
+      });
+      const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+      expect(failure.context).toMatchObject({ reference, resolved });
+      expect(failure.message).toContain(`to "${resolved}"`);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('shows no folder above it for a document that is read from there', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'above-')));
+    fs.mkdirSync(path.join(root, 'app'));
+    fs.writeFileSync(path.join(root, 'first.json'), JSON.stringify({ $ref: 'second.json' }));
+    fs.writeFileSync(path.join(root, 'broken.json'), '{');
+    const cwd = jest.spyOn(process, 'cwd').mockReturnValue(path.join(root, 'app'));
+    try {
+      const failureOf = async (reference: string) => {
+        const refResolution = { allowedProtocols: ['file'] };
+        const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing(reference), { refResolution });
+        return (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+      };
+      const first = await failureOf('../first.json');
+      expect(first.context).toMatchObject({
+        reference: 'second.json',
+        base: '<working directory>/../first.json',
+        resolved: '<working directory>/../second.json',
+      });
+      const broken = await failureOf('../broken.json');
+      expect(broken.message).toContain('<working directory>/../broken.json');
+      for (const { message, context } of [first, broken]) expect(message + JSON.stringify(context)).not.toContain(root);
+    } finally {
+      cwd.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

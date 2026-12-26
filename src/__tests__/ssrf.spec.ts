@@ -581,6 +581,26 @@ describe('ssrf: safeFetch (fetch-transport path via injected fetchImpl)', () => 
     expect(lookup).toHaveBeenCalledWith('cdn.example.com');
   });
 
+  it('gives a name lookup no longer than the request, at any hop, and ignores what it says later', async () => {
+    const late: Array<(error: Error) => void> = [];
+    const slow = (slowHost: string) => (host: string) =>
+      host === slowHost
+        ? new Promise<ResolvedAddress[]>((_, reject) => late.push(reject))
+        : Promise.resolve([{ address: '93.184.216.34', family: 4 }]);
+    const fetchImpl = jest.fn(async () => mockResponse({ status: 302, location: 'https://slow.example.com/spec.json' }));
+    const load = (url: string) =>
+      safeFetch(url, { ssrf: OPEN, fetchImpl, lookup: slow('slow.example.com'), timeoutMs: 30 });
+
+    await expect(load('https://slow.example.com/openapi.json')).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(load('https://api.example.com/openapi.json')).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    expect(late).toHaveLength(2);
+    for (const reject of late) reject(new Error('the name server gave up'));
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   it('refuses a redirect to an internal target', async () => {
     const fetchImpl = jest
       .fn()

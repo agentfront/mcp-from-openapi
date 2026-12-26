@@ -8,6 +8,8 @@ import {
   type ParameterSlot,
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
+import { printable } from './errors';
+import { readPathKey } from './request-url';
 import { operationTextDiagnostics } from './operation-fields';
 import { schemaFindings } from './schema-findings';
 import {
@@ -34,7 +36,6 @@ import {
   isHttpToken,
   resolveOperationLayout,
   securitySchemeProblem,
-  UNSAFE_CHARACTER_CLASS,
   swagger2SkippedOperations,
   wireMethod,
   withTextName,
@@ -85,12 +86,6 @@ const LOCATION_FEATURES: Readonly<Record<string, SpecFeatureId>> = Object.freeze
 /** Longest method text a message quotes. */
 const METHOD_TEXT_MAX_LENGTH = 64;
 
-/** Characters never put raw into a message: the spec layer's set, and lone surrogates (a cut can split a pair). */
-const UNSAFE_MESSAGE_CHARACTERS = new RegExp(
-  `[${UNSAFE_CHARACTER_CLASS}]|[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]`,
-  'g',
-);
-
 /**
  * Document text inside a message: cut to `maxLength` characters (with
  * `...`), each unsafe character (control, separator, bidirectional
@@ -99,11 +94,7 @@ const UNSAFE_MESSAGE_CHARACTERS = new RegExp(
  * quotes included, comes back unchanged.
  */
 export function messageText(text: string, maxLength: number = LEGACY_PATH_KEY_MAX_LENGTH): string {
-  const cut = text.length > maxLength ? `${text.slice(0, maxLength)}...` : text;
-  return cut.replace(
-    UNSAFE_MESSAGE_CHARACTERS,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
-  );
+  return printable(text.length > maxLength ? `${text.slice(0, maxLength)}...` : text);
 }
 
 /** A value inside a message: a string as `messageText`, anything else as `describeValue`. */
@@ -374,6 +365,25 @@ function describeServer(value: unknown): string {
 }
 
 /**
+ * The first `?` or `#` of a server URL with the defaults of its variables put
+ * in. The URL is not written out for it: a few hundred KB of document can make
+ * it longer than a text can be, so each default is read once.
+ */
+function serverUrlMark(url: string, variables: unknown): string | undefined {
+  const marks = new Map<string, string | undefined>();
+  for (const [part, name] of url.matchAll(/\{([^{}]*)\}|[?#]/g)) {
+    if (name === undefined) return part;
+    if (!marks.has(name)) {
+      const value = ownProperty(ownProperty(variables, name), 'default');
+      marks.set(name, typeof value === 'string' ? /[?#]/.exec(value)?.[0] : undefined);
+    }
+    const mark = marks.get(name);
+    if (mark !== undefined) return mark;
+  }
+  return undefined;
+}
+
+/**
  * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
  * have a query or a fragment, with the defaults of their variables put in:
  * the path of an operation is added to the end, where it would be a part of
@@ -386,12 +396,7 @@ export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDia
   return servers.flatMap((server: unknown, index) => {
     const written = ownProperty(server, 'url');
     if (typeof written !== 'string') return [];
-    const variables = ownProperty(server, 'variables');
-    const url = written.replace(/\{([^{}]*)\}/g, (_, name: string) => {
-      const value = ownProperty(ownProperty(variables, name), 'default');
-      return typeof value === 'string' ? value : '';
-    });
-    const mark = /[?#]/.exec(url)?.[0];
+    const mark = serverUrlMark(written, ownProperty(server, 'variables'));
     if (mark === undefined) return [];
     const part = mark === '?' ? 'query' : 'fragment';
     return {
@@ -1195,14 +1200,24 @@ export class Validator {
   }
 }
 
-/** Why a path key starting with `/` is no path template a URL keeps as written, or `undefined` */
-function pathTemplateProblem(path: string): string | undefined {
-  if (path.includes('\\')) return 'holds a backslash, which URL parsers read as a slash';
+/** Why the segments of a path name another resource than they say, or `undefined` */
+function segmentProblem(path: string): string | undefined {
   const segments = path.split('/');
   if (segments.slice(1, -1).some((segment) => segment === '')) return 'has an empty segment (`//`)';
   if (segments.some(isDotSegment)) {
     return 'has a `.` or `..` segment, which URL parsers resolve to another path';
   }
+  return undefined;
+}
+
+/** Why a path key starting with `/` is no path template a URL keeps as written, or `undefined` */
+function pathTemplateProblem(path: string): string | undefined {
+  if (path.includes('\\')) return 'holds a backslash, which URL parsers read as a slash';
+  const written = segmentProblem(path);
+  if (written !== undefined) return written;
+  const sent = readPathKey(path).path;
+  const problem = segmentProblem(sent);
+  if (problem !== undefined) return `is sent as ${messageText(sent)}, which ${problem}`;
   if (!/^(?:[^{}]|\{[^{}]+\})*$/.test(path)) return 'has a `{` or `}` that is not part of a `{name}` template expression';
   return undefined;
 }
