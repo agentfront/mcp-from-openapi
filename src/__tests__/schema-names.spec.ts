@@ -138,6 +138,7 @@ describe('dropSchemaNames on values that are no schemas', () => {
     ['below one', { 'x-form': { ui: { in: form } } }, { 'x-form': { ui: { in: { widget: 'map' } } } }],
     ['externalDocs', { externalDocs: { url: ID, $id: ID } }, { externalDocs: { url: ID } }],
     ['an unknown keyword', { form: { $anchor: 'form' } }, { form: {} }],
+    ['a name, which is no text then', { 'x-form': { $id: form, widget: 'map' } }, { 'x-form': { widget: 'map' } }],
     [
       'what an extension calls properties',
       { 'x-form': { properties: { $id: { $dynamicAnchor: 'f' } } } },
@@ -205,7 +206,11 @@ describe('holdsReferenceOrName', () => {
   });
 
   it.each(['$id', '$anchor', '$dynamicAnchor', '$schema'])('finds an %s where a validator looks for one', (name) => {
-    for (const schema of [{ [name]: 'pet' }, { properties: { pet: { [name]: 'pet' } } }, { 'x-pet': { [name]: 'pet' } }]) {
+    for (const schema of [
+      { [name]: 'pet' },
+      { properties: { pet: { [name]: 'pet' } } },
+      { 'x-pet': { [name]: 'pet' } },
+    ]) {
       expect(holdsReferenceOrName(schema as JsonSchema)).toBe(true);
     }
     for (const schema of [{ properties: { [name]: { type: 'string' } } }, { default: { [name]: 'pet' } }]) {
