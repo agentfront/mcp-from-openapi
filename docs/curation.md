@@ -70,6 +70,8 @@ Actions run in order, and each is judged by the document as the actions before i
 
 **Supported JSONPath subset**: `$` root · `.name` / `['name']` children · `.*` / `[*]` wildcards · `[3]` / `[-1]` indices · `[?(@.field)]` / `[?(@.field == 'value')]` / `[?(@.field != 42)]` filters · `..` recursive descent before any of these. Unsupported syntax throws `OverlayError` — nothing is silently ignored.
 
+**Limit.** Each target gets its own copy of the update, and an action can match what an earlier one added, so a few actions can grow a document without end. An overlay whose updates add more than 2,000,000 values together (100 characters of text count as one more) throws an `OverlayError`, before the copies are made. So does an update, or a document given to `applyOverlay`, that cannot be copied as JSON: one with a cycle, or with shared objects that a copy repeats to more than 500,000 values (5,000,000 for the document, as a dereferenced one has the same object at each use of a component). The time is not limited: each action searches the document for its target, so an overlay with very many actions, or many `..`, can take long. Apply only overlays whose author you trust.
+
 ## Lint
 
 ```typescript

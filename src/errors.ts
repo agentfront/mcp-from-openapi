@@ -1,11 +1,32 @@
+import { UNSAFE_CHARACTER_CLASS } from 'openapi-spec';
+
+/** Characters never put raw into a message: the spec layer's set, and lone surrogates (a cut can split a pair). */
+const UNSAFE_MESSAGE_CHARACTERS = new RegExp(
+  `[${UNSAFE_CHARACTER_CLASS}]|[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]`,
+  'g',
+);
+
 /**
- * Base error class for all library errors
+ * `text` with each unsafe character (control, separator, bidirectional formatting, lone surrogate) as its `\uXXXX`
+ * escape, so no newline or terminal escape sequence reaches a log. Ordinary text, quotes included, comes back unchanged.
+ * Internal.
+ */
+export function printable(text: string): string {
+  return text.replace(
+    UNSAFE_MESSAGE_CHARACTERS,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+/**
+ * Base error class for all library errors. A message can quote the document or the input, so it is one line without
+ * characters a terminal or a log obeys (`printable`).
  */
 export class OpenAPIToolError extends Error {
   public readonly context?: Record<string, any>;
 
   constructor(message: string, context?: Record<string, any>) {
-    super(message);
+    super(printable(message));
     this.name = this.constructor.name;
     this.context = context;
 

@@ -2,7 +2,16 @@
  * Tests for error classes
  */
 
-import { OpenAPIToolError, LoadError, ParseError, ValidationError, GenerationError, SchemaError, ArazzoError } from '../errors';
+import {
+  OpenAPIToolError,
+  LoadError,
+  ParseError,
+  ValidationError,
+  GenerationError,
+  RequestBuildError,
+  SchemaError,
+  ArazzoError,
+} from '../errors';
 
 describe('OpenAPIToolError', () => {
   it('should create error with message', () => {
@@ -18,6 +27,25 @@ describe('OpenAPIToolError', () => {
 
     expect(error.message).toBe('Test error');
     expect(error.context).toEqual({ key: 'value', num: 42 });
+  });
+
+  it.each([
+    ['a line break', 'a\r\nb', 'a\\u000d\\u000ab'],
+    ['a terminal escape', '\u001b[2Jx', '\\u001b[2Jx'],
+    ['a character that turns the text around', 'a\u202eb', 'a\\u202eb'],
+    ['an invisible character', 'a\u200bb', 'a\\u200bb'],
+    ['a lone surrogate', '\ud800x\udc00', '\\ud800x\\udc00'],
+  ])('writes %s of a message as its escape, and leaves the context as it is', (_, text, shown) => {
+    for (const Kind of [OpenAPIToolError, SchemaError, RequestBuildError, GenerationError]) {
+      const error = new Kind(`names '${text}'`, { name: text });
+      expect(error.message).toBe(`names '${shown}'`);
+      expect(error.context).toEqual({ name: text });
+    }
+  });
+
+  it('leaves other text of a message as it is', () => {
+    const text = `'é' "😀" \\ /a/{b} \u00a0 日本`;
+    expect(new OpenAPIToolError(text).message).toBe(text);
   });
 
   it('should be instance of Error', () => {

@@ -2019,7 +2019,7 @@ describe('SSRF Prevention - $ref resolution security', () => {
     derefSpy = jest
       .spyOn(
         // eslint-disable-next-line @typescript-eslint/no-var-requires
-        require('@apidevtools/json-schema-ref-parser').default,
+        require('@apidevtools/json-schema-ref-parser').default.prototype,
         'dereference',
       )
       .mockImplementation(async (doc: unknown) => doc);
@@ -2497,7 +2497,7 @@ describe('Worker-safe dereference (internal $refs without $RefParser)', () => {
 
   it('resolves internal $refs WITHOUT invoking $RefParser (V8-isolate safe)', async () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const spy = jest.spyOn(require('@apidevtools/json-schema-ref-parser').default, 'dereference');
+    const spy = jest.spyOn(require('@apidevtools/json-schema-ref-parser').default.prototype, 'dereference');
     const generator = await OpenAPIToolGenerator.fromJSON(internalRefSpec);
     const tools = await generator.generateTools();
 
@@ -5902,6 +5902,22 @@ describe('Deeply nested schemas (issue #50)', () => {
     }
   });
 
+  it('fails with a SchemaError when a text is too long for one string', async () => {
+    // What V8 throws, here from a resolver: a declaration that long takes seconds to write
+    const resolver = () => {
+      throw new RangeError('Invalid string length');
+    };
+    const schema = { type: 'string', format: 'id' };
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.0.3',
+      info: { title: 't', version: '1' },
+      paths: { '/item': { get: { parameters: [{ name: 'id', in: 'query', schema }], responses: { 200: { description: 'ok' } } } } },
+    });
+    await expect(generator.generateTool('/item', 'get', { formatResolvers: { id: resolver } })).rejects.toThrow(
+      new SchemaError('The texts of GET /item are too long for one string; set maxDescriptionLength.'),
+    );
+  });
+
   it('passes x-mcp meta through from a long $ref chain, failing just that tool past 1000 levels', async () => {
     const withMeta = (levels: number): any => {
       const spec = specWithChain('properties', levels);
@@ -8369,7 +8385,7 @@ describe('Base URI, $self and references to other documents', () => {
   const os = require('os') as typeof import('os');
   const path = require('path') as typeof import('path');
   const { pathToFileURL } = require('url') as typeof import('url');
-  const refParser = () => require('@apidevtools/json-schema-ref-parser').default;
+  const refParser = () => require('@apidevtools/json-schema-ref-parser').default.prototype;
 
   const info = { title: 'Pets', version: '1' };
   const servers = [{ url: 'https://api.example.com' }];

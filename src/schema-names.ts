@@ -12,7 +12,7 @@
  *
  * @module
  */
-import { isSpecObject } from 'openapi-spec';
+import { isSpecObject, setOwnProperty } from 'openapi-spec';
 import type { JsonSchema } from './types';
 import { SCHEMA_LIST_KEYWORDS, SCHEMA_MAP_KEYWORDS, SCHEMA_SINGLE_KEYWORDS } from './types';
 
@@ -22,6 +22,8 @@ const ANCHOR_KEYWORDS = ['$dynamicAnchor', '$anchor'] as const;
 const DIALECT = ['$schema'] as const;
 /** The keywords that give a schema a name or a dialect. */
 const NAME_KEYWORDS = ['$id', ...ANCHOR_KEYWORDS, ...DIALECT] as const;
+/** What `takeOut` can take out */
+const REMOVABLE: ReadonlySet<string> = new Set([...NAME_KEYWORDS, '$dynamicRef']);
 
 /**
  * Whether anything in `document` below its root has one of `NAME_KEYWORDS` as
@@ -60,6 +62,9 @@ export interface Holder {
   readonly within: Holder | undefined;
   /** No schema but a value (of an `x-` extension, `externalDocs`, ...): a name in it is none to anyone but a validator */
   readonly value: boolean;
+  /** Where it is in `within`: under a keyword, or a key of the map or list under one (`in`) */
+  readonly key?: string;
+  readonly in?: object;
 }
 
 /** Keywords whose value is a map of subschemas */
@@ -81,15 +86,14 @@ const LITERAL_KEYWORDS: ReadonlySet<string> = new Set(['default', 'const', 'enum
  */
 export function heldBy(holder: Holder): Holder[] {
   const held: Holder[] = [];
-  const add = (schema: unknown, value: boolean): void => {
-    if (isSpecObject(schema)) held.push({ schema, within: holder, value });
+  const add = (schema: unknown, value: boolean, key: string, container?: object): void => {
+    if (isSpecObject(schema)) held.push({ schema, within: holder, value, key, in: container });
   };
   for (const [keyword, value] of Object.entries(holder.schema)) {
     if (value === null || typeof value !== 'object' || LITERAL_KEYWORDS.has(keyword)) continue;
-    if (MAP_KEYWORDS.has(keyword)) for (const member of Object.values(value)) add(member, holder.value);
-    else if (!SCHEMA_KEYWORDS.has(keyword)) add(value, true);
-    else if (Array.isArray(value)) for (const member of value) add(member, holder.value);
-    else add(value, holder.value);
+    if (MAP_KEYWORDS.has(keyword) || (SCHEMA_KEYWORDS.has(keyword) && Array.isArray(value))) {
+      for (const [key, member] of Object.entries(value)) add(member, holder.value, key, value);
+    } else add(value, holder.value || !SCHEMA_KEYWORDS.has(keyword), keyword);
   }
   return held;
 }
@@ -169,9 +173,33 @@ export function dropSchemaNames(root: JsonSchema): void {
   if (!named) return;
 
   const schemas = holders.filter(({ value }) => !value);
-  for (const { schema } of schemas) for (const keyword of referred ? DIALECT : NAME_KEYWORDS) delete schema[keyword];
+  for (const { schema } of schemas) takeOut(schema, referred ? DIALECT : NAME_KEYWORDS);
   if (referred) keepOneOfEach(schemas);
   dropRefusedValues(holders);
+  leaveOutTaken(holders);
+}
+
+/** Makes `keywords` of `schema` read as absent, until `leaveOutTaken` leaves them out */
+function takeOut(schema: SchemaRecord, keywords: readonly string[]): void {
+  for (const keyword of keywords) if (schema[keyword] !== undefined) schema[keyword] = undefined;
+}
+
+/**
+ * Leaves out what `takeOut` took out. Each schema but the root becomes a new object in its place, those it holds first:
+ * `delete` leaves an object of three to five times the size, and the tools of a run can hold millions of them.
+ */
+function leaveOutTaken(holders: readonly Holder[]): void {
+  for (let index = holders.length - 1; index >= 0; index--) {
+    const { schema, within, key, in: container = within?.schema } = holders[index];
+    const isTaken = (keyword: string): boolean => schema[keyword] === undefined && REMOVABLE.has(keyword);
+    const taken = Object.keys(schema).filter(isTaken);
+    if (taken.length === 0) continue;
+    if (container === undefined) for (const keyword of taken) delete schema[keyword];
+    else {
+      const kept = Object.entries(schema).filter(([keyword]) => !isTaken(keyword));
+      setOwnProperty(container as SchemaRecord, key!, Object.fromEntries(kept));
+    }
+  }
 }
 
 /**
@@ -202,7 +230,7 @@ function keepOneOfEach(schemas: readonly Holder[]): void {
       const anchor = schema[keyword];
       if (typeof anchor !== 'string') continue;
       if (resource.anchors.has(anchor)) {
-        delete schema[keyword];
+        takeOut(schema, [keyword]);
         resource.repeated.add(anchor);
       } else resource.anchors.add(anchor);
     }
@@ -212,7 +240,7 @@ function keepOneOfEach(schemas: readonly Holder[]): void {
     const reference = schema['$dynamicRef'];
     if (typeof reference !== 'string' || schema['$ref'] !== undefined) continue;
     if (!resources.get(holder)!.repeated.has(reference.slice(1))) continue;
-    delete schema['$dynamicRef'];
+    takeOut(schema, ['$dynamicRef']);
     schema['$ref'] = reference;
   }
 }
@@ -245,7 +273,5 @@ function dropRefusedValues(holders: readonly Holder[]): void {
     }
   }
   if (!refused) return;
-  for (const { schema, value } of holders) {
-    if (value) for (const keyword of ['$id', ...ANCHOR_KEYWORDS]) delete schema[keyword];
-  }
+  for (const { schema, value } of holders) if (value) takeOut(schema, ['$id', ...ANCHOR_KEYWORDS]);
 }

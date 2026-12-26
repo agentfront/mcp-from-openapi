@@ -162,6 +162,27 @@ export const TRUNCATION_NOTE = '[Truncated: nested schema exceeds maxSchemaDepth
 /** Keywords whose subschema a value must not match (`not`) or only selects a branch (`if`) */
 const NEGATED_OR_CONDITIONAL_KEYWORDS: ReadonlySet<string> = new Set(['not', 'if']);
 
+/** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
+export function truncationBudget(limit: number | undefined): CopyBudget {
+  const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
+  return {
+    maxNodes,
+    nodes: 0,
+    exceeded: () => {
+      throw new SchemaError(
+        `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
+          `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
+        { maxNodes },
+      );
+    },
+  };
+}
+
+/** `SchemaBuilder.truncateDepth` within `budget`. Internal */
+export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: CopyBudget): JsonSchema {
+  return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, new WeakSet());
+}
+
 /**
  * Helper class for building and manipulating JSON schemas
  */
@@ -509,20 +530,7 @@ export class SchemaBuilder {
    * loses the reference back.
    */
   static truncateDepth(schema: JsonSchema, maxDepth: number, options: TruncateDepthOptions = {}): JsonSchema {
-    const { maxNodes: limit } = options;
-    const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
-    const budget: CopyBudget = {
-      maxNodes,
-      nodes: 0,
-      exceeded: () => {
-        throw new SchemaError(
-          `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
-            `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
-          { maxNodes },
-        );
-      },
-    };
-    return this.truncateDepthRecursive(schema, 0, normalizeDepthBound(maxDepth), budget, new WeakSet());
+    return truncateWithin(schema, maxDepth, truncationBudget(options.maxNodes));
   }
 
   /** Keys whose value is a map of schemas (JSON Schema 2020-12) */

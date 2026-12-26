@@ -476,4 +476,63 @@ describe('the base URL', () => {
 
     expect(buildHttpRequest(tool, {}).url).toBe("https://api.test/$&-$1-$$-$'/$&-$1-$$-$'/a");
   });
+
+  it('gets the default of a variable that another default names', () => {
+    const tool = toolAt('/a');
+    tool.metadata.servers = [
+      {
+        url: 'https://{host}/{v}',
+        variables: { host: { default: '{region}.api.test' }, region: { default: 'eu' }, v: { default: 'v1' } },
+      },
+    ];
+
+    expect(buildHttpRequest(tool, {}).url).toBe('https://eu.api.test/v1/a');
+  });
+
+  it('is refused with a variable that has no text as a default, which stays in it', () => {
+    const tool = toolAt('/a');
+    for (const without of [{ enum: ['v1'] }, { default: 1 }, null]) {
+      tool.metadata.servers = [
+        { url: 'https://{host}.test/{v}', variables: { v: without, host: { default: 'api' } } as never },
+      ];
+
+      const { code, message } = refusal(() => buildHttpRequest(tool, {}));
+      expect(code).toBe('UNRESOLVED_SERVER_VARIABLE');
+      expect(message).toContain("'https://api.test/{v}'");
+    }
+  });
+
+  it('is refused when the defaults of its variables make it longer than 65,536 characters', () => {
+    const withServer = (url: string, defaults: Record<string, string>) => {
+      const tool = toolAt('/a');
+      const variables = Object.fromEntries(Object.entries(defaults).map(([name, value]) => [name, { default: value }]));
+      tool.metadata.servers = [{ url, variables }];
+      return tool;
+    };
+    const start = 'https://us:s3cr3t@h.test/';
+    const longest = 'x'.repeat(65_536 - start.length);
+
+    expect(buildHttpRequest(withServer(`${start}{v}`, { v: longest }), {}).url).toBe(`${start}${longest}/a`);
+    for (const tool of [
+      withServer(`${start}{v}`, { v: `${longest}x` }),
+      // Every default names the next variable twice: 2^40 characters
+      withServer(
+        `${start}{v0}`,
+        Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`v${i}`, `{v${i + 1}}{v${i + 1}}`])),
+      ),
+      withServer(start + '{v}'.repeat(300_000), { v: 'x'.repeat(300_000) }),
+    ]) {
+      const { code, message, context } = refusal(() => buildHttpRequest(tool, {}));
+      expect([code, message]).toEqual([
+        'INVALID_BASE_URL',
+        'The defaults of its variables make the server URL longer than 65536 characters; pass an explicit baseUrl',
+      ]);
+      expect(JSON.stringify(context)).not.toContain('s3cr3t');
+      expect(buildHttpRequest(tool, {}, { baseUrl: 'https://h.test' }).url).toBe('https://h.test/a');
+    }
+    // A long URL no default is put into is the one the document wrote
+    expect(buildHttpRequest(withServer(start + 'x'.repeat(70_000), { v: 'y' }), {}).url).toHaveLength(
+      start.length + 70_002,
+    );
+  });
 });

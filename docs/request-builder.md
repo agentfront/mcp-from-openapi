@@ -24,8 +24,13 @@ await fetch(request.url, {
   method: request.method,
   headers: request.headers,
   body: request.body as BodyInit,
+  redirect: "manual",
 });
 ```
+
+### Redirects
+
+Send the request with `redirect: "manual"`, as above. A redirect can lead to any host, and `fetch` takes the headers along: when the host changes it drops `Authorization` and `Cookie`, but not a credential in a header of the API's own (`X-API-Key`). A `3xx` is then an answer like any other, which you can hand to the model or follow yourself, without the credentials when its `Location` has another origin. (A browser shows only that there was one: the `type` of the response is `opaqueredirect`, its `status` 0.)
 
 ### In a browser or a worker
 
@@ -48,7 +53,7 @@ It has `buildHttpRequest`, `toSdkTool`, `RequestBuildError`, `OpenAPIToolError` 
 | Path styles     | `simple`, `label`, `matrix` — primitives, arrays, and objects, explode both ways                                                 |
 | Headers         | `simple` serialization, RFC 7230 name check, value check (tab, space, visible ASCII, U+0080 to U+00FF; CR/LF/NUL named as injection)  |
 | Cookies         | Folded `Cookie` header; `form` (the default), whose value is sent as it is or, when the header cannot carry it, percent-encoded, and the OpenAPI 3.2 `cookie` style, whose value is never encoded; RFC 6265 name/value validation |
-| Reserved names  | A name the input chooses (a form whole query, an exploded `form` object in the query, an exploded `style: cookie` object) never adds or replaces a credential or a sibling parameter. It is compared as common servers read it: `api_key[]` and `api_key[x]` are `api_key`, a space and a dot are `_`, and a credential's name is matched in any case (`API_KEY`) |
+| Reserved names  | A name the input chooses (a form whole query, an exploded `form` object in the query, an exploded `style: cookie` object) never adds or replaces a credential or a sibling parameter. It is compared by the parts common servers read in it: `api_key[]`, `api_key[x]` and `[api_key]` are `api_key`, and `filter` and `filter[owner][x]` would change `filter[owner]`. A space and a dot are `_`, and a credential's name is matched in any case (`API_KEY`) |
 | `allowReserved` | `: / ? @ ! $ ' ( ) * , ;` left as they are in a query value or a form field; `& = + # [ ]` always encoded ([`allowReserved`](#allowreserved)) |
 | Bodies          | JSON (incl. `+json`), `x-www-form-urlencoded` (`null` properties left out), `multipart/form-data` (`FormData`, or a `Blob` when a part needs a header), JSON lines, raw binary pass-through, text; a media type with parameters or a range too ([Body media types](#body-media-types)). JSON text goes through the same check as a parameter's (at most 1000 levels deep), and the body media type, a key of the document's `content` map, through the header value check |
 | Encoding Objects | Per-field `style`, `explode` and `allowReserved` in a form body, a form whole query and a form `content` parameter; those and `contentType` and `headers` for the parts of a multipart body ([Encoding Objects](#encoding-objects)) |
@@ -56,7 +61,7 @@ It has `buildHttpRequest`, `toSdkTool`, `RequestBuildError`, `OpenAPIToolError` 
 | `requiredBody`  | A required flattened body is sent empty (`{}`, or an empty form) when the input gives none of its properties                     |
 | Security        | Values applied only when present in `input`, and only a string, number or boolean; `bearer`/`basic` get prefixes, structured schemes (digest) pass through verbatim |
 | Methods         | A standard method is sent upper-case (`GET`, `QUERY`); an OpenAPI 3.2 `additionalOperations` method is sent exactly as written in the document (`LINK`, `M-SEARCH`) because HTTP methods are case-sensitive. The method must be an RFC 9110 token, and `CONNECT` is refused                                    |
-| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template (`.`, `..`, empty values and values with a `/` or `\` are refused, see [Path values](#path-values)), http(s)-only base URLs with a host and without a fragment (a server URL of the document also without a query), unresolved path/server-template detection |
+| Safety          | Header-injection guards (CR/LF), sendable header and cookie values, lone surrogates refused, path values percent-encoded per segment, and a resolved path that starts with a single `/` and keeps every segment of its template, read as a URL parser reads it, without tabs, line breaks and spaces at its end (`.`, `..`, empty values and values with a `/` or `\` are refused, see [Path values](#path-values)), http(s)-only base URLs with a host and without a fragment (a server URL of the document also without a query), unresolved path/server-template detection |
 
 ## Result shape
 
@@ -107,6 +112,7 @@ A key of `paths` is a path, and some documents write more in it. The builder sen
 | A query (`/feed?format=json`) | The query as it is written, before the inputs: `/feed?format=json&q=news`. Its pairs are the first in `request.query`. A path parameter can stand in it (`/feed?id={id}`) |
 | A fragment (`/bucket#acl`) | Not sent. Documents use it to tell two operations of one path apart |
 | A `%` that begins no escape (`/sale/100%`) | `%25`. An escape (`%20`) stays as it is |
+| A tab or a line break, and spaces or control characters at the end (`/pets `) | Not sent: a URL parser drops them. A space before the `?` or `#` of the key is sent as `%20` |
 
 The names of such a query belong to the operation:
 
@@ -573,6 +579,7 @@ A cookie parameter without `style: cookie` is serialized as it always was (the d
 
 - **A value the `Cookie` header can carry is sent as it is**, `%`, `=`, a comma and U+0080 to U+00FF included: `100%` is `note=100%`.
 - **Any other value is percent-encoded** (one with a space, `;`, `"`, `\`, a control character or a character above U+00FF), a `%` in it as `%25`, and each item of an array on its own, joined with raw commas: `a b;c` is `note=a%20b%3Bc`, `50% off` is `note=50%25%20off` and `["a,b", "c d"]` is `note=a%2Cb,c%20d`. Decoded once, it is the value again.
+- **A credential sent as a whole `Cookie` header** (an `apiKey` scheme `in: header` named `Cookie`) stands before the cookies of the parameters, in one header: `session=s1; theme=dark`. `cookies` holds the parameters only. The names in it are the credential's: a cookie parameter of one of them is left out, and an input that chooses one is refused ([Names the input chooses](#names-the-input-chooses)).
 - **A server that decodes its cookies** also decodes a value that was sent as it is: it reads `%41` as `A`. Give such a server a value with a `%` already encoded (`%2541`).
 
 `style: cookie` (OpenAPI 3.2) writes name/value pairs separated by `; ` in the `Cookie` header, with each value as given (no percent-encoding). `explode` defaults to `true`:
@@ -640,7 +647,7 @@ try {
 | --- | --- |
 | `INVALID_TOOL` | The tool is not of the shape the generator makes: its metadata, its path, or an entry of its mapper |
 | `INVALID_METHOD` | The method is no HTTP token, or is `CONNECT` |
-| `INVALID_BASE_URL` | The base URL is not http(s), has no host, or has a fragment; or it is a server URL of the document with a query |
+| `INVALID_BASE_URL` | The base URL is not http(s), has no host, or has a fragment; or it is a server URL of the document with a query, or one the defaults of its variables make longer than 65,536 characters |
 | `UNRESOLVED_SERVER_VARIABLE` | A variable of the server URL has no default |
 | `INVALID_MEDIA_TYPE` | The `contentType` of a mapper entry names no media type |
 | `INVALID_ENCODING_OBJECT` | An Encoding Object that cannot be read |
@@ -659,7 +666,7 @@ try {
 | `WHOLE_QUERY_CONFLICT` | A credential, or a query in the path key, beside a whole query that is one value |
 | `REQUEST_BUILD_FAILED` | An error you made without a code; the library makes none |
 
-Among the refusals: a missing required parameter, `null` where a primitive is needed, objects in plain query slots, header injection attempts, invalid cookie names, non-http base URLs, unresolved path placeholders, and the cases below.
+Among the refusals: a missing required parameter, `null` where a primitive is needed, an object for a parameter or a form field whose input schema takes none (its properties would become parameters or fields of their own; an empty one makes none and is left out), objects in plain query slots, header injection attempts, invalid cookie names, non-http base URLs, unresolved path placeholders, and the cases below.
 
 - **A method that is not an RFC 9110 token** (empty, or containing a space, CR or LF): `context.method` holds the value. The method comes from a document, so nothing that could end a request line reaches the wire.
 - **`CONNECT`**, in any case: it opens a tunnel instead of sending a request, so the builder never sends it. The generator already ignores a `CONNECT` operation (`REFUSED_METHOD`); this guards tools built by hand.
