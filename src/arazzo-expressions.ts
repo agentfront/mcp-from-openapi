@@ -170,32 +170,25 @@ function escapePointerSegment(segment: string): string {
 export function collectPayloadExpressions(payload: unknown, docPath = ''): PayloadExpressionIR[] {
   const found: PayloadExpressionIR[] = [];
   const seen = new Set<object>();
-
-  const visit = (node: unknown, pointer: string): void => {
+  // The next value is the last one, so that a payload of any depth is read in document order
+  const pending = [{ node: payload, pointer: '' }];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const { node, pointer } = next;
     if (typeof node === 'string') {
       const value = parseExpressionValue(node, docPath);
       if (value.kind !== 'literal') {
         found.push({ pointer, value });
       }
-      return;
+      continue;
     }
-    if (!node || typeof node !== 'object') {
-      return;
-    }
-    /* c8 ignore next 3 -- payloads come from JSON/YAML and cannot be cyclic */
-    if (seen.has(node)) {
-      return;
+    // A payload comes from JSON or YAML text: `seen` only keeps one given with a cycle from never ending
+    if (!node || typeof node !== 'object' || seen.has(node)) {
+      continue;
     }
     seen.add(node);
-    if (Array.isArray(node)) {
-      node.forEach((item, index) => visit(item, `${pointer}/${index}`));
-      return;
+    for (const [key, value] of Object.entries(node).reverse()) {
+      pending.push({ node: value, pointer: `${pointer}/${escapePointerSegment(key)}` });
     }
-    for (const [key, value] of Object.entries(node)) {
-      visit(value, `${pointer}/${escapePointerSegment(key)}`);
-    }
-  };
-
-  visit(payload, '');
+  }
   return found;
 }

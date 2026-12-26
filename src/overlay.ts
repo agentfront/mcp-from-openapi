@@ -1,4 +1,8 @@
 import { OverlayError } from './errors';
+import { MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
+
+/** Most values the updates of an overlay may add to a document, the copy each target gets counted by itself */
+export const MAX_OVERLAY_VALUES = 2_000_000;
 
 /**
  * A single Overlay action (OpenAPI Overlay Specification 1.0.0).
@@ -290,21 +294,46 @@ function applySegment(matches: Match[], segment: Segment): Match[] {
 
 /** Structured merge per the Overlay spec: objects deep-merge, everything else replaces. */
 function deepMerge(target: Record<string, unknown>, update: Record<string, unknown>): void {
-  for (const [key, value] of Object.entries(update)) {
-    // Literal comparisons (not the shared Set) so static analysis recognizes
-    // the prototype-pollution sanitizer (CodeQL js/prototype-polluting-function)
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    const existing = target[key];
-    if (
-      isContainer(value) &&
-      !Array.isArray(value) &&
-      isContainer(existing) &&
-      !Array.isArray(existing)
-    ) {
-      deepMerge(existing as Record<string, unknown>, value as Record<string, unknown>);
-    } else {
-      target[key] = value;
+  // Grows while it is read, one entry for each pair of objects to merge
+  const pairs = [{ target, update }];
+  for (const { target, update } of pairs) {
+    for (const [key, value] of Object.entries(update)) {
+      // Literal comparisons (not the shared Set) so static analysis recognizes
+      // the prototype-pollution sanitizer (CodeQL js/prototype-polluting-function)
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const existing = target[key];
+      if (isContainer(value) && !Array.isArray(value) && isContainer(existing) && !Array.isArray(existing)) {
+        pairs.push({ target: existing as Record<string, unknown>, update: value as Record<string, unknown> });
+      } else {
+        target[key] = value;
+      }
     }
+  }
+}
+
+/**
+ * Values the document given to `applyOverlay` may repeat through shared objects. Above the limit for a document to
+ * load: in a dereferenced one each use of a component is the same object.
+ */
+const MAX_REPEATED_DOCUMENT_VALUES = 5_000_000;
+
+/** The JSON text a copy of `value` is read from; `what` it is, for the error when there is none */
+function copyText(value: unknown, what: string, maxRepeatedValues = MAX_REPEATED_VALUES): string {
+  try {
+    assertBoundedExpansion(value, maxRepeatedValues);
+  } catch {
+    throw new OverlayError(
+      `${what} cannot be copied to apply the overlay: its shared objects expand to more than ${maxRepeatedValues} values`,
+      { maxRepeatedValues },
+    );
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    throw new OverlayError(
+      `${what} cannot be copied to apply the overlay: it holds a cycle, a value JSON cannot hold, or nesting too deep`,
+      {},
+    );
   }
 }
 
@@ -319,6 +348,13 @@ function deepMerge(target: Record<string, unknown>, update: Record<string, unkno
  * Update semantics: object targets deep-merge the update, array targets
  * append it, primitive targets are replaced. `remove: true` deletes matched
  * nodes (array elements are spliced, preserving order).
+ *
+ * Each target gets its own copy of the update. An overlay whose updates add
+ * more than 2,000,000 values together is refused: an action can match what an
+ * earlier one added, so a few of them can grow a document without end.
+ *
+ * @throws OverlayError when the overlay is malformed, a target uses syntax outside the supported subset, or the
+ * document or an update cannot be copied
  */
 export function applyOverlay<T extends object>(document: T, overlay: OverlayDocument): T {
   return applyOverlayActions(document, overlay).document;
@@ -344,17 +380,9 @@ export function applyOverlayActions<T extends object>(
   }
 
   // Overlays run before dereferencing, so the document is JSON-safe; one nested too deeply to copy is refused
-  let result: T;
-  try {
-    result = JSON.parse(JSON.stringify(document)) as T;
-  } catch {
-    throw new OverlayError(
-      'The document cannot be copied to apply the overlay: it holds a cycle, a value JSON cannot hold, ' +
-        'or nesting too deep',
-      {},
-    );
-  }
+  const result = JSON.parse(copyText(document, 'The document', MAX_REPEATED_DOCUMENT_VALUES)) as T;
 
+  let added = 0;
   const unmatched: UnmatchedAction[] = [];
   for (const [index, action] of overlay.actions.entries()) {
     if (!action || typeof action !== 'object' || typeof action.target !== 'string') {
@@ -372,7 +400,10 @@ export function applyOverlayActions<T extends object>(
     for (const segment of segments) {
       matches = dedupeMatches(applySegment(matches, segment));
     }
-    if (matches.length === 0) unmatched.push({ index, target: action.target });
+    if (matches.length === 0) {
+      unmatched.push({ index, target: action.target });
+      continue;
+    }
 
     if (action.remove === true) {
       // Group removals by parent: object keys delete directly; each array
@@ -400,9 +431,18 @@ export function applyOverlayActions<T extends object>(
       continue;
     }
 
+    const text = copyText(action.update, `The update of overlay action #${index}`);
+    added += copySize(JSON.parse(text)) * matches.length;
+    if (added > MAX_OVERLAY_VALUES) {
+      throw new OverlayError(
+        `The updates of the overlay add more than ${MAX_OVERLAY_VALUES} values to the document, up to action #${index} ` +
+          `with ${matches.length} targets`,
+        { index, target: action.target, maxOverlayValues: MAX_OVERLAY_VALUES },
+      );
+    }
     for (const match of matches) {
       const node = match.value;
-      const update: unknown = JSON.parse(JSON.stringify(action.update));
+      const update: unknown = JSON.parse(text);
       if (Array.isArray(node)) {
         node.push(update);
       } else if (isContainer(node) && isContainer(update) && !Array.isArray(update)) {

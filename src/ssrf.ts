@@ -675,6 +675,14 @@ function redirectTarget(location: string, from: string): URL {
   }
 }
 
+/** `promise`, or what `fetch` throws once `signal` is aborted: a name lookup cannot be stopped, only no longer waited for */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    promise.then(resolve, reject);
+  });
+}
+
 /**
  * {@link safeFetch}, also returning the URL the response came from (the
  * final hop after redirects), which a fetched document needs as its base URI.
@@ -687,12 +695,11 @@ export async function safeFetchWithFinalUrl(url: string, opts: SafeFetchOptions)
   let current = url;
   let hopHeaders = headers;
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const pinned = await assertUrlSafe(current, ssrf, lookup);
-
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
     try {
+      const pinned = await untilAborted(assertUrlSafe(current, ssrf, lookup), controller.signal);
       response = await transport(current, {
         headers: hopHeaders,
         signal: controller.signal,

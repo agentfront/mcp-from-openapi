@@ -125,6 +125,7 @@ export async function callTool(tool: McpOpenAPITool, input: Record<string, unkno
     method: built.method,
     headers: built.headers,
     body: built.body as string | undefined,
+    redirect: 'manual', // it may lead to another host
   });
   return { status: response.status, body: await response.text() };
 }
@@ -172,6 +173,7 @@ export async function* streamItems(tool: McpOpenAPITool, baseUrl: string): Async
   const response = await fetch(built.url, {
     method: built.method,
     headers: { ...built.headers, accept: stream.contentType },
+    redirect: 'manual',
   });
   if (!response.ok || !response.body) throw new Error(`Stream request failed with HTTP ${response.status}`);
 

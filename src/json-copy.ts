@@ -72,6 +72,29 @@ export const MAX_VALUE_DEPTH = 1000;
 /** Values a document may repeat through shared objects or YAML aliases, beyond the ones it holds */
 export const MAX_REPEATED_VALUES = 500_000;
 
+/** The JSON values in `roots` and the characters of their texts and names, counted without recursion */
+export function measure(roots: unknown[]): { nodes: number; text: number } {
+  let nodes = 0;
+  let text = 0;
+  const stack = [...roots];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === undefined) continue;
+    nodes++;
+    if (typeof value === 'string') text += value.length;
+    if (value === null || typeof value !== 'object') continue;
+    for (const child of Object.values(value)) stack.push(child);
+    if (!Array.isArray(value)) for (const name of Object.keys(value)) text += name.length;
+  }
+  return { nodes, text };
+}
+
+/** How much a copy of `value` is: its values, and 100 characters of text as one more */
+export function copySize(value: unknown): number {
+  const { nodes, text } = measure([value]);
+  return nodes + text / 100;
+}
+
 interface ExpansionFrame {
   node: object;
   children: unknown[];
@@ -79,8 +102,8 @@ interface ExpansionFrame {
   size: number;
 }
 
-/** Refuse a value whose shared objects a JSON copy would repeat more than `MAX_REPEATED_VALUES` times; cycles are left to the copy */
-export function assertBoundedExpansion(root: unknown): void {
+/** Refuse a value whose shared objects a JSON copy would repeat to more than `limit` values; cycles are left to the copy */
+export function assertBoundedExpansion(root: unknown, limit = MAX_REPEATED_VALUES): void {
   if (root === null || typeof root !== 'object') return;
   const sizes = new Map<object, number>();
   const onPath = new Set<object>([root]);
@@ -104,10 +127,10 @@ export function assertBoundedExpansion(root: unknown): void {
       if (knownSize !== undefined) {
         repeated += knownSize;
         frame.size += knownSize;
-        if (repeated > MAX_REPEATED_VALUES) {
+        if (repeated > limit) {
           throw new ParseError(
-            `The document repeats shared values (YAML aliases or shared objects) that expand to more than ${MAX_REPEATED_VALUES} values when copied`,
-            { maxRepeatedValues: MAX_REPEATED_VALUES },
+            `The document repeats shared values (YAML aliases or shared objects) that expand to more than ${limit} values when copied`,
+            { maxRepeatedValues: limit },
           );
         }
       } else if (!onPath.has(child)) {

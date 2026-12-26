@@ -361,20 +361,94 @@ describe('the validator refuses path keys that are not path templates', () => {
     '/a/{id',
     '/a/id}',
     '/a/{}',
-  ])('%p', async (path) => {
+    // URL parsers drop tabs and line breaks, and the spaces and control characters at the end
+    '/\t/evil.example/collect',
+    '/\n\r/evil.example/collect',
+    '/public/.\t./admin',
+    '/public/.%\n2e/admin',
+    '/public/%2e\r%2e/admin',
+    '/public/.. ',
+    '/public/..\t',
+    '/public/..\u0000\u001f ',
+    '/public/..#x',
+    '/public/..?x=1',
+  ])('%j', async (path) => {
     const result = await new Validator().validate(document(path));
     expect(result.valid).toBe(false);
     expect(result.errors?.map((error) => error.code)).toContain('INVALID_PATH_FORMAT');
   });
 
-  it.each(['/', '/users/', '/a/{id}', '/a/{id}.{format}', '/v1.2/items', '/a/..b', '/a/b..'])('accepts %p', async (path) => {
+  it('says what a path with a tab is sent as', async () => {
+    const { errors } = await new Validator().validate(document('/\t/evil.example/collect'));
+    expect(errors?.[0].message).toBe(
+      'Path /\\u0009/evil.example/collect is sent as //evil.example/collect, which has an empty segment (`//`)',
+    );
+  });
+
+  it.each([
+    '/',
+    '/users/',
+    '/a/{id}',
+    '/a/{id}.{format}',
+    '/v1.2/items',
+    '/a/..b',
+    '/a/b..',
+    '/a\tb',
+    '/a ',
+    '/a?x=1',
+    '/a#b/c',
+    '/a/{x\ty}',
+  ])('accepts %j', async (path) => {
     const result = await new Validator().validate(document(path));
     expect(result.errors?.map((error) => error.code) ?? []).not.toContain('INVALID_PATH_FORMAT');
   });
 
-  it('a generated tool for such a path cannot be built either (validate: false)', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(document('//evil.example/collect'), { validate: false });
+  it.each([
+    '//evil.example/collect',
+    '/\t/evil.example/collect',
+    '/\n\r/evil.example/collect',
+    '/public/.\t./admin',
+    '/public/%2e\r%2e/admin',
+    '/public/.. ',
+    '/public/..\u0000\u001f',
+    '/public/..#x',
+  ])('a generated tool for %j cannot be built either (validate: false)', async (path) => {
+    const generator = await OpenAPIToolGenerator.fromJSON(document(path), { validate: false });
     const [tool] = await generator.generateTools({});
-    expect(() => buildHttpRequest(tool, {}, { baseUrl: '' })).toThrow(RequestBuildError);
+    for (const baseUrl of ['', 'https://api.example.com/tenant-1']) {
+      expect(() => buildHttpRequest(tool, {}, { baseUrl })).toThrow(expect.objectContaining({ code: 'INVALID_PATH' }));
+    }
+  });
+
+  it.each([
+    ['/a\tb\n', '/ab'],
+    ['/a \u0001 ', '/a'],
+    ['/a b', '/a b'],
+    ['/a\u0001/b', '/a\u0001/b'],
+    ['/a \t?x=1', '/a%20?x=1'],
+    ['/a \u0001?x=1', '/a%20%01?x=1'],
+    ['/a?x=1 ', '/a?x=1'],
+    ['/a?x=1 #b', '/a?x=1%20'],
+    ['/a #b', '/a%20'],
+    ['/a ? ', '/a%20'],
+    // No `..`: the space is a part of the segment
+    ['/public/.. #x', '/public/..%20'],
+    ['/public/..\u001f?x=1', '/public/..%1F?x=1'],
+    ['/.%\t2e', '/.%2e'],
+    ['/a%\tzz', '/a%25zz'],
+  ])('the request for %j goes to %j, as a URL parser reads it', async (path, sent) => {
+    const tool = toolFor(path, []);
+    const build = () => buildHttpRequest(tool, {}, { baseUrl: 'https://api.example.com' }).url;
+    if (sent.includes('.%2e')) return expect(build).toThrow(RequestBuildError);
+    expect(build()).toBe(`https://api.example.com${sent}`);
+    // The parser keeps a `%` that begins no escape, and the `?` of an empty query
+    const read = new URL(`https://api.example.com${path}`);
+    read.hash = '';
+    if (!sent.includes('%25')) expect(new URL(build()).href).toBe(read.href.replace(/\?$/, ''));
+  });
+
+  it('a tab in the name of a template expression is a part of the name', () => {
+    const tool = toolFor('/a/{x\ty}', [pathParameter('x\ty')]);
+    expect(buildHttpRequest(tool, { 'x\ty': '7' }, { baseUrl: '' }).url).toBe('/a/7');
   });
 });

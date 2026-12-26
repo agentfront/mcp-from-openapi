@@ -22,7 +22,6 @@ import { inferAnnotationsFromMethod } from './annotations';
 import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
 import { workflowInputFindings } from './schema-findings';
 import { dropSchemaNames } from './schema-names';
-import { applyClientTarget } from './client-targets';
 import { BUILTIN_FORMAT_RESOLVERS, resolveSchemaFormats } from './format-resolver';
 import { emitToolTypeScript } from './type-signature';
 import { DIAGNOSTIC_CODES, toJsonSchema } from './types';
@@ -41,8 +40,9 @@ import {
   type SpecDiagnostic,
 } from 'openapi-spec';
 import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens, referenceFollower } from './base-uri';
-import { assertBoundedExpansion } from './json-copy';
+import { MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
 import { operationOrigins, valueComparer } from './operation-origins';
+import { runBudget, shareRunBudget, type RunBudget } from './run-budget';
 import { parseYamlText } from './yaml-document';
 import type {
   GenerateOptions,
@@ -86,6 +86,7 @@ export type ArazzoGenerateOptions = Pick<
   | 'target'
   | 'maxSchemaDepth'
   | 'maxSchemaNodes'
+  | 'maxTotalSchemaNodes'
   | 'maxProperties'
   | 'maxDescriptionLength'
   | 'stripExamples'
@@ -451,9 +452,16 @@ function ownComponent(group: Record<string, unknown> | undefined, name: string):
   return value !== null && typeof value === 'object' ? (value as object) : undefined;
 }
 
+/** What the steps and workflows copied out of `components` so far */
+interface ReusedComponents {
+  /** The values each component used so far holds */
+  sizes: Map<object, number>;
+  values: number;
+}
+
 function resolveReusable<T>(
   entry: T | ArazzoReusableObject,
-  components: ArazzoComponents | undefined,
+  { doc: { components }, reused }: BuildContext,
   expectedGroup: 'parameters' | 'successActions' | 'failureActions',
   path: string,
 ): T {
@@ -473,6 +481,16 @@ function resolveReusable<T>(
   const target = ownComponent(components?.[expectedGroup], name);
   if (!target) {
     err(`Unknown reference "$components.${expectedGroup}.${name}"`, path);
+  }
+  // Each use has a copy of its own, so a few hundred kilobytes could fill the memory
+  const size = reused.sizes.get(target) ?? copySize(target);
+  reused.sizes.set(target, size);
+  if ((reused.values += size) > MAX_REPEATED_VALUES) {
+    err(
+      `The parameters and actions reused from "components" hold more than ${MAX_REPEATED_VALUES} values, counted for ` +
+        'each use (100 characters of text as one value)',
+      path,
+    );
   }
   const resolved = JSON.parse(JSON.stringify(target)) as T;
   if (expectedGroup === 'parameters' && 'value' in reusable) {
@@ -873,6 +891,11 @@ interface BuildContext {
   workflowIds: Set<string>;
   /** Cache of resolved per-operation tools, keyed by source+method+path. */
   operationCache: Map<string, Promise<McpOpenAPITool>>;
+  /** The `components.inputs` resolved so far, shared by the workflows */
+  resolvedInputs: Map<string, unknown>;
+  reused: ReusedComponents;
+  /** What all tools together may hold, those of the steps included */
+  run: RunBudget;
 }
 
 function toCriterionIR(criterion: ArazzoCriterion, path: string): CriterionIR {
@@ -913,13 +936,13 @@ function toActionIR(
 function resolveActions(
   actions: Array<ArazzoSuccessAction | ArazzoFailureAction | ArazzoReusableObject>,
   kind: 'success' | 'failure',
-  components: ArazzoComponents | undefined,
+  ctx: BuildContext,
   path: string,
 ): ActionIR[] {
   const group = kind === 'success' ? 'successActions' : 'failureActions';
   return actions.map((action, index) => {
     const aPath = `${path}/${index}`;
-    const concrete = resolveReusable<ArazzoSuccessAction | ArazzoFailureAction>(action, components, group, aPath);
+    const concrete = resolveReusable<ArazzoSuccessAction | ArazzoFailureAction>(action, ctx, group, aPath);
     // Reusable-sourced actions bypass the first validation pass — re-run the
     // full object validation so components can't smuggle in malformed actions
     validateActionObject(concrete, kind, aPath);
@@ -929,14 +952,14 @@ function resolveActions(
 
 function resolveParameters(
   parameters: Array<ArazzoParameter | ArazzoReusableObject>,
-  components: ArazzoComponents | undefined,
+  ctx: BuildContext,
   requireIn: boolean | undefined,
   path: string,
 ): StepParameterIR[] {
   const seen = new Set<string>();
   return parameters.map((parameter, index) => {
     const pPath = `${path}/${index}`;
-    const concrete = resolveReusable<ArazzoParameter>(parameter, components, 'parameters', pPath);
+    const concrete = resolveReusable<ArazzoParameter>(parameter, ctx, 'parameters', pPath);
     // Reusable-sourced parameters bypass the first validation pass — re-run
     // the object validation and the duplicate check on the RESOLVED list
     validateParameterObject(concrete, requireIn, pPath);
@@ -995,14 +1018,13 @@ async function resolveStepOperation(
 }
 
 async function buildStepIR(step: ArazzoStep, ctx: BuildContext, path: string): Promise<WorkflowStepIR> {
-  const components = ctx.doc.components;
   const base = {
     stepId: step.stepId,
     ...(step.description !== undefined && { description: step.description }),
     ...(step.parameters && {
       parameters: resolveParameters(
         step.parameters,
-        components,
+        ctx,
         step.workflowId !== undefined ? false : true,
         `${path}/parameters`,
       ),
@@ -1010,8 +1032,8 @@ async function buildStepIR(step: ArazzoStep, ctx: BuildContext, path: string): P
     ...(step.successCriteria && {
       successCriteria: step.successCriteria.map((c, i) => toCriterionIR(c, `${path}/successCriteria/${i}`)),
     }),
-    ...(step.onSuccess && { onSuccess: resolveActions(step.onSuccess, 'success', components, `${path}/onSuccess`) }),
-    ...(step.onFailure && { onFailure: resolveActions(step.onFailure, 'failure', components, `${path}/onFailure`) }),
+    ...(step.onSuccess && { onSuccess: resolveActions(step.onSuccess, 'success', ctx, `${path}/onSuccess`) }),
+    ...(step.onFailure && { onFailure: resolveActions(step.onFailure, 'failure', ctx, `${path}/onFailure`) }),
     ...(step.outputs && { outputs: parseOutputs(step.outputs, `${path}/outputs`) }),
   };
 
@@ -1207,7 +1229,12 @@ function resolveFormats(schema: JsonSchema, options: ArazzoGenerateOptions): Jso
 }
 
 /** The rest of the generateTool pipeline, after depth truncation (so on a tree of its own): names → trims → target */
-function shapeSchema(schema: JsonSchema, options: ArazzoGenerateOptions, isInputRoot: boolean): JsonSchema {
+function shapeSchema(
+  schema: JsonSchema,
+  options: ArazzoGenerateOptions,
+  isInputRoot: boolean,
+  run: RunBudget,
+): JsonSchema {
   let resolved = schema;
   dropSchemaNames(resolved);
   if (options.stripExamples) resolved = SchemaBuilder.stripExamples(resolved);
@@ -1229,7 +1256,7 @@ function shapeSchema(schema: JsonSchema, options: ArazzoGenerateOptions, isInput
     }
   }
   if (options.target) {
-    resolved = applyClientTarget(resolved, options.target, { maxNodes: resolveSchemaLimits(options).maxNodes });
+    resolved = run.applyTarget(resolved, options.target, resolveSchemaLimits(options).maxNodes);
   }
   return resolved;
 }
@@ -1244,7 +1271,8 @@ function buildWorkflowTool(
   ctx: BuildContext,
   wPath: string,
 ): { tool: McpOpenAPITool; findings: SpecDiagnostic[] } {
-  const options = ctx.generateOptions;
+  const { generateOptions: options, run } = ctx;
+  run.next();
   const findings: SpecDiagnostic[] = [];
 
   // The generateTool pipeline: formats → depth → trims → target. As there, a
@@ -1283,12 +1311,15 @@ function buildWorkflowTool(
   // kept once it fits the budget
   const resolvedInputs =
     workflow.inputs !== undefined
-      ? resolveInputRefs(workflow.inputs, ctx.doc.components, `${wPath}/inputs`, new Set(), new Map())
+      ? resolveInputRefs(workflow.inputs, ctx.doc.components, `${wPath}/inputs`, new Set(), ctx.resolvedInputs)
       : undefined;
   let inputsAtMaxDepth: JsonSchema | undefined;
   const convertInputs = (depth: number): JsonSchema => {
     if (inputsAtMaxDepth) return inputsAtMaxDepth;
-    const raw = toJsonSchema(resolvedInputs as SchemaObject, { maxDepth: depth, maxNodes });
+    const sharedBudget = { nodes: 0, maxNodes: Infinity };
+    const raw = run.counting(sharedBudget, () =>
+      toJsonSchema(resolvedInputs as SchemaObject, { maxDepth: depth, maxNodes, sharedBudget }),
+    );
     if (depth === maxDepth) inputsAtMaxDepth = raw;
     return raw;
   };
@@ -1299,12 +1330,12 @@ function buildWorkflowTool(
     const input = fit('input schema', `${wPath}/inputs`, (depth) => {
       const raw = convertInputs(depth);
       return {
-        raw: SchemaBuilder.truncateDepth(raw, depth, { maxNodes }),
-        truncated: SchemaBuilder.truncateDepth(resolveFormats(raw, options), depth, { maxNodes }),
+        raw: run.truncate(raw, depth, maxNodes),
+        truncated: run.truncate(resolveFormats(raw, options), depth, maxNodes),
       };
     });
     rawInputSchema = input.raw;
-    inputSchema = shapeSchema(input.truncated, options, true);
+    inputSchema = shapeSchema(input.truncated, options, true, run);
   } else {
     inputSchema = { type: 'object', properties: {} };
   }
@@ -1316,9 +1347,9 @@ function buildWorkflowTool(
     const derived = deriveOutputsSchema(outputs, stepIRs, () =>
       resolvedInputs === undefined ? undefined : convertInputs(depth),
     );
-    return derived && SchemaBuilder.truncateDepth(resolveFormats(derived, options), depth, { maxNodes });
+    return derived && run.truncate(resolveFormats(derived, options), depth, maxNodes);
   });
-  const outputSchema = output && shapeSchema(output, options, false);
+  const outputSchema = output && shapeSchema(output, options, false, run);
 
   const maxLength = maxToolNameLength(options.maxToolNameLength);
   const name = normalizeToolName(workflow.workflowId, maxLength, workflow.workflowId);
@@ -1354,14 +1385,14 @@ function buildWorkflowTool(
     ...(rawInputSchema !== undefined && { inputSchema: rawInputSchema }),
     ...(workflow.dependsOn && { dependsOn: workflow.dependsOn }),
     ...(workflow.parameters && {
-      parameters: resolveParameters(workflow.parameters, ctx.doc.components, undefined, `${wPath}/parameters`),
+      parameters: resolveParameters(workflow.parameters, ctx, undefined, `${wPath}/parameters`),
     }),
     steps: stepIRs,
     ...(workflow.successActions && {
-      successActions: resolveActions(workflow.successActions, 'success', ctx.doc.components, `${wPath}/successActions`),
+      successActions: resolveActions(workflow.successActions, 'success', ctx, `${wPath}/successActions`),
     }),
     ...(workflow.failureActions && {
-      failureActions: resolveActions(workflow.failureActions, 'failure', ctx.doc.components, `${wPath}/failureActions`),
+      failureActions: resolveActions(workflow.failureActions, 'failure', ctx, `${wPath}/failureActions`),
     }),
     ...(workflow.outputs && { outputs: parseOutputs(workflow.outputs, `${wPath}/outputs`) }),
   };
@@ -1390,10 +1421,12 @@ function buildWorkflowTool(
   };
 
   if (options.emitTypeSignatures) {
+    run.hold(inputSchema, outputSchema, rawInputSchema);
     tool.metadata.typescript = emitToolTypeScript(name, description, inputSchema, outputSchema, {
       maxDepth: Math.max(1, options.maxSchemaDepth ?? 10),
     });
   }
+  run.keep(tool);
   return { tool, findings };
 }
 
@@ -1457,12 +1490,21 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
   checkCycles(dependsEdges, 'dependsOn chain');
   checkCycles(nestedEdges, 'workflow invocation');
 
+  // One source loaded with `secureDefaults` is enough to have its limit. The generators count what they make for the
+  // steps against the same budget
+  const secureDefaults = [...sources.generators.values()].some((generator) => generator['options'].secureDefaults);
+  const generateOptions = { ...options.generateOptions };
+  const run = runBudget(generateOptions, secureDefaults);
+  shareRunBudget(generateOptions, run);
   const ctx: BuildContext = {
     doc,
     sources,
-    generateOptions: options.generateOptions ?? {},
+    generateOptions,
     workflowIds,
     operationCache: new Map(),
+    resolvedInputs: new Map(),
+    reused: { sizes: new Map(), values: 0 },
+    run,
   };
 
   const tools: McpOpenAPITool[] = [];

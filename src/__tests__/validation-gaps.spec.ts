@@ -290,6 +290,30 @@ describe('what a request cannot say is a warning', () => {
       expect(await found(document, { ...options, baseUrl: '' })).toHaveLength(3);
     });
 
+    it('a server URL gets its query or fragment from the first text that has one, however long it is written out', async () => {
+      const long = 'x'.repeat(300_000);
+      const variables = { x: { default: long }, q: { default: '1?2#3' }, f: { default: '#?' }, none: {}, number: { default: 1 } };
+      const servers = [
+        ['{x}'.repeat(100_000), undefined],
+        [`${'{x}'.repeat(100_000)}{q}`, 'query'],
+        ['{x}{f}{q}', 'fragment'],
+        ['{q}#', 'query'],
+        ['#{q}', 'fragment'],
+        ['{unknown?}{none}{number}{}{toString}', undefined],
+        ['{open?', 'query'],
+      ].map(([rest, part]) => ({ server: { url: `https://h.test/${rest}`, variables }, part }));
+
+      const generator = await OpenAPIToolGenerator.fromJSON(
+        documentWith({ root: { servers: servers.map(({ server }) => server) } }),
+        options,
+      );
+      await generator.generateTools();
+      const parts = generator.getDiagnostics().map(({ path, message }) => [path, /must not have a (\w+)/.exec(message)?.[1]]);
+      expect(parts).toEqual(
+        servers.flatMap(({ part }, index) => (part === undefined ? [] : [[`/servers/${index}/url`, part]])),
+      );
+    });
+
     it('a path with a fragment, but not one with a query, which is sent', async () => {
       const get = { operationId: 'p', responses: ok };
       const paths = { '/bucket#acl': { get }, '/feed?format=json': { get: { ...get, operationId: 'q' } } };

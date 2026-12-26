@@ -145,8 +145,7 @@ function sanitizeMeta(value: unknown, budget: CopyBudget): Record<string, unknow
  * icon sanitization and the generator's `info['x-logo']` inheritance.
  */
 export function isAllowedIconSrc(src: string): boolean {
-  const lower = src.toLowerCase();
-  return lower.startsWith('https:') || lower.startsWith('data:');
+  return /^(?:https|data):/i.test(src);
 }
 
 /** Keep only well-formed icon entries: objects with an `https:`/`data:`

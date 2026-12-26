@@ -66,7 +66,14 @@ import {
 } from 'openapi-spec';
 import type { ParserOptions } from '@apidevtools/json-schema-ref-parser';
 import type { FileHandle } from 'node:fs/promises';
-import { isNeverSchema, isPresentSchema, isReferenceObject, shareReadings, type KeywordReadings } from './types';
+import {
+  isNeverSchema,
+  isPresentSchema,
+  isReferenceObject,
+  shareMemory,
+  type ConversionMemory,
+  type SchemaConversionOptions,
+} from './types';
 import {
   ParameterResolver,
   analyzeParameters,
@@ -93,7 +100,6 @@ import {
   SchemaBuilder,
   fitSchemaDepth,
   positiveOr,
-  resolveMaxTotalSchemaNodes,
   resolveSchemaLimits,
   stepWithinBudget,
 } from './schema-builder';
@@ -104,7 +110,6 @@ import {
   isAllowedIconSrc,
   resolveExtensionEnabled,
 } from './annotations';
-import { applyClientTarget } from './client-targets';
 import { applyOverlayActions } from './overlay';
 import type { OverlayDocument, UnmatchedAction } from './overlay';
 import { removeInvalidMcpHeaders } from './mcp-header';
@@ -160,6 +165,9 @@ import {
 } from './base-uri';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
+import { ReferenceLimitError, ReferenceLimits } from './reference-limits';
+import { readPathKey } from './request-url';
+import { isRunFailure, runBudget, type RunBudget } from './run-budget';
 import { assertBoundedOperations } from './shared-values';
 import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
 import { schemaFindings } from './schema-findings';
@@ -334,9 +342,6 @@ const skippedOperations = new WeakSet<object>();
 /** All conversions of one tool schema together may charge this many times `maxSchemaNodes`; truncation then cuts the result to it */
 const SHARED_CONVERSION_BUDGET_FACTOR = 4;
 
-/** Errors that end a whole `generateTools` run instead of one tool */
-const runFailures = new WeakSet<object>();
-
 /**
  * Apply the `secureDefaults` load preset: redirects off, external `$ref`
  * resolution disabled. Explicitly-set options always win over the preset.
@@ -412,6 +417,9 @@ function isLocalFileRef(url: string): boolean {
  *   `invalid-document` (a referenced document that is not JSON or YAML),
  *   `base-too-long` (a relative reference in a document whose retrieval URI
  *   is too long to be used);
+ * - in the document and what it references: `too-complex` (following the
+ *   references copies far more than the documents hold, see
+ *   src/reference-limits.ts);
  * - `unreadable`: any other failure.
  */
 type RefRule =
@@ -430,6 +438,7 @@ type RefRule =
   | 'invalid-document'
   | 'base-too-long'
   | 'too-many-documents'
+  | 'too-complex'
   | 'unreadable';
 
 /** Why a reference cannot be read, for `ExternalRefError`. */
@@ -620,6 +629,42 @@ function workingDirectoryForms(): string[] {
 }
 
 /**
+ * `text` with a folder above the working directory, where a path in it starts, shown as `<working directory>/../`:
+ * `../x.json` resolves to one, which tells as much. The root tells nothing.
+ */
+function hideFoldersAbove(text: string): string {
+  const above = (folder: string): string => folder.slice(0, folder.lastIndexOf('/', folder.length - 2) + 1);
+  let hidden = text;
+  let label = WORKING_DIRECTORY;
+  for (
+    let folders = workingDirectoryForms().map(above);
+    folders.some((folder) => folder.length > 1);
+    folders = folders.map(above)
+  ) {
+    label += '../';
+    for (const folder of folders) {
+      const pattern = folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      hidden = hidden.replace(
+        new RegExp(`(^|[\\s"]|file://)${pattern}`, 'g'),
+        (_match, before: string) => before + label,
+      );
+    }
+  }
+  return hidden;
+}
+
+/**
+ * A message of `$RefParser` as an error shows it: it names documents by their full URL or path, and like an
+ * `ExternalRefError` it shows no query, no user information and no working directory.
+ */
+function scrubMessage(message: string): string {
+  const relative = workingDirectoryForms().reduce((text, form) => text.split(form).join(WORKING_DIRECTORY), message);
+  return hideFoldersAbove(relative).replace(/[^\s"]+/g, (word) =>
+    word.includes('/') ? redactUserInfo(withoutQuery(word)) : word,
+  );
+}
+
+/**
  * An external reference that cannot be read, thrown from a `$RefParser`
  * resolver (and carried out as the `cause` of its error) or before it runs:
  * its message names the reference, where it is, the base it was resolved
@@ -659,8 +704,12 @@ class ExternalRefError extends Error {
         redactUserInfo(withoutQuery(text)),
       );
     const base =
-      target.baseUrl === undefined ? undefined : scrub(hash === -1 ? target.baseUrl : target.baseUrl.slice(0, hash));
-    const resolved = scrub(target.url);
+      target.baseUrl === undefined
+        ? undefined
+        : hideFoldersAbove(scrub(hash === -1 ? target.baseUrl : target.baseUrl.slice(0, hash)));
+    // What an absolute reference resolves to is what the document says, and stays: another text would confirm a guess
+    const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference ?? '');
+    const resolved = isAbsolute ? scrub(target.url) : hideFoldersAbove(scrub(target.url));
     const reference = target.reference === undefined ? undefined : scrub(target.reference);
     const quote = (text: string): string => describeValue(text, REF_TEXT_MAX_LENGTH);
     const what =
@@ -711,6 +760,9 @@ function dereferenceError(error: unknown, classes: RefParserErrorClasses = {}): 
       refError = cause;
       break;
     }
+    if (cause instanceof ReferenceLimitError) {
+      return new ParseError(`${DEREFERENCE_ERROR_PREFIX}${cause.message}`, { rule: 'too-complex' satisfies RefRule });
+    }
     cause = cause.cause;
   }
   if (refError !== undefined) {
@@ -726,7 +778,7 @@ function dereferenceError(error: unknown, classes: RefParserErrorClasses = {}): 
     : is(classes.MissingPointerError) || is(classes.InvalidPointerError)
       ? 'missing-target'
       : 'unreadable';
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = scrubMessage(error instanceof Error ? error.message : String(error));
   return new ParseError(`${DEREFERENCE_ERROR_PREFIX}${messageText(detail, DEREFERENCE_ERROR_MAX_LENGTH)}`, { rule });
 }
 
@@ -871,19 +923,6 @@ function orderedReads(limits: ReadLimits): OrderedReads {
       return pastDeadline();
     },
   };
-}
-
-/** The JSON values in `roots`, counted without recursion */
-function countJsonValues(roots: unknown[]): number {
-  let count = 0;
-  const stack = [...roots];
-  while (stack.length > 0) {
-    const value = stack.pop();
-    if (value === undefined) continue;
-    count++;
-    if (value !== null && typeof value === 'object') for (const child of Object.values(value)) stack.push(child);
-  }
-  return count;
 }
 
 /** Does the schema tree contain an array without maxItems? Cycle-safe. */
@@ -1109,15 +1148,43 @@ function matchesGlob(glob: string, path: string): boolean {
   return positions.has(tokens.length);
 }
 
-/** A path key and each glob are matched as a client sends them: `%61` is `a`, any other escape upper-cased */
-function matchesAnyGlob(path: string, globs: string[]): boolean {
-  const canonicalPath = normalizeEscapes(path);
-  return globs.some((glob) => matchesGlob(normalizeEscapes(glob), canonicalPath));
+/** One UTF-8 character as its escapes, or an ASCII character a URL parser escapes in a path, but for `{` and `}` */
+const ESCAPED_CHARACTER =
+  /%[CD][0-9A-F]%[89AB][0-9A-F]|%E[0-9A-F](?:%[89AB][0-9A-F]){2}|%F[0-4](?:%[89AB][0-9A-F]){3}|%(?:20|22|3C|3E|5E|60)/g;
+
+/**
+ * A path key or a glob as the two are compared: what a client sends alike is alike. `%61` is `a`, `%C3%A4` is `ä`,
+ * `%20` a space, and any other escape is upper-cased.
+ */
+function comparablePath(text: string): string {
+  return normalizeEscapes(text).replace(ESCAPED_CHARACTER, (escapes) => {
+    try {
+      return decodeURIComponent(escapes);
+    } catch {
+      return escapes;
+    }
+  });
 }
 
-/** Whether the path globs of the options select a path */
+/** Whether a glob matches one of the forms of a path key */
+function matchesAnyGlob(forms: string[], globs: string[]): boolean {
+  const paths = [...new Set(forms.map(comparablePath))];
+  return globs.some((glob) => {
+    const comparable = comparablePath(glob);
+    return paths.some((path) => matchesGlob(comparable, path));
+  });
+}
+
+/**
+ * Whether the path globs of the options select a path. A key can hold what is no part of the path (a query, a
+ * fragment, a tab): `includePaths` takes it as written, while `excludePaths` also takes the path a request is sent to, so
+ * that `/admin` leaves out `/admin?all=1` and `/admin#x` too.
+ */
 function matchesPathFilters(path: string, { includePaths, excludePaths }: GenerateOptions): boolean {
-  return (!includePaths || matchesAnyGlob(path, includePaths)) && !(excludePaths && matchesAnyGlob(path, excludePaths));
+  return (
+    (!includePaths || matchesAnyGlob([path], includePaths)) &&
+    !(excludePaths && matchesAnyGlob([path, readPathKey(path).path], excludePaths))
+  );
 }
 
 /**
@@ -1257,8 +1324,8 @@ export class OpenAPIToolGenerator {
   private validation?: Promise<ValidationResult>;
   /** Whether a schema of the document can bring a name into a tool, once that is known (`holdsSchemaNames`) */
   private schemaNames?: boolean;
-  /** What the keywords of the document's schemas hold, read once for all tools */
-  private readonly keywordReadings: KeywordReadings = new WeakMap();
+  /** What converting the document's schemas found out about them, kept for all tools */
+  private readonly conversionMemory: ConversionMemory = { readings: new WeakMap(), tooLarge: new WeakMap() };
   /** Whether the findings on the document's schemas are recorded, with `validate: false` (validation finds them itself) */
   private schemasRead = false;
   /** Diagnostics in the order first noticed, keyed by `diagnosticKey`; at most `MAX_DIAGNOSTICS` */
@@ -2310,6 +2377,7 @@ export class OpenAPIToolGenerator {
     const { copy, targets } = prepared;
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
     const limits = this.options.refResolution;
+    const work = new ReferenceLimits();
     const reads = orderedReads({
       maxDocuments: positiveOr(limits.maxDocuments, DEFAULT_MAX_REFERENCED_DOCUMENTS),
       maxTotalBytes: positiveOr(limits.maxTotalBytes, DEFAULT_MAX_REFERENCED_BYTES),
@@ -2319,10 +2387,14 @@ export class OpenAPIToolGenerator {
       refParser = await import('@apidevtools/json-schema-ref-parser');
       const refParserOptions: ParserOptions = {
         ...this.buildRefParserOptions(reads),
+        parse: work.parsers(refParser.getJsonSchemaRefParserDefaultOptions().parse),
         dereference: {
+          // Called for every value it walks, only to be counted
+          excludedPathMatcher: (path: string, value?: unknown) => work.walked(path, value),
           // Where each `$ref` is replaced, for a value that must be given back as written (see
           // src/reference-sites.ts). Called for every replacement, a circular one included
           onDereference: (ref, value, parent, key) => {
+            work.placed(value);
             // Both are passed for every replacement; the type leaves them optional
             /* c8 ignore next */
             if (parent && key !== undefined) recordReferenceSite(parent, key, ref, value);
@@ -2331,10 +2403,12 @@ export class OpenAPIToolGenerator {
       };
       const root = await this.refParserRoot();
       const putBack = setAside(targets, refParserScopesIds(copy));
+      work.read(copy);
+      const parser = work.watch(new refParser.default());
       // Without a base URI, as in earlier releases: relative refs resolve against the working directory
       this.dereferencedDocument = (await (root === undefined
-        ? refParser.default.dereference(copy, refParserOptions)
-        : refParser.default.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
+        ? parser.dereference(copy, refParserOptions)
+        : parser.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
       putBack(this.dereferencedDocument);
       // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
       const document = this.dereferencedDocument;
@@ -2463,7 +2537,7 @@ export class OpenAPIToolGenerator {
   private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
     const document = this.bounded(this.getDocument(), true, resolveSchemaLimits(options).maxNodes);
     const usedNames = new Set<string>();
-    const schemaNodes = this.schemaNodeBudget(options);
+    const run = runBudget(options, this.options.secureDefaults);
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
     const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
@@ -2513,7 +2587,7 @@ export class OpenAPIToolGenerator {
           // The entry found by the walk is built directly: looking it up again
           // per operation would make a large path item quadratic
           const responses = options.namingStrategy?.toolNameGenerator && copyOf(entry.operation.responses);
-          let tool = this.buildToolGuarded(pathStr, pathItem, entry, options);
+          let tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
           const { name } = tool;
           // Resolve tool-name collisions (e.g. duplicate operationIds) with a
           // stable, content-derived suffix — the (method, path) pair is unique
@@ -2542,7 +2616,7 @@ export class OpenAPIToolGenerator {
               };
             }
           }
-          schemaNodes.charge(tool);
+          run.keep(tool);
           usedNames.add(tool.name);
           const declared = responses ? { ...entry, operation: { ...entry.operation, responses } } : entry;
           generated = {
@@ -2552,7 +2626,7 @@ export class OpenAPIToolGenerator {
             ...(tool.name !== name && { takenName: name }),
           };
         } catch (error: unknown) {
-          if (runFailures.has(error as object)) throw error;
+          if (isRunFailure(error)) throw error;
           // It can quote the document: nothing a terminal or a log obeys is printed, and no more than this
           /* c8 ignore next */
           const reason = messageText(error instanceof Error ? error.message : String(error), DEREFERENCE_ERROR_MAX_LENGTH);
@@ -2647,29 +2721,10 @@ export class OpenAPIToolGenerator {
     if (!entry) {
       throw new GenerationError(`Operation not found: ${operationLabel(String(method), pathStr)}`, { path: pathStr, method });
     }
-    const tool = this.buildToolGuarded(pathStr, pathItem, entry, options);
-    this.schemaNodeBudget(options).charge(tool);
+    const run = runBudget(options, this.options.secureDefaults);
+    const tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
+    run.keep(tool);
     return tool;
-  }
-
-  /** Counts the schema nodes of the tools of one run against `maxTotalSchemaNodes` */
-  private schemaNodeBudget(options: GenerateOptions): { charge(tool: McpOpenAPITool): void } {
-    const limit = resolveMaxTotalSchemaNodes(options.maxTotalSchemaNodes, this.options.secureDefaults);
-    let total = 0;
-    return {
-      charge: (tool) => {
-        if (limit === Infinity) return;
-        total += countJsonValues([tool.inputSchema, tool.outputSchema, tool.metadata.responseStream?.itemSchema]);
-        if (total <= limit) return;
-        const error = new SchemaError(
-          `The generated tools hold more than ${limit} schema nodes (maxTotalSchemaNodes); generation stops. ` +
-            'Filter the operations, lower maxSchemaDepth or maxSchemaNodes, or raise maxTotalSchemaNodes.',
-          { maxTotalSchemaNodes: limit },
-        );
-        runFailures.add(error);
-        throw error;
-      },
-    };
   }
 
   /**
@@ -2797,15 +2852,18 @@ export class OpenAPIToolGenerator {
    * nesting convert. Truncation and the steps after it (trims, client
    * targets, type signatures) recurse once per level they keep, so only a
    * maxSchemaDepth in the hundreds or more can overflow the call stack.
+   * A text too long for one string is a `SchemaError` too: a type declaration
+   * writes an indent before each line of each description.
    */
   private buildToolGuarded(
     pathStr: string,
     pathItem: unknown,
     entry: OperationEntry,
     options: GenerateOptions,
+    run: RunBudget,
   ): McpOpenAPITool {
     try {
-      return this.buildTool(pathStr, pathItem as PathItemObject, entry, options);
+      return this.buildTool(pathStr, pathItem as PathItemObject, entry, options, run);
     } catch (error: unknown) {
       if (error instanceof RangeError && /call stack/i.test(error.message)) {
         const { maxDepth } = resolveSchemaLimits(options);
@@ -2813,6 +2871,12 @@ export class OpenAPIToolGenerator {
           `Schemas of ${operationLabel(entry.method, pathStr)} are nested too deeply to process at maxSchemaDepth ` +
             `${maxDepth} (maximum call stack size exceeded); lower maxSchemaDepth.`,
           { path: pathStr, method: entry.method, maxSchemaDepth: maxDepth },
+        );
+      }
+      if (error instanceof RangeError && /string length/i.test(error.message)) {
+        throw new SchemaError(
+          `The texts of ${operationLabel(entry.method, pathStr)} are too long for one string; set maxDescriptionLength.`,
+          { path: pathStr, method: entry.method },
         );
       }
       throw error;
@@ -3193,7 +3257,9 @@ export class OpenAPIToolGenerator {
     loadedPathItem: PathItemObject,
     loadedEntry: OperationEntry,
     options: GenerateOptions,
+    run: RunBudget,
   ): McpOpenAPITool {
+    run.next();
     const document = this.getDocument();
     const { pathItem, entry: readEntry } = this.withReferencesRead(loadedPathItem, loadedEntry);
     // The conversion of a Swagger 2.0 document leaves out `parameters` that are no list, so the 2.0 document is asked
@@ -3295,7 +3361,7 @@ export class OpenAPIToolGenerator {
     const { maxDepth: maxSchemaDepth, maxNodes: maxSchemaNodes } = resolveSchemaLimits(options);
     const schemaConversion = (depth: number) => {
       const sharedBudget = { nodes: 0, maxNodes: maxSchemaNodes * SHARED_CONVERSION_BUDGET_FACTOR };
-      shareReadings(sharedBudget, this.keywordReadings);
+      shareMemory(sharedBudget, this.conversionMemory);
       return { maxDepth: depth, maxNodes: maxSchemaNodes, sharedBudget };
     };
 
@@ -3309,7 +3375,6 @@ export class OpenAPIToolGenerator {
       ...options.formatResolvers,
     };
     const hasFormatResolvers = Object.keys(formatResolvers).length > 0;
-    const truncateOptions = { maxNodes: maxSchemaNodes };
     // Each schema (input, output, stream item) is converted, its formats
     // resolved, and cut at maxSchemaDepth or, when that exceeds the node
     // budget, at the deepest depth that fits. A conversion at maxSchemaDepth
@@ -3319,7 +3384,7 @@ export class OpenAPIToolGenerator {
     // the budget is tried as what `lighter` leaves of it first.
     const fit = <T>(
       what: string,
-      convert: (depth: number) => T,
+      convert: (conversion: SchemaConversionOptions) => T,
       schemaOf: (converted: T) => JsonSchema | undefined,
       lighter: (converted: T, schema: JsonSchema) => JsonSchema | undefined = () => undefined,
     ): { converted: T; finished: JsonSchema | undefined; depth: number } => {
@@ -3329,7 +3394,8 @@ export class OpenAPIToolGenerator {
         (depth) => {
           let prepared = atMaxDepth;
           if (!prepared) {
-            const converted = convert(depth);
+            const conversion = schemaConversion(depth);
+            const converted = run.counting(conversion.sharedBudget, () => convert(conversion));
             const schema = schemaOf(converted);
             const formatted = schema && hasFormatResolvers ? resolveSchemaFormats(schema, formatResolvers) : schema;
             prepared = { converted, formatted };
@@ -3340,7 +3406,7 @@ export class OpenAPIToolGenerator {
             formatted &&
             stepWithinBudget(
               formatted,
-              (schema) => SchemaBuilder.truncateDepth(schema, depth, truncateOptions),
+              (schema) => run.truncate(schema, depth, maxSchemaNodes),
               () => lighter(converted, formatted),
             );
           return { converted, finished };
@@ -3373,10 +3439,10 @@ export class OpenAPIToolGenerator {
     // Resolve parameters
     const input = fit(
       'input schema',
-      (depth) =>
+      (conversion) =>
         new ParameterResolver(options.namingStrategy, {
           includeExamples: options.includeExamples,
-          schemaConversion: schemaConversion(depth),
+          schemaConversion: conversion,
         }).resolve(
           resolvedOperation,
           pathParameters,
@@ -3415,13 +3481,13 @@ export class OpenAPIToolGenerator {
     }
     const output = fit(
       'output schema',
-      (depth) => new ResponseBuilder(options, schemaConversion(depth)).build(operation.responses),
+      (conversion) => new ResponseBuilder(options, conversion).build(operation.responses),
       (schema) => schema,
     );
     const outputSchema = output.converted;
     const stream = fit(
       'stream item schema',
-      (depth) => new ResponseBuilder(options, schemaConversion(depth)).buildStream(operation.responses),
+      (conversion) => new ResponseBuilder(options, conversion).buildStream(operation.responses),
       (responseStream) => responseStream?.itemSchema,
     );
     const responseStream = stream.converted;
@@ -3552,18 +3618,15 @@ export class OpenAPIToolGenerator {
     // exactly what the targeted client accepts)
     if (options.target) {
       // Inlining local $refs expands each definition once per reference: bounded like the schemas
-      const targetOptions = { maxNodes: maxSchemaNodes };
       const { target } = options;
       const trimmedInputSchema = resolvedInputSchema;
       resolvedInputSchema = stepWithinBudget(
         trimmedInputSchema,
-        (schema) => applyClientTarget(schema, target, targetOptions),
+        (schema) => run.applyTarget(schema, target, maxSchemaNodes),
         () => withoutBodyExamples(inputSchema, trimmedInputSchema),
       );
-      if (resolvedOutputSchema) {
-        resolvedOutputSchema = applyClientTarget(resolvedOutputSchema, options.target, targetOptions);
-      }
-      if (itemSchema) itemSchema = applyClientTarget(itemSchema, options.target, targetOptions);
+      if (resolvedOutputSchema) resolvedOutputSchema = run.applyTarget(resolvedOutputSchema, target, maxSchemaNodes);
+      if (itemSchema) itemSchema = run.applyTarget(itemSchema, target, maxSchemaNodes);
     }
 
     // Optional compact response summary appended to the description
@@ -3577,6 +3640,8 @@ export class OpenAPIToolGenerator {
 
     // TypeScript call contract (computed on the FINAL schemas)
     if (options.emitTypeSignatures) {
+      // A declaration repeats the texts of both schemas
+      run.hold(resolvedInputSchema, resolvedOutputSchema, itemSchema);
       metadata.typescript = emitToolTypeScript(name, finalDescription, resolvedInputSchema, resolvedOutputSchema, {
         // Print at least as deep as the schemas were truncated, so the
         // emitted types never collapse levels the schema still carries.
@@ -3608,11 +3673,16 @@ export class OpenAPIToolGenerator {
     // so only they count — a wide body must not exhaust the budget
     const copyEntry = (entry: ParameterMapper): ParameterMapper => {
       const copy = { ...entry } as Record<string, unknown>;
+      // Made for this tool, and the same in each entry: a copy for each would be entries times certificates
+      const certificates = entry.security?.clientCertificates;
+      if (certificates) copy['security'] = { ...entry.security, clientCertificates: [] };
       for (const key of Object.keys(copy)) {
         const value = copy[key];
         if (value !== null && typeof value === 'object') copy[key] = copyValue(value, 'A parameter mapper entry');
       }
-      return copy as unknown as ParameterMapper;
+      const copied = copy as unknown as ParameterMapper;
+      if (certificates) copied.security!.clientCertificates = certificates;
+      return copied;
     };
 
     // MCP `_meta`: generated operation entry (opt-in) + extension pass-through (always)
@@ -4088,9 +4158,8 @@ export class OpenAPIToolGenerator {
       const schemes: unknown = this.getDocument().components?.securitySchemes;
       for (const declared of isSpecObject(schemes) ? Object.values(schemes) : []) {
         const scheme = this.readReference(declared);
-        if (isSpecObject(scheme) && scheme['type'] === 'apiKey' && scheme['in'] === 'header') {
-          names.add(String(scheme['name']).toLowerCase());
-        }
+        if (!isSpecObject(scheme) || scheme['type'] !== 'apiKey' || scheme['in'] !== 'header') continue;
+        if (typeof scheme['name'] === 'string') names.add(scheme['name'].toLowerCase());
       }
       this.apiKeyHeaderNames = names;
     }

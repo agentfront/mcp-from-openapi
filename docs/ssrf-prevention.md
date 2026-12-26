@@ -320,7 +320,7 @@ Failed to dereference OpenAPI document: Cannot read $ref "<reference>" [at "<poi
 - `<reference>` is the `$ref` as written, `<base>` what it was resolved against and `<resolved>` the URL or path it became. For a file base, `<base>` and `<resolved>` are local paths. The document's author may read the message, so none of the three shows:
   - a query, shown as `?...`, because a URL can carry a token there;
   - user information, shown as `***`, also where resolving moved it into a path (percent-encoded or not);
-  - the process working directory, shown as `<working directory>/`.
+  - the process working directory, shown as `<working directory>/`, and the folders above it, shown as `<working directory>/../`.
   A name that resolves to an internal address is refused without naming the address. `at "<pointer>"` is added when the reference resolver says where in the document the reference is (it does not for a document declaring 3.1, or one with no base).
 - Each quoted part is cut at 256 characters and written with control and bidirectional characters escaped, because the document controls all of them, in the message and in `error.context` alike.
 - The `<hint>` appears only when the document has no base URI and the reference is relative.
@@ -343,7 +343,7 @@ try {
 }
 ```
 
-`rule` is always there. `reference`, `base` and `resolved` come with the rules that name a reference, and `path`, the JSON Pointer of the `$ref` in the document being loaded (`/paths/~1pets/get/responses/200/content/application~1json/schema`), when the resolver or the library knows it: in the entry document it always does. For a document declaring 3.1, or with a root `$id` or `$schema`, the resolver names the `$id` scope instead of the `$ref`, so the library takes the entry document's first `$ref` to the document that could not be read (one read serves them all); only a relative root `$id` with no base URI to resolve it against leaves such a reference without a `path`. The raw error is not kept in `context`. A failure the library cannot tie to a reference (`invalid-document`, `missing-target` in a referenced document, `unreadable`) keeps the resolver's message and has only `rule`.
+`rule` is always there. `reference`, `base` and `resolved` come with the rules that name a reference, and `path`, the JSON Pointer of the `$ref` in the document being loaded (`/paths/~1pets/get/responses/200/content/application~1json/schema`), when the resolver or the library knows it: in the entry document it always does. For a document declaring 3.1, or with a root `$id` or `$schema`, the resolver names the `$id` scope instead of the `$ref`, so the library takes the entry document's first `$ref` to the document that could not be read (one read serves them all); only a relative root `$id` with no base URI to resolve it against leaves such a reference without a `path`. The raw error is not kept in `context`. A failure the library cannot tie to a reference (`invalid-document`, `missing-target` in a referenced document, `unreadable`) keeps the resolver's message, cleaned the same way (no query, no user information, no working directory), and has only `rule`; `too-complex` has only `rule` too.
 
 | `rule` | The reference could not be read because | To allow it |
 |--------|-----------------------------------------|-------------|
@@ -362,6 +362,7 @@ try {
 | `missing-target` | A pointer leads nowhere: in the document itself (a reference by its own URI, see [above](#references-to-the-document-itself)), in a referenced document (`Missing $ref pointer "#/nothing". Token "nothing" does not exist.`), or a plain-name fragment | Fix the pointer |
 | `invalid-document` | A referenced document is not JSON or YAML | |
 | `base-too-long` | A relative reference of a document whose retrieval URI is longer than 2,048 characters | See [Length limits](#length-limits) |
+| `too-complex` | Replacing the references would copy or read far more than the documents hold: more than 1,000,000 copied values, or more than 1,000,000 steps and 8 for each value (real APIs need up to 3). A `$ref` or `$id` whose address, with the keys above it, has more than 14,000 characters is refused too (the longest in a real API has 372). Only a document with a `$ref` to another document can fail so, also when that one is left unread (`secureDefaults`) | Put the whole API into one document: there a `$ref` is replaced without a copy, and nothing is limited |
 | `unreadable` | Anything else (`Invalid URL`) | |
 
 `generator.validate()` does not throw for these: it returns `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`. See [API Reference](./api-reference.md#instance-methods).

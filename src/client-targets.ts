@@ -121,12 +121,13 @@ function walkSchema(node: JsonSchema, visit: (node: SchemaRecord) => SchemaRecor
  * thrown, as the result could not be walked safely.
  */
 export function inlineLocalRefs(schema: JsonSchema, options: ClientTargetOptions = {}): JsonSchema {
-  /* c8 ignore next -- guard for degenerate root schemas */
-  if (!isSchemaObject(schema)) return schema;
+  return inlineWithin(schema, inliningBudget(options.maxNodes));
+}
 
-  const limit = options.maxNodes;
+/** The budget of one `inlineLocalRefs`. Internal: with `inlineWithin`, its caller knows what it copied */
+export function inliningBudget(limit: number | undefined): CopyBudget {
   const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
-  const budget: CopyBudget = {
+  return {
     maxNodes,
     nodes: 0,
     exceeded: () => {
@@ -138,6 +139,13 @@ export function inlineLocalRefs(schema: JsonSchema, options: ClientTargetOptions
       );
     },
   };
+}
+
+/** `inlineLocalRefs` within `budget`. Internal */
+export function inlineWithin(schema: JsonSchema, budget: CopyBudget): JsonSchema {
+  /* c8 ignore next -- guard for degenerate root schemas */
+  if (!isSchemaObject(schema)) return schema;
+
   // A value not walked as a schema: copied, so occurrences share nothing, and counted
   const copyValue = (value: unknown, key: string): unknown => {
     if (value === null || typeof value !== 'object') {
@@ -598,8 +606,12 @@ export function applyClientTarget(
   target: ClientTarget,
   options: ClientTargetOptions = {},
 ): JsonSchema {
-  let result = inlineLocalRefs(schema, options);
-  result = ensureArrayItems(result);
+  return applyTargetRules(inlineLocalRefs(schema, options), target);
+}
+
+/** `applyClientTarget` for a schema whose local `$ref`s are inlined. Internal */
+export function applyTargetRules(schema: JsonSchema, target: ClientTarget): JsonSchema {
+  let result = ensureArrayItems(schema);
 
   if (target === 'gemini') {
     // Gemini never sees `x-variants`: its nested collapse handles the root

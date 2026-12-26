@@ -12,6 +12,12 @@ import { RequestBuildError } from './errors';
 import type { McpOpenAPITool } from './types';
 
 /**
+ * The most characters the defaults of its variables can make of a server URL. A default can name other variables, so a
+ * document of 10 KB could otherwise make a URL that fills the memory with every request.
+ */
+const MAX_SERVER_URL_LENGTH = 65_536;
+
+/**
  * The tool's first server URL, with `{variable}` replaced by its default. A variable without a default is left in place,
  * and {@link readBaseUrl} refuses it.
  */
@@ -27,8 +33,17 @@ function serverUrlOf(tool: McpOpenAPITool): string {
   }
   let url = server.url;
   for (const [name, variable] of Object.entries(server.variables ?? {})) {
-    // A function: `$&` and the like in a default are text, not a pattern
-    if (typeof variable?.default === 'string') url = url.replaceAll(`{${name}}`, () => variable.default);
+    if (typeof variable?.default !== 'string') continue;
+    const parts = url.split(`{${name}}`);
+    if (parts.length === 1) continue;
+    if (url.length + (parts.length - 1) * (variable.default.length - name.length - 2) > MAX_SERVER_URL_LENGTH) {
+      throw new RequestBuildError(
+        `The defaults of its variables make the server URL longer than ${MAX_SERVER_URL_LENGTH} characters; pass an explicit baseUrl`,
+        { baseUrl: shownBase(server.url) },
+        'INVALID_BASE_URL',
+      );
+    }
+    url = parts.join(variable.default);
   }
   return url;
 }
@@ -93,13 +108,26 @@ export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): 
   return base;
 }
 
+/** Where the spaces and control characters begin that `text` ends with */
+function endOf(text: string): number {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) <= 0x20) end--;
+  return end;
+}
+
 /**
  * The key of a path as a request sends it: the path, and the query the document wrote behind it (empty without one),
- * both with their `{name}` expressions. A fragment is never sent, so it is left out. A `%` that begins no escape is
- * `%25`. What stands in an expression is a name, so nothing in it is read.
+ * both with their `{name}` expressions. A fragment is never sent, so it is left out, and so is what a URL parser drops:
+ * tabs and line breaks (`/\t/host` is `//host`, `/.\t.` is `/..`), and the spaces and control characters the key ends
+ * with. Before a query or a fragment they are kept, as the escapes a parser writes (`/a ?x=1` is `/a%20?x=1`): what is
+ * left out may put them at the end. A `%` that begins no escape is `%25`. What stands in an expression is a name, so
+ * nothing in it is read.
  */
 export function readPathKey(key: string): { path: string; query: string } {
-  const text = key.replace(/\{[^{}]*\}|%(?![0-9A-Fa-f]{2})/g, (match) => (match === '%' ? '%25' : match));
+  const read = key
+    .replace(/\{[^{}]*\}|[\t\n\r]/g, (match) => (match.startsWith('{') ? match : ''))
+    .replace(/\{[^{}]*\}|%(?![0-9A-Fa-f]{2})/g, (match) => (match === '%' ? '%25' : match));
+  const text = read.slice(0, endOf(read));
   let end = text.length;
   let mark = -1;
   for (const { 0: found, index } of text.matchAll(/\{[^{}]*\}|[?#]/g)) {
@@ -109,9 +137,11 @@ export function readPathKey(key: string): { path: string; query: string } {
     }
     if (found === '?' && mark === -1) mark = index;
   }
-  return mark === -1
-    ? { path: text.slice(0, end), query: '' }
-    : { path: text.slice(0, mark), query: text.slice(mark + 1, end) };
+  const kept = (part: string): string => part.slice(0, endOf(part)) + encodeURIComponent(part.slice(endOf(part)));
+  return {
+    path: kept(text.slice(0, mark === -1 ? end : mark)),
+    query: mark === -1 ? '' : kept(text.slice(mark + 1, end)),
+  };
 }
 
 /** What stands behind the first `?` of a URL, empty without one */

@@ -27,6 +27,7 @@ tools.forEach((tool) => {
       method: httpRequest.method,
       headers: { 'Content-Type': 'application/json', ...httpRequest.headers },
       body: httpRequest.body,
+      redirect: 'manual', // it can lead to another host, which must not get the credentials
     });
     return response.json();
   });
@@ -190,6 +191,7 @@ const resolved = await resolver.resolve(tool.mapper, context);
 
 const response = await fetch(url, {
   headers: { ...resolved.headers },
+  redirect: 'manual', // it can lead to another host, which must not get the credentials
 });
 ```
 

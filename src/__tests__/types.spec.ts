@@ -3,7 +3,7 @@
  */
 
 import { OpenAPIToolGenerator } from '../generator';
-import { isReferenceObject, shareReadings, toJsonSchema } from '../types';
+import { isReferenceObject, shareMemory, toJsonSchema, type ConversionMemory } from '../types';
 import type { SchemaObject, ReferenceObject } from '../types';
 
 describe('isReferenceObject', () => {
@@ -1025,6 +1025,41 @@ describe('toJsonSchema charges every keyword it copies (issue #50)', () => {
   });
 });
 
+describe('toJsonSchema remembers what is too large, for conversions that share a memory', () => {
+  const wide = { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } } };
+  const convertWith = (memory: ConversionMemory, maxDepth: number, maxNodes: number, sharedNodes = Infinity) => {
+    const sharedBudget = { nodes: 0, maxNodes: sharedNodes };
+    shareMemory(sharedBudget, memory);
+    let message = 'converted';
+    try {
+      toJsonSchema(wide, { maxDepth, maxNodes, sharedBudget });
+    } catch (error: unknown) {
+      message = (error as Error).message;
+    }
+    return { message, nodes: sharedBudget.nodes };
+  };
+
+  it('fails at once at the depth and budget that failed before, with the same error', () => {
+    const memory: ConversionMemory = { readings: new WeakMap(), tooLarge: new WeakMap() };
+    const first = convertWith(memory, 5, 5);
+    expect(first).toEqual({ message: expect.stringMatching(/node budget of 5 /), nodes: expect.any(Number) });
+    expect(first.nodes).toBeGreaterThan(5);
+    expect(convertWith(memory, 5, 5)).toEqual({ message: first.message, nodes: 0 });
+
+    // At any other depth or budget the schema is converted
+    expect(convertWith(memory, 6, 5).nodes).toBeGreaterThan(5);
+    expect(convertWith(memory, 0, 5)).toEqual({ message: 'converted', nodes: 5 });
+    expect(convertWith(memory, 5, 100).message).toBe('converted');
+    expect(convertWith(memory, 6, 5).nodes).toBe(0);
+  });
+
+  it('but not when only the budget all conversions of a tool share was used up', () => {
+    const memory: ConversionMemory = { readings: new WeakMap(), tooLarge: new WeakMap() };
+    expect(convertWith(memory, 5, 100, 4).message).toMatch(/node budget of 4 /);
+    expect(convertWith(memory, 5, 100).message).toBe('converted');
+  });
+});
+
 describe('toJsonSchema reads the keywords of a schema once (issue #115)', () => {
   /** A schema that counts how often the names of its `required` are looked at */
   const counted = (extra: object = {}) => {
@@ -1046,10 +1081,10 @@ describe('toJsonSchema reads the keywords of a schema once (issue #115)', () => 
 
   it('and for all conversions told to share what they read, but no others', () => {
     const { reads, schema } = counted();
-    const readings = new WeakMap();
+    const memory: ConversionMemory = { readings: new WeakMap(), tooLarge: new WeakMap() };
     for (let tool = 0; tool < 3; tool++) {
       const sharedBudget = { nodes: 0, maxNodes: 100 };
-      shareReadings(sharedBudget, readings);
+      shareMemory(sharedBudget, memory);
       toJsonSchema(schema, { sharedBudget });
       toJsonSchema(schema, { sharedBudget });
     }

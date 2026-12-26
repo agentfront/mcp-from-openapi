@@ -122,6 +122,7 @@ await fetch(request.url, {
   method: request.method,
   headers: request.headers,
   body: request.body as BodyInit,
+  redirect: "manual", // a redirect can lead to another host, which must not get the credentials
 });
 ```
 
@@ -151,6 +152,7 @@ for (const tool of await generator.generateTools({ target: "claude" })) {
       // JSON where the API has it: an output schema describes the JSON answer
       headers: { Accept: "application/json, */*;q=0.8", ...request.headers },
       body: request.body as RequestInit["body"],
+      redirect: "manual",
     });
     const text = await response.text();
     // Without a body (a 204), the status is all there is to tell

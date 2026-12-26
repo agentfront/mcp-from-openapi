@@ -156,7 +156,10 @@ describe('overlay targets with recursive descent', () => {
     const document: Record<string, unknown> = { openapi: '3.0.3' };
     document['\u202Eloop'] = document;
     expect(() => applyOverlay(document, overlay('$.openapi'))).toThrow(
-      new OverlayError('The document cannot be copied to apply the overlay: it holds a cycle, a value JSON cannot hold, or nesting too deep', {}),
+      new OverlayError(
+        'The document cannot be copied to apply the overlay: it holds a cycle, a value JSON cannot hold, or nesting too deep',
+        {},
+      ),
     );
   });
 });

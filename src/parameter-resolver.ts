@@ -736,25 +736,29 @@ export class ParameterResolver {
     // A choice of requirement objects: no scheme is required on its own
     const choice = alternatives.length > 1;
     const optional = alternatives.some((alternative) => alternative.length === 0);
-    const certificateSchemes = new Set(
-      alternatives.flat().flatMap((requirement) => (requirement.type === 'mutualTLS' ? [requirement.scheme] : [])),
-    );
-    const clientCertificates = [...certificateSchemes].map((scheme) => ({
-      scheme,
-      alternatives: alternatives.flatMap((alternative, index) =>
-        alternative.some((requirement) => requirement.scheme === scheme) ? [index] : [],
-      ),
-    }));
+    // The alternatives that name each scheme, with the scopes the first requirement of each asks for: read once, as a
+    // document can have thousands of alternatives and schemes
+    const namings = new Map<string, Array<{ index: number; scopes: string[] }>>();
+    const certificateSchemes = new Set<string>();
+    alternatives.forEach((alternative, index) => {
+      for (const { scheme, type, scopes } of alternative) {
+        if (type === 'mutualTLS') certificateSchemes.add(scheme);
+        const naming = namings.get(scheme) ?? [];
+        if (naming.length === 0) namings.set(scheme, naming);
+        else if (naming[naming.length - 1].index === index) continue;
+        naming.push({ index, scopes: scopes ?? [] });
+      }
+    });
+    const clientCertificates = [...namings]
+      .filter(([scheme]) => certificateSchemes.has(scheme))
+      .map(([scheme, naming]) => ({ scheme, alternatives: naming.map(({ index }) => index) }));
     for (const secReq of securityRequirements) {
       const { scheme, type, name: apiKeyName, in: apiKeyIn, scopes } = secReq;
       // A scheme named in several alternative requirements is one credential
       if (seen.has(scheme)) continue;
       seen.add(scheme);
 
-      const naming = alternatives.flatMap((alternative, index) => {
-        const requirement = alternative.find((candidate) => candidate.scheme === scheme);
-        return requirement ? [{ index, scopes: requirement.scopes ?? [] }] : [];
-      });
+      const naming = namings.get(scheme) ?? [];
       const scopesDiffer = new Set(naming.map((named) => JSON.stringify(named.scopes))).size > 1;
       const securityInfo: SecurityParameterInfo = {
         scheme,

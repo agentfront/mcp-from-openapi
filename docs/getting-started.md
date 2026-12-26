@@ -406,6 +406,7 @@ const response = await fetch(request.url, {
   method: request.method,
   headers: { 'Content-Type': 'application/json', ...request.headers },
   body: request.body,
+  redirect: 'manual', // it can lead to another host, which must not get the credentials
 });
 ```
 

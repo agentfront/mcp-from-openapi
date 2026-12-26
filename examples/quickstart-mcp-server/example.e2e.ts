@@ -109,10 +109,35 @@ describe('example: quickstart-mcp-server', () => {
     }
   });
 
+  it('does not follow a redirect, which would take the API key to another host', async () => {
+    const other = createLoopbackServer(() => handler);
+    const elsewhere = await other.listen();
+    const redirecting = createLoopbackServer(() => (_req, res) => {
+      res.writeHead(302, { location: `${elsewhere}/widgets/w1` });
+      res.end();
+    });
+    const { server } = await createMcpServer({ spec, apiBaseUrl: await redirecting.listen(), auth: { apiKey: 'secret-key' } });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'example-client', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      expect(await client.callTool({ name: 'getWidget', arguments: { widgetId: 'w1' } })).toMatchObject({
+        isError: true,
+        content: [{ type: 'text', text: 'HTTP 302' }],
+      });
+      expect(redirecting.requests.map((request) => request.headers['x-api-key'])).toEqual(['secret-key']);
+      expect(other.requests).toEqual([]);
+    } finally {
+      await client.close();
+      await server.close();
+      await Promise.all([other.close(), redirecting.close()]);
+    }
+  });
+
   describe('cookies from the security context', () => {
     // A server and a connected client for one set of credentials
-    async function connect(auth: Parameters<typeof createMcpServer>[0]['auth']) {
-      const { server } = await createMcpServer({ spec, apiBaseUrl, auth });
+    async function connect(auth: Parameters<typeof createMcpServer>[0]['auth'], document = spec) {
+      const { server } = await createMcpServer({ spec: document, apiBaseUrl, auth });
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
       await server.connect(serverTransport);
       const client = new Client({ name: 'example-client', version: '1.0.0' });
@@ -151,6 +176,21 @@ describe('example: quickstart-mcp-server', () => {
       try {
         await client.callTool({ name: 'getProfile', arguments: {} });
         expect(loopback.requests.at(-1)!.headers.cookie).toBe('sid=from-context; session=s1');
+      } finally {
+        await close();
+      }
+    });
+
+    it('sends the context cookie, not a value the model gives for a cookie parameter of its name', async () => {
+      const parameters = [
+        { name: 'session', in: 'cookie', schema: { type: 'string' } },
+        { name: 'locale', in: 'cookie', schema: { type: 'string' } },
+      ];
+      const paths = { '/notes': { get: { operationId: 'notes', parameters, responses: { '200': { description: 'OK' } } } } };
+      const { client, close } = await connect({ cookies: { session: 's1' } }, { ...spec, paths });
+      try {
+        await client.callTool({ name: 'notes', arguments: { session: 'mine', locale: 'en' } });
+        expect(loopback.requests.at(-1)!.headers.cookie).toBe('locale=en; session=s1');
       } finally {
         await close();
       }
