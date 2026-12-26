@@ -86,7 +86,7 @@ const pet = report.tools.find((tool) => tool.name === 'deletePet');
 - `fixes` holds each kind of issue that costs points once, with the number of `tools` that have it and what the score of the document would `gain` if none had it. The errors that limit the score to 50 come first. Their gain is what lifting the limit gives; with both of them, both have to be fixed before the score rises. The gain of `no-tool` is the most there is to gain: what else the operation lacks shows once it makes a tool.
 - An operation that makes no tool has no `name`, and the reason is the message of its `no-tool` issue. A path whose `$ref` was not read has no `method` either, and is there whichever tags, methods or ids the options select.
 - `message`, `hint`, `name` and `pointer` are safe to print to a terminal: text of the document in them is cut, and its control characters are escaped. A CI runner obeys more than a terminal does, such as `##[command]` anywhere in a line, which [the example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) breaks up. `title` and `path` are as the document has them.
-- `rubricVersion` is the version of the rules (`SCORE_RUBRIC_VERSION`). Compare scores only between reports with the same one.
+- `rubricVersion` is the version of the rules (`SCORE_RUBRIC_VERSION`). [Compare scores](#new-solved-or-still-open) only between reports with the same one.
 - Tokens are estimates, characters divided by 4 without the escapes JSON adds. `tokens` leaves out what a model does not read, so it is lower than the total of [`analyzeToolSet`](./curation.md#token-budgets), which counts titles, annotations and output schemas too.
 
 ## Fix, Then Score Again
@@ -125,7 +125,27 @@ const overlays = {
 };
 const after = await (await OpenAPIToolGenerator.fromYAML(spec, { overlays })).score();
 after.score; // 85
+
+const changes = compareScores(before, after);
+changes.gain; // 40
+changes.new; // []
+changes.solved.map((issue) => `${issue.name}: ${issue.code}`);
+// ['createOrder: missing-description', 'createOrder: untyped-body']
+changes.open.map((issue) => `${issue.name}: ${issue.code}`);
+// ['createOrder: missing-error-response', 'createOrder: missing-response-schema']
 ```
+
+### New, Solved or Still Open
+
+`compareScores(before, after)` compares two reports, so that nobody has to read the old issues again:
+
+- `new` holds the issues only `after` has. A CI job can refuse those and let the old ones wait. [The example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) does it for two versions of a spec: `node examples/score/changes.mjs before.yaml openapi.yaml`.
+- `solved` holds the issues only `before` has, and `open` those both have. `pointsBefore` says what an open one cost before, as it can have become better or worse.
+- An issue has the `name`, `method`, `path` and `pointer` of its tool. One without them concerns the whole document. Those come first, then most points first.
+- An operation is the same when its method and path are, or else the name of its tool, or else its path without the version and the names of its parameters. So a new `operationId`, a move from `/v1` to `/v2` or an `{id}` that is now an `{orderId}` makes no issue new. The issues of an operation that came are `new`, and `added` lists its pointer. One that went solves nothing: `removed` lists it. Nor does one that makes no tool any more, whose only issue is `no-tool`. A path whose `$ref` was not read stands for all of its operations.
+- Score both with the same options and the same version of the library. `sameRules` is `false` when the reports have another `rubricVersion`: an issue can then be new although nothing changed in the document.
+
+A report is plain data: keep it with `JSON.stringify` to compare with it later.
 
 ## Every Issue
 

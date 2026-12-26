@@ -92,6 +92,8 @@ export type { LintResult, LintFinding, LintSeverity } from './lint';
 // Agent-readiness score (`generator.score()`)
 export { SCORE_RUBRIC_VERSION, SCORE_WEIGHTS } from './score';
 export type { ScoreReport, ToolScore, ScoreIssue, ScoreFix, ScoreCategory, ScoreGrade } from './score';
+export { compareScores } from './score-changes';
+export type { ScoreChange, ScoreChanges } from './score-changes';
 
 // Error exports
 export { OpenAPIToolError, LoadError, SsrfError, ParseError, ValidationError, GenerationError, SchemaError, RequestBuildError, OverlayError, ArazzoError } from './errors';

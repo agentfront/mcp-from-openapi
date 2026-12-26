@@ -398,6 +398,32 @@ interface ToolScore {
 }
 ```
 
+### compareScores
+
+What is new, solved and still open between two reports of `generator.score()`. See [New, Solved or Still Open](./score.md#new-solved-or-still-open).
+
+```typescript
+compareScores(before: ScoreReport, after: ScoreReport): ScoreChanges
+
+interface ScoreChanges {
+  sameRules: boolean; // both reports have the same rubricVersion
+  gain: number; // after.score - before.score
+  new: ScoreChange[]; // issues only `after` has
+  solved: ScoreChange[]; // issues only `before` has
+  open: ScoreChange[]; // issues both have, with pointsBefore
+  added: string[]; // operations only `after` has (JSON Pointers)
+  removed: string[]; // operations only `before` has
+}
+
+interface ScoreChange extends ScoreIssue {
+  name?: string; // the tool; absent for an issue about the whole document, as are the next three
+  method?: string;
+  path?: string;
+  pointer?: string;
+  pointsBefore?: number;
+}
+```
+
 ### toSdkTool
 
 Shape a tool for the official MCP SDK's `registerTool(name, config, handler)` — pass the SDK v2 `fromJsonSchema` to wrap schemas; without it, raw JSON Schemas are returned.
