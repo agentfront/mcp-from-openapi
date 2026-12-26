@@ -93,6 +93,8 @@ An `in: querystring` parameter is different: it is read in every version, like t
 
 YAML reads an unquoted `openapi: 3.1` as the number `3.1`, which is `malformed`: a version has three parts, so write `openapi: 3.1.0`. An unquoted `swagger: 2.0` is the number `2`, and is recognised as Swagger 2.0.
 
+A list, a map or a date as a key is its text, as it stands in the document: a template that is not filled in, `version: {{ version }}`, is read as `{ "{ version }": null }`, and no field of an API description has such a key.
+
 A document with both `openapi` and `swagger` is read by its `openapi` field; `swagger` is ignored and a `CONFLICTING_VERSION_FIELDS` warning is recorded.
 
 ## Swagger 2.0
