@@ -105,3 +105,27 @@ describe('the length of a name', () => {
     expect(refusal(credential, 'k').code).toBe('UNSUPPORTED_VALUE');
   });
 });
+
+describe('a path value the path names more than once', () => {
+  const tool = toolWith({ type: 'path' }, `/t${'/{v}'.repeat(10)}?a={v}&b={v}`);
+
+  it('is written in each place', () => {
+    expect(buildHttpRequest(tool, { v: 'x' }).url).toBe(`https://api.test/t${'/x'.repeat(10)}?a=x&b=x`);
+  });
+
+  it('counts as text the request repeats', () => {
+    const text = 'x'.repeat(381_300);
+
+    expect(buildHttpRequest(tool, { v: text }).url.length).toBeGreaterThan(4_500_000);
+    expect(refusal(tool, `${text}xx`)).toMatchObject({ code: 'UNSUPPORTED_VALUE', context: { param: 'v', location: 'path' } });
+  });
+
+  it('is a name of at most 8,192 characters behind the path too', () => {
+    const named = toolWith({}, `/t?${'n'.repeat(8_193)}=1`);
+
+    expect(refusal(named, 1)).toMatchObject({
+      code: 'UNSUPPORTED_VALUE',
+      message: 'The query in the path of this tool has a name of 8193 characters; a name has at most 8192',
+    });
+  });
+});

@@ -71,6 +71,35 @@ describe('a query in the key of a path', () => {
     });
   });
 
+  it('is shown as the document writes it where a parameter has no value, with the names of those', () => {
+    const one: ParameterMapper = { inputKey: 'one', type: 'path', key: 'one', required: false };
+
+    expect(refusal(() => urlOf('/a/{one}/{two}?x=1&ref={three}&of={one}', [one], { one: 'value' }))).toMatchObject({
+      code: 'UNRESOLVED_PATH_PARAMETER',
+      message: "Unresolved path parameters remain in '/a/{one}/{two}?x=1&ref={three}&of={one}': '{two}', '{three}'",
+      context: { path: '/a/{one}/{two}?x=1&ref={three}&of={one}' },
+    });
+  });
+
+  it('reads a `&`, a `=` or a `?` in an expression as a part of the name', () => {
+    const named = (key: string): ParameterMapper => ({ inputKey: key, type: 'path', key, required: true });
+    const mapper = [named('a&b'), named('c=d'), named('e?f')];
+    const input = { 'a&b': 'v&w', 'c=d': 'x', 'e?f': 'y' };
+
+    expect(urlOf('/a/{e?f}?{a&b}=1&{c=d}=2&z={a&b}', mapper, input)).toBe('https://api.test/v1/a/y?v%26w=1&x=2&z=v%26w');
+    expect(refusal(() => urlOf('/a?{a&b}=1&q=2', [...mapper, query('q')], { ...input, 'a&b': 'q' })).code).toBe(
+      'RESERVED_NAME',
+    );
+  });
+
+  it('writes an apostrophe of the input as `%27`, as a URL parser does, and leaves one of the document', () => {
+    const id: ParameterMapper = { inputKey: 'id', type: 'path', key: 'id', required: true };
+    const url = urlOf("/a/{id}?of='x'&ref={id}", [id, query('q'), query("o'")], { id: "b'c", q: "it's", "o'": 1 });
+
+    expect(url).toBe("https://api.test/v1/a/b'c?of='x'&ref=b%27c&q=it%27s&o%27=1");
+    expect(new URL(url).searchParams.get('q')).toBe("it's");
+  });
+
   it('gives way to a parameter of its name that has a value, and stays where it has none', () => {
     const tool = [query('format'), query('q')];
 

@@ -152,6 +152,37 @@ export function readPathKey(key: string): { path: string; query: string } {
   };
 }
 
+/** A `{name}` expression of a path's key, `name` as its group */
+const EXPRESSION = /\{([^{}]*)\}/g;
+
+/** The names of the `{name}` expressions in a text of a path's key */
+export function expressionsOf(text: string): string[] {
+  return Array.from(text.matchAll(EXPRESSION), ([, name]) => name);
+}
+
+/** A text of a path's key with what `valueOf` gives for the name of each expression; one it gives nothing for is kept */
+export function fillExpressions(text: string, valueOf: (name: string) => string | undefined): string {
+  return text.replace(EXPRESSION, (expression, name: string) => valueOf(name) ?? expression);
+}
+
+/** The places of a character in a text of a path's key. In an expression it is a part of a name, so none is there. */
+function placesOf(character: '/' | '&' | '=', text: string): number[] {
+  const places: number[] = [];
+  for (const { 0: found, index } of text.matchAll(/\{[^{}]*\}|[/&=]/g)) if (found === character) places.push(index);
+  return places;
+}
+
+/** A path's key, or the query behind it, in its segments (`/`) or its pairs (`&`) */
+export function splitKey(text: string, separator: '/' | '&'): string[] {
+  const places = placesOf(separator, text);
+  return [...places, text.length].map((end, index) => text.slice(index === 0 ? 0 : places[index - 1] + 1, end));
+}
+
+/** The name of a pair of the query behind a path's key, as the document writes it */
+export function nameTextOf(pair: string): string {
+  return pair.slice(0, placesOf('=', pair)[0]);
+}
+
 /** What stands behind the first `?` of a URL, empty without one */
 export function queryOf(url: string): string {
   const mark = url.indexOf('?');
@@ -162,4 +193,9 @@ export function queryOf(url: string): string {
 export function readPairs(query: string): Array<[name: string, value: string]> {
   // The `&`: `URLSearchParams` takes a `?` off the beginning, which here is a part of the first name
   return [...new URLSearchParams(`&${query}`)];
+}
+
+/** The name a server reads in a pair, none in an empty text */
+export function nameOfPair(pair: string): string | undefined {
+  return readPairs(pair)[0]?.[0];
 }

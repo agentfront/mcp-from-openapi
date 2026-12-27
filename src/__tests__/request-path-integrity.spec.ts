@@ -42,6 +42,24 @@ describe('a path value cannot change which resource a request names', () => {
     },
   );
 
+  it.each([
+    [memberTool, { projectId: '42', memberId: '..' }, 'has an empty or dot segment', 'memberId'],
+    [memberTool, { projectId: '', memberId: '42' }, 'has an empty or dot segment', 'projectId'],
+    [toolFor('/{a}/b/{memberId}', [pathParameter('a'), pathParameter('memberId')]), { a: '', memberId: '42' }, "must start with a single '/'", 'a'],
+    [toolFor('{a}/{memberId}', [pathParameter('a'), pathParameter('memberId')]), { a: '42', memberId: '7' }, "must start with a single '/'", 'a'],
+  ])('names the parameter and shows the template, not the values of the others: %#', (tool, input, problem, param) => {
+    const build = () => buildHttpRequest(tool, input);
+
+    expect(build).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_PATH',
+        message: expect.stringMatching(new RegExp(`${problem}.*: path parameter '${param}' \\(input key '${param}'\\)$`)),
+        context: { template: JSON.stringify(tool.metadata.path), param, inputKey: param, location: 'path' },
+      }),
+    );
+    expect(build).not.toThrow(/42/);
+  });
+
   it('keeps a value with a `;` when a segment stands before it', () => {
     for (const [memberId, sent] of [
       ['a;v=1', 'a%3Bv%3D1'],

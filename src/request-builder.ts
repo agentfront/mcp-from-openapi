@@ -1,6 +1,17 @@
 import type { McpOpenAPITool, ParameterLocation, ParameterMapper } from './types';
-import { RequestBuildError, type RequestBuildErrorCode } from './errors';
-import { queryOf, readBaseUrl, readPairs, readPathKey, shown } from './request-url';
+import { RequestBuildError, printable, type RequestBuildErrorCode } from './errors';
+import {
+  expressionsOf,
+  fillExpressions,
+  nameOfPair,
+  nameTextOf,
+  queryOf,
+  readBaseUrl,
+  readPairs,
+  readPathKey,
+  shown,
+  splitKey,
+} from './request-url';
 import { describeValue, isDotSegment, isHttpToken, isRefusedMethod, setOwnProperty, wireMethod } from 'openapi-spec';
 import {
   FORM_URLENCODED,
@@ -138,7 +149,7 @@ class RepeatedText {
     this.left -= length * Math.max(0, times);
     if (this.left >= 0) return;
     throw new RequestBuildError(
-      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it`,
+      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, and a path value in each place that names it`,
       { param, location, ...context },
       'UNSUPPORTED_VALUE',
     );
@@ -218,6 +229,11 @@ function keepReserved(encoded: string): string {
   return encoded.replace(KEPT_ESCAPE, (escape) => KEPT_BY_ESCAPE[escape]).replace(/%25([0-9A-Fa-f]{2})/g, '%$1');
 }
 
+/** A percent-encoded text as the query of an http(s) URL holds it: `encodeURIComponent` leaves `'`, which a URL parser escapes there */
+function inQuery(encoded: string): string {
+  return encoded.replaceAll("'", '%27');
+}
+
 /**
  * Percent-encode one URL component (RFC 3986). With `allowReserved` (a query
  * value only), reserved expansion as {@link ALLOW_RESERVED_KEPT} defines it.
@@ -225,7 +241,8 @@ function keepReserved(encoded: string): string {
 function percentEncode(value: string, param: string, location: string, allowReserved?: boolean): string {
   assertWellFormed(value, param, location);
   const encoded = encodeURIComponent(value);
-  return allowReserved ? keepReserved(encoded) : encoded;
+  if (allowReserved) return keepReserved(encoded);
+  return location === 'query' ? inQuery(encoded) : encoded;
 }
 
 /**
@@ -1943,25 +1960,42 @@ function writeMultipart(parts: MultipartPart[], declared: string): WrittenBody {
  */
 const STARTS_WITH_PARAMETERS = /^(?:(?:\.|%2e)?(?:;|%3b)|\};)/i;
 
+/** What a path parameter puts in the path */
+interface PathValue {
+  mapper: ParameterMapper;
+  text: string;
+  /** It stands in the path already: a template can name a parameter more than once */
+  isPlaced: boolean;
+}
+
 /**
  * Refuse a resolved path that leaves the origin, holds a dot segment, or loses a segment its template has. `outline` is
- * the template with a mark for each value: `*`, or `};` for one of style matrix, which starts with a `;` of its own.
+ * the template with a mark for each value: `*`, or `};` for one of style matrix, which starts with a `;` of its own. The
+ * message shows the template and names the parameter: the path holds the values of the others too.
  */
-function assertPathNamesTemplateResource(template: string, outline: string, path: string): void {
-  if (!/^\/(?![/\\])/.test(path)) {
+function assertPathNamesTemplateResource(
+  template: string,
+  outline: string,
+  path: string,
+  values: ReadonlyMap<string, PathValue>,
+): void {
+  const quoted = describeValue(template);
+  const fail = (problem: string, segment: number): never => {
+    const names = expressionsOf(splitKey(template, '/')[segment] ?? '');
+    const mapper = values.get(names[0])?.mapper;
     throw new RequestBuildError(
-      `The request path must start with a single '/': ${describeValue(path)}`,
-      { path: describeValue(path) },
+      `${problem}${mapper ? `: path parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}')` : ''}`,
+      { template: quoted, ...(mapper && { param: mapper.key, inputKey: mapper.inputKey, location: 'path' }) },
       'INVALID_PATH',
     );
+  };
+  if (!/^\/(?![/\\])/.test(path)) {
+    fail(`The request path of the template ${quoted} must start with a single '/'`, path.startsWith('/') ? 1 : 0);
   }
   // A URL parser reads a backslash in an http(s) path as `/`; only a template can hold one (a value with one is refused)
   if (path.includes('\\')) {
-    throw new RequestBuildError(
-      `The request path ${describeValue(path)} holds a backslash, which a URL reads as '/'`,
-      { path: describeValue(path) },
-      'INVALID_PATH',
-    );
+    const problem = `The request path of the template ${quoted} holds a backslash, which a URL reads as '/'`;
+    throw new RequestBuildError(problem, { template: quoted }, 'INVALID_PATH');
   }
   // A value holds no `/`, so both have the same segments
   const outlined = outline.split('/');
@@ -1972,11 +2006,7 @@ function assertPathNamesTemplateResource(template: string, outline: string, path
     const emptyAllowed = index === 0 || (index === lastIndex && outlined[index] === '');
     const name = withoutParameters(segment);
     if (isDotSegment(name) || (name === '' && !emptyAllowed)) {
-      throw new RequestBuildError(
-        `The request path ${describeValue(path)} has an empty or dot segment where its template ${describeValue(template)} names a resource`,
-        { path: describeValue(path), template: describeValue(template) },
-        'INVALID_PATH',
-      );
+      fail(`The request path has an empty or dot segment where its template ${quoted} names a resource`, index);
     }
   });
 }
@@ -2054,12 +2084,16 @@ export function buildHttpRequest(
 
   const allowPathSlashes = options.allowPathSlashes === true;
   const repeated = new RepeatedText();
-  let path = template.path;
-  let outline = template.path;
+  // The text each path parameter with a value puts in the path and in the query behind it
+  const pathValues = new Map<string, PathValue>();
   // The query the document wrote behind the path, sent as it stands there
-  let fixedQuery = template.query;
+  const writtenPairs = splitKey(template.query, '&');
   const fixed: TakenNames<string> = noNames();
-  for (const [name] of readPairs(fixedQuery)) takeName(fixed, name, 'the path of this tool');
+  for (const pair of writtenPairs) {
+    // An expression in a name is a part the input chooses
+    const name = nameOfPair(fillExpressions(nameTextOf(pair), () => '{}'));
+    if (name !== undefined) takeName(fixed, name, 'the path of this tool');
+  }
   for (const [name] of readPairs(queryOf(base))) takeName(fixed, name, 'the base URL');
   const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
@@ -2154,11 +2188,8 @@ export function buildHttpRequest(
                 mapper,
                 allowPathSlashes,
               );
-        // a function replacement: `$&`, `$1`, ... in a value are literal text
-        path = path.replaceAll(`{${mapper.key}}`, () => replacement);
-        // Only style matrix writes a `;`: that of a value is encoded
-        outline = outline.replaceAll(`{${mapper.key}}`, replacement.startsWith(';') ? '};' : '*');
-        fixedQuery = fixedQuery.replaceAll(`{${mapper.key}}`, () => replacement);
+        // The first entry with a value for a name fills its places
+        if (!pathValues.has(mapper.key)) pathValues.set(mapper.key, { mapper, text: replacement, isPlaced: false });
         break;
       }
 
@@ -2273,31 +2304,62 @@ export function buildHttpRequest(
     bodyObject = {};
   }
 
-  // `/f?{field}=x`: the input chooses this name, as it does those of an object, so it cannot be a reserved one either.
-  // A path value holds no `&` (it is encoded), so each pair stays in its place.
-  const nameOf = (pair: string): string | undefined => readPairs(pair)[0]?.[0];
-  const writtenPairs = template.query.split('&');
-  const fixedPairs = fixedQuery.split('&');
-  fixedPairs.forEach((pair, index) => {
-    const name = nameOf(pair);
-    if (name === undefined || name === nameOf(writtenPairs[index])) return;
-    const owner = tool.mapper.find(({ type, key }) => type === 'path' && writtenPairs[index].includes(`{${key}}`));
-    nameClaimer(owner!, namesIn('query'), { fixed })(name);
+  const place = (name: string): string | undefined => {
+    const value = pathValues.get(name);
+    if (value === undefined) return undefined;
+    if (value.isPlaced) repeated.take(value.text.length, 1, value.mapper.key, 'path');
+    value.isPlaced = true;
+    return value.text;
+  };
+  const path = fillExpressions(template.path, place);
+  const outline = fillExpressions(template.path, (name) => {
+    // Only style matrix writes a `;`: that of a value is encoded
+    const text = pathValues.get(name)?.text;
+    return text?.startsWith(';') ? '};' : text === undefined ? undefined : '*';
   });
 
   // A parameter or a credential with a value takes the place of the pair of its name in the fixed query
   const sentNames = new Set<string | undefined>(queryPairs.map(([name]) => name));
-  fixedQuery = fixedPairs.filter((_pair, index) => !sentNames.has(nameOf(writtenPairs[index]))).join('&');
+  const fixedPairs = writtenPairs
+    .map((written) => {
+      const pair = fillExpressions(written, (expression) => {
+        const text = place(expression);
+        return text === undefined ? undefined : inQuery(text);
+      });
+      const name = nameOfPair(pair);
+      if (name !== undefined && name.length > MAX_NAME_LENGTH) {
+        throw new RequestBuildError(
+          `The query in the path of this tool has a name of ${name.length} characters; a name has at most ${MAX_NAME_LENGTH}`,
+          { location: 'path' },
+          'UNSUPPORTED_VALUE',
+        );
+      }
+      // `/f?{field}=x`: the input chooses this name, as it does those of an object, so it cannot be a reserved one either
+      const chosenBy = expressionsOf(nameTextOf(written)).find((expression) => pathValues.has(expression));
+      if (name !== undefined && chosenBy !== undefined) {
+        nameClaimer(pathValues.get(chosenBy)!.mapper, namesIn('query'), { fixed })(name);
+      }
+      return { written, pair, isReplaced: chosenBy === undefined && sentNames.has(name) };
+    })
+    .filter(({ isReplaced }) => !isReplaced);
+  const fixedQuery = fixedPairs.map(({ pair }) => pair).join('&');
 
-  const unfilled = [path, fixedQuery].filter((part) => part.includes('{')).join('?');
-  if (unfilled !== '') {
+  if (path.includes('{') || fixedQuery.includes('{')) {
+    // As the document writes them, for they hold the values of the other parameters
+    const unfilled = [
+      ...(path.includes('{') ? [template.path] : []),
+      ...(fixedQuery.includes('{') ? [fixedPairs.map(({ written }) => written).join('&')] : []),
+    ].join('?');
+    const names = expressionsOf(unfilled);
+    const missing = names.filter((name) => !pathValues.has(name));
+    const list = missing.length === names.length ? '' : `: ${shown(missing.map((name) => `'{${name}}'`).join(', '))}`;
     throw new RequestBuildError(
-      `Unresolved path parameters remain in '${unfilled}'`,
-      { path: unfilled },
+      `Unresolved path parameters remain in '${shown(unfilled)}'${list}`,
+      { path: printable(shown(unfilled)) },
       'UNRESOLVED_PATH_PARAMETER',
     );
   }
-  assertPathNamesTemplateResource(template.path, outline, path);
+  assertPathNamesTemplateResource(template.path, outline, path, pathValues);
 
   if (bodyObject !== undefined) rawBody = bodyObject;
   // A form body's fields: each one's mapper entry (a flattened body) or the
