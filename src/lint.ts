@@ -3,6 +3,7 @@ import { isReferenceObject } from './types';
 import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
 import { LONGEST_KEY, once } from './once';
+import { pathEntries } from './operation-fields';
 import { undescribed } from './reference-sites';
 import { messageText, operationLabel } from './validator';
 import {
@@ -528,7 +529,7 @@ export function lintDocument(document: object): LintResult {
   // The operations, and the lists of additional ones, of the paths so far
   const seen = new WeakSet<object>();
   const paths = ownProperty(document, 'paths');
-  for (const [pathStr, pathItem] of Object.entries(isSpecObject(paths) ? paths : {}).sort(([a], [b]) =>
+  for (const [pathStr, pathItem] of pathEntries(isSpecObject(paths) ? paths : {}).sort(([a], [b]) =>
     a < b ? -1 : 1,
   )) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;

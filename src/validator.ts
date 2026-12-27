@@ -10,7 +10,7 @@ import {
 import { readSelfField } from './base-uri';
 import { ParseError, printable } from './errors';
 import { readPathKey } from './request-url';
-import { operationTextDiagnostics } from './operation-fields';
+import { operationTextDiagnostics, pathEntries } from './operation-fields';
 import { schemaFindings } from './schema-findings';
 import { assertBoundedParts } from './shared-parts';
 import { assertBoundedOperations } from './shared-values';
@@ -627,14 +627,15 @@ export class Validator {
     this.validateEntries(ownProperty(doc, 'security'), '/security', context);
 
     // Check paths
-    if (!doc.paths || Object.keys(doc.paths).length === 0) {
+    const paths = pathEntries(doc.paths);
+    if (paths.length === 0) {
       warnings.push({
         message: 'No paths defined in OpenAPI document',
         path: '/paths',
         code: 'NO_PATHS',
       });
     } else {
-      this.validatePaths(doc.paths, context);
+      this.validatePaths(paths, context);
     }
 
     // Swagger 2.0 `basePath`: the official schema requires a leading "/"
@@ -820,9 +821,9 @@ export class Validator {
   /**
    * Validate paths
    */
-  private validatePaths(paths: Record<string, any>, context: ValidationContext): void {
+  private validatePaths(paths: Array<[string, any]>, context: ValidationContext): void {
     const { errors, warnings } = context;
-    for (const [path, pathItem] of Object.entries(paths)) {
+    for (const [path, pathItem] of paths) {
       const pointer = jsonPointer('paths', path);
       const legacyBase = legacyPathBase(path);
       // The operations the declared version defines, as the generator reads them

@@ -197,6 +197,8 @@ import { classifyMediaType } from './media-type';
 import { once } from './once';
 import {
   fieldTypeDiagnostic,
+  pathEntries,
+  pathItemOf,
   readOperationFields,
   readScopes,
   scalarText,
@@ -2417,7 +2419,7 @@ export class OpenAPIToolGenerator {
     // OpenAPI 3.2, `query` and `additionalOperations` sorted by method. Stable
     // output across spec re-serializations keeps clients' prompt caches
     // effective. (object keys are unique, so the comparator never sees equal paths)
-    const sortedPaths = Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
+    const sortedPaths = pathEntries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
 
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
@@ -2579,7 +2581,7 @@ export class OpenAPIToolGenerator {
 
     // Own-property lookups: a path or method named `constructor` must not
     // resolve through the prototype chain. One lookup, constant time.
-    const pathItem = ownProperty(document.paths, pathStr);
+    const pathItem = pathItemOf(document.paths, String(pathStr));
     if (pathItem !== undefined) this.walkPathItem(pathStr, pathItem, false);
     const entry = getOperation(pathItem, method, { layout: this.operationLayout });
 
