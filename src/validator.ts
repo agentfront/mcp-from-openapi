@@ -12,6 +12,7 @@ import { ParseError, printable } from './errors';
 import { readPathKey } from './request-url';
 import { operationTextDiagnostics } from './operation-fields';
 import { schemaFindings } from './schema-findings';
+import { assertBoundedParts } from './shared-parts';
 import { assertBoundedOperations } from './shared-values';
 import {
   LATEST_SPEC_FAMILY,
@@ -539,20 +540,22 @@ export class Validator {
   }
 
   /**
-   * `TOO_MANY_SHARED_VALUES`: the operations of `document` share so many values that reading them for each one could
-   * take minutes, as only objects several places hold can say (a YAML alias, a `$ref` already replaced by what it
-   * names). The generator refuses the same documents (`assertBoundedOperations`), with a `ParseError`.
+   * `TOO_MANY_SHARED_VALUES`: the operations or schemas of `document` share so many values that reading them for each
+   * one could take minutes, as only objects several places hold can say (a YAML alias, a `$ref` already replaced by
+   * what it names). The generator refuses such documents with a `ParseError`: for the operations by the same rule
+   * (`assertBoundedOperations`), for the rest when it copies or dereferences what it loads.
    */
   private sharedValuesError(document: unknown): ValidationErrorDetail | undefined {
     const doc = asDocument(document);
     const context = this.contextOf(doc, true);
     try {
       assertBoundedOperations(doc, context.layout, (value) => this.resolveParameterRef(value, context), false);
+      assertBoundedParts(doc);
       return undefined;
     } catch (error: unknown) {
       /* c8 ignore next -- it throws nothing else */
       if (!(error instanceof ParseError)) throw error;
-      return { message: error.message, path: '/paths', code: 'TOO_MANY_SHARED_VALUES' };
+      return { message: error.message, code: 'TOO_MANY_SHARED_VALUES' };
     }
   }
 

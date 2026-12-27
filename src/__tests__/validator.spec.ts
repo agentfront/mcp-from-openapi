@@ -1572,7 +1572,7 @@ describe('version-aware validation (issue #55)', () => {
     const message = 'The operations of the document share more than 500000 values';
     const refused = {
       valid: false,
-      errors: [{ code: 'TOO_MANY_SHARED_VALUES', path: '/paths', message: expect.stringContaining(message) }],
+      errors: [{ code: 'TOO_MANY_SHARED_VALUES', message: expect.stringContaining(message) }],
     };
     const shared = (count: number, pathItem: object) =>
       doc('3.1.0', Object.fromEntries(Array.from({ length: count }, (_, i) => [`/p${i}`, pathItem])));
@@ -1664,6 +1664,17 @@ describe('version-aware validation (issue #55)', () => {
 
       const long = await validate(doc('3.0.3', { [`/${'p'.repeat(8_500_000)}`]: { get: { operationId: 'a', responses: ok } } }));
       expect(long).toMatchObject({ valid: true, errors: undefined, warnings: undefined });
+    });
+
+    it('tells about a server for each place that names it, and reads one that was changed again', async () => {
+      const server = { url: 'https://{h}.test', variables: { h: { default: 'a?b' } } };
+      const paths = { '/a': { get: { operationId: 'a', responses: ok, servers: [server] } } };
+      const document = { ...doc('3.0.3', paths), servers: [server, server] };
+      const said = async () => (await validate(document)).warnings?.map(({ code, path }) => `${code} ${path}`);
+      const places = ['/servers/0/url', '/servers/1/url', '/paths/~1a/get/servers/0/url'];
+      expect((await said())?.sort()).toEqual(places.map((path) => `INVALID_SERVER_URL ${path}`).sort());
+      server.variables.h.default = 'a';
+      expect(await said()).toBeUndefined();
     });
 
     it('caps warnings the same way', async () => {
