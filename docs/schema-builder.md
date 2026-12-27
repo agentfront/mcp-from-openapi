@@ -84,7 +84,7 @@ SchemaBuilder.merge([a, b]);
 // { type: "object", properties: { x: ..., y: ... }, required: ["x", "y"] }
 ```
 
-Empty input returns `{ type: "object" }`. Single schema returns it as-is.
+Empty input returns `{ type: "object" }`. A single schema is returned as it is, in a new root object. Schemas and keywords of another type than JSON Schema gives them (`null`, a `required` that is no list) add nothing.
 
 ### union
 
@@ -98,7 +98,9 @@ SchemaBuilder.union([
 // { oneOf: [{ type: "string" }, { type: "number" }] }
 ```
 
-Single schema returns it as-is (no unnecessary wrapping).
+A single schema is returned as it is, in a new root object (no unnecessary wrapping).
+
+What these two and the methods below do not change, their result shares with the schema you pass: write to a [`clone`](#clone) instead.
 
 ---
 
@@ -177,6 +179,8 @@ Deep clones a schema (JSON serialize/deserialize):
 const copy = SchemaBuilder.clone(schema);
 ```
 
+A schema that several others hold is written for each of them, as JSON has no way to share it, so a schema of a dereferenced document can be far larger as JSON than in memory. One of more than 50 million characters is refused with a `SchemaError`, and so is one that contains itself or is nested too deeply for JSON. `removeRefs`, `flatten` and `simplify` work on such a copy.
+
 ### removeRefs
 
 Recursively removes all `$ref` properties (use after dereferencing):
@@ -200,14 +204,27 @@ SchemaBuilder.flatten(schema, 5); // Custom max depth (default: 10)
 
 Bound a schema tree to a maximum nesting depth. Nodes at the limit keep scalar keywords but lose child schemas (`properties`, `items`, `additionalProperties`, compositions, `not`) and gain a `[Truncated: nested schema exceeds maxSchemaDepth]` description note. Above a cut that removed a constraint, a `not` or `if` is left out and a `oneOf` becomes `anyOf`, so the result refuses no value the input schema accepts. Non-mutating and safe on circular schema graphs.
 
-The result is always a fresh tree: a subschema or keyword value that appears several times in the input (for example, one object shared by several parents) comes out as independent copies, so mutating one occurrence never changes another. `maxNodes` caps the size of that tree and throws a `SchemaError` as soon as it would be exceeded. It counts every JSON value in the tree: each schema object, each keyword's value, and everything inside those (`default`, `examples`, `enum`, `required`, ...). Shared subschemas and values are expanded once per occurrence, so a small input can describe a very large tree. A circular keyword value loses its reference back; one nested more than 1,000 levels throws. In a schema taken from a generator's dereferenced document (`getDocument()`), a specification extension (`x-...`) gets back each `$ref` the dereference replaced in it, instead of the value put there, as long as that value is still there (see [maxSchemaNodes](./configuration.md#maxschemanodes)); any other schema is copied as it is.
+The result is always a fresh tree: a subschema or keyword value that appears several times in the input (for example, one object shared by several parents) comes out as independent copies, so mutating one occurrence never changes another. `maxNodes` caps the size of that tree and throws a `SchemaError` as soon as it would be exceeded. It counts every JSON value in the tree: each schema object, each keyword's value, and everything inside those (`default`, `examples`, `enum`, `required`, ...). Shared subschemas and values are expanded once per occurrence, so a small input can describe a very large tree. Text counts too: 400 characters for each node, and 10 million in any case. Without `maxNodes` the cap is 1,000,000 nodes; `Infinity` turns it off. A circular keyword value loses its reference back; one nested more than 1,000 levels throws. In a schema taken from a generator's dereferenced document (`getDocument()`), a specification extension (`x-...`) gets back each `$ref` the dereference replaced in it, instead of the value put there, as long as that value is still there (see [maxSchemaNodes](./configuration.md#maxschemanodes)); any other schema is copied as it is.
 
 ```typescript
 SchemaBuilder.truncateDepth(schema, 5);
 SchemaBuilder.truncateDepth(schema, 5, { maxNodes: 10_000 }); // throws SchemaError past 10k nodes
 ```
 
+A schema whose first `maxDepth` levels are too many for the call stack (thousands) is a `SchemaError` as well.
+
 This powers the `maxSchemaDepth` and `maxSchemaNodes` generate options (defaults `10` and `25000`). The generator does not fail a tool at the first `SchemaError` from it: it cuts that schema at the deepest depth that fits (see [maxSchemaNodes](./configuration.md#maxschemanodes)).
+
+### limitProperties
+
+Keeps the first `max` properties of every object, drops the others from `required`, and says so in the description (the `maxProperties` generate option):
+
+```typescript
+SchemaBuilder.limitProperties(schema, 20);
+// description: "... [4 additional properties omitted: exceeds maxProperties]"
+```
+
+The result accepts every value the schema accepts, so a response with the omitted properties still is valid. With them goes the `additionalProperties` or `unevaluatedProperties` that would refuse them (`false`, or a schema for others), and above such an object what refuses more once it accepts more, as for a [depth cut](#truncatedepth): a `not`, an `if` with its `then` and `else`, a `maxContains`, an `unevaluatedProperties` or `unevaluatedItems` next to an `allOf` that holds it, and a `oneOf` becomes `anyOf`.
 
 ### simplify
 

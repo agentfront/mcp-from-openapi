@@ -302,7 +302,7 @@ Apply a client dialect's schema transforms (`'claude' | 'openai' | 'gemini' | 's
 
 ```typescript
 applyClientTarget(schema: JsonSchema, target: ClientTarget, options?: ClientTargetOptions): JsonSchema
-// ClientTargetOptions = { maxNodes?: number } — a node budget for inlining local $refs (unbounded when omitted)
+// ClientTargetOptions = { maxNodes?: number } — a node budget for inlining local $refs (1,000,000 when omitted, Infinity for none)
 ```
 
 ### fromArazzo / parseRuntimeExpression

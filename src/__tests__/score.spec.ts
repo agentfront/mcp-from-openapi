@@ -1772,9 +1772,8 @@ describe('generator.score()', () => {
         Array.from({ length: 5 }, (_, i) => [`/p${i}`, { post: good({ operationId: `p${i}`, summary: `Create an order of the kind ${i}.`, parameters, requestBody }) }]),
       );
       const generator = await OpenAPIToolGenerator.fromJSON(documentOf(paths, { components }));
-      // The tools hold 1.2 billion characters, more than a run may by default
-      const options = { maxTotalSchemaNodes: Infinity };
-      await expect(generator.score()).rejects.toThrow(/more than \d+ characters of text/);
+      // By default no tool holds that much text, and no run
+      const options = { maxSchemaNodes: Infinity, maxTotalSchemaNodes: Infinity };
       const { length } = await generator.generateTools(options);
 
       const started = Date.now();

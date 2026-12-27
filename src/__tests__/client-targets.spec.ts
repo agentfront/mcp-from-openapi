@@ -12,6 +12,7 @@ import {
   enforceClosedObjects,
   requireAllProperties,
 } from '../client-targets';
+import { SchemaError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import { toSdkTool } from '../sdk';
 
@@ -749,6 +750,117 @@ describe('inlineLocalRefs stays bounded (issue #50)', () => {
     expect(result.properties.a).toBe(true);
     expect(result.items[0]).toEqual(tuple);
     expect(result.items[0]).not.toBe(tuple);
+  });
+});
+
+describe('schemas that are shared, contain themselves, or are nested deeply', () => {
+  const nested = (levels: number, keyword: string): any => {
+    let schema: any = { type: 'string' };
+    for (let level = 0; level < levels; level++) schema = { [keyword]: [schema] };
+    return schema;
+  };
+
+  it.each(['anyOf', 'allOf', 'prefixItems'])('inlines `%s` nested up to 1000 levels', (keyword) => {
+    expect(inlineLocalRefs(nested(1000, keyword))).toEqual(nested(1000, keyword));
+    expect(() => inlineLocalRefs(nested(1001, keyword))).toThrow(
+      new SchemaError('Inlining the local $refs of a schema nests it more than 1000 levels deep.'),
+    );
+  });
+
+  it('transforms a schema that several share once, and shares the result', () => {
+    const shared = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } };
+    const schema = { type: 'object', properties: { a: shared, b: shared }, required: ['a', 'b'] } as any;
+    for (const transform of [ensureArrayItems, collapseNestedUnions, demoteFormats, enforceClosedObjects, requireAllProperties]) {
+      const { a, b } = (transform(schema) as any).properties;
+      expect(a).toBe(b);
+      expect(a).not.toBe(shared);
+    }
+    // Also the form that accepts null too
+    const { a, b } = (requireAllProperties({ ...schema, required: [] }) as any).properties;
+    expect([a.type, a === b]).toEqual([['object', 'null'], true]);
+  });
+
+  it('transforms a schema that contains itself', () => {
+    const node: any = { type: 'object', properties: { size: { type: 'string', format: 'uuid' } }, required: ['next'] };
+    node.properties.next = node;
+    for (const transform of [ensureArrayItems, collapseNestedUnions, demoteFormats, enforceClosedObjects, requireAllProperties]) {
+      const result = transform(node) as any;
+      expect(result.properties.next).toBe(result);
+    }
+  });
+
+  it('leaves out a union whose kept variant is the union itself', () => {
+    const nullable: any = { title: 'Nullable' };
+    nullable.anyOf = [nullable, { type: 'null' }];
+    const first: any = { title: 'First' };
+    first.oneOf = [first, { type: 'string' }];
+    for (const union of [nullable, first]) {
+      const { items } = collapseNestedUnions({ items: union } as any) as any;
+      expect(items.title).toBe(union.title);
+      expect(Object.keys(items)).not.toEqual(expect.arrayContaining([expect.stringMatching(/Of$/)]));
+    }
+  });
+
+  it('merges a member of `allOf` once, however often it is there', () => {
+    const base: any = { title: 'Base', properties: { id: { type: 'string' } }, required: ['id'] };
+    const node: any = { allOf: [base, { allOf: [base], properties: { name: {} } }, true], description: 'All' };
+    base.allOf = [node];
+    expect(collapseRootCompositions(node)).toEqual({
+      title: 'Base',
+      description: 'All',
+      properties: { id: { type: 'string' }, name: {} },
+      required: ['id'],
+    });
+    // One that is no list is kept
+    expect(collapseRootCompositions({ allOf: [{ allOf: 'none', type: 'object' }] } as any)).toEqual({ allOf: 'none', type: 'object' });
+  });
+
+  it('refers to own names only', () => {
+    const { p } = (inlineLocalRefs({ properties: { p: { $ref: '#/properties/constructor' } } } as any) as any).properties;
+    expect(p).toEqual({ description: '[Unresolvable $ref #/properties/constructor removed for client compatibility]' });
+  });
+});
+
+describe('the text of a schema for a client target', () => {
+  const text = 'x'.repeat(399_000);
+
+  it('describes variants by their type once the note repeats a million characters', () => {
+    const variants = [{ type: 'object', description: text }, { description: text }, { type: 'object', title: text }, { title: text }, { type: 'string' }];
+    const { description } = collapseRootCompositions({ oneOf: variants } as any) as any;
+    expect(description).toBe(`Accepts one of 5 variants: ${text}; ${text}; type object; variant 4; type string.`);
+
+    const { items } = collapseNestedUnions({ items: { description: 'One.', oneOf: [{ type: 'null' }, ...variants] } } as any) as any;
+    expect(items.description).toContain(`${text}; ${text}; type object; variant 4; type string`);
+  });
+
+  it('counts the texts it inlines, for each $ref to them', () => {
+    const $defs = { note: { description: text } };
+    const schema = (count: number) => ({ $defs, anyOf: Array.from({ length: count }, () => ({ $ref: '#/$defs/note' })) }) as any;
+    expect((inlineLocalRefs(schema(25), { maxNodes: 100 }) as any).anyOf).toHaveLength(25);
+    expect(() => inlineLocalRefs(schema(26), { maxNodes: 100 })).toThrow(
+      /^Inlining the local \$refs of a schema gives it more than 10000000 characters of text, /,
+    );
+    expect((inlineLocalRefs(schema(26), { maxNodes: Infinity }) as any).anyOf).toHaveLength(26);
+  });
+
+  it('counts the names of keywords, in the definition and beside the $ref', () => {
+    const named = { [`x-${text}`]: 1 };
+    for (const [note, use] of [
+      [named, {}],
+      [{}, named],
+    ]) {
+      const schema = { $defs: { note }, anyOf: Array.from({ length: 26 }, () => ({ ...use, $ref: '#/$defs/note' })) } as any;
+      expect(() => inlineLocalRefs(schema, { maxNodes: 100 })).toThrow(/characters of text/);
+    }
+  });
+
+  it('has a budget of a million nodes when none is given', () => {
+    const $defs = { list: { enum: Array.from({ length: 1000 }, (_, index) => index) } };
+    const schema = { $defs, prefixItems: Array.from({ length: 1000 }, () => ({ $ref: '#/$defs/list' })) } as any;
+    for (const maxNodes of [undefined, NaN]) {
+      expect(() => applyClientTarget(schema, 'claude', { maxNodes })).toThrow(/node budget of 1000000 /);
+    }
+    expect((applyClientTarget(schema, 'claude', { maxNodes: Infinity }) as any).prefixItems).toHaveLength(1000);
   });
 });
 

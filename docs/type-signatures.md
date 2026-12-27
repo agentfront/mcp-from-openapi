@@ -74,6 +74,12 @@ toPascalIdentifier('3d.scan'); // "T3dScan"
 | `$ref` leftovers | `unknown` (declarations are always self-contained) |
 | cycles / nesting beyond `maxDepth` | `unknown` (during generation the printer depth follows `maxSchemaDepth`, so it never collapses levels the schema still carries; standalone default 8) |
 
+| more than 10 million characters | a comment, default or literal that no longer fits is left out, and what is left of the input or output is `unknown`, without comments; names are always written. The comment of a tool has the same limit |
+
+Characters that no one sees, or that reorder the text around them, are written as their `\uXXXX` escapes, in comments as in names and literals: control characters, bidirectional formatting, zero-width characters, line and paragraph separators, and half a surrogate pair. A literal is still the same text. A comment has a line for each line of the description, whatever its line breaks (`\n`, `\r\n`, `\r`), and keeps tabs.
+
+A schema nested too deeply for a large `maxDepth` (thousands of levels) is a `SchemaError`.
+
 All `x-` annotation keywords (`x-parameter-location`, `x-status-code`, `x-mcp-header`, …) are ignored for typing.
 
 ---
