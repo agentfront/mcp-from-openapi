@@ -129,7 +129,7 @@ Two limits keep the size of a request near the size of its input. Both are far a
 | Limit | Value | Why this value |
 | --- | --- | --- |
 | A name on the wire: of a parameter, a field, a cookie or a header, with its brackets | 8,192 characters | The longest request line most servers take |
-| Text the builder writes again: a name for each further item of a list or property below it, and a path value for each further place that names it | 4,194,304 characters for a request | A server refuses a query or a form of that size: nginx takes 1 MB of a body by default, and PHP 1,000 fields |
+| Text the builder writes again: a name and a separator for each item of a list and each property below it, the headers a document gives the parts of a multipart body, and a path value for each further place that names it | 4,194,304 characters for a request | A server refuses a query or a form of that size: nginx takes 1 MB of a body by default, and PHP 1,000 fields |
 
 A request past one of them is a `RequestBuildError` (`UNSUPPORTED_VALUE`), before the text is written. The values themselves are not counted: a body can be as long as you give it. A long list is best sent as JSON, which writes no names.
 

@@ -67,6 +67,18 @@ describe('the text a request repeats', () => {
     expect(refusal(tool, { [name]: [], ...lists(360) }).code).toBe('UNSUPPORTED_VALUE');
   });
 
+  it('is that of a header the document gives for each part of a multipart body too, whichever field it is of', () => {
+    const headers = { 'X-A': { schema: { const: 'h'.repeat(1_000_000) } } };
+    const fields = (count: number) => {
+      const names = Array.from({ length: count }, (_, index) => `f${index}`);
+      const tool = toolWith(body(MULTIPART, Object.fromEntries(names.map((name) => [name, { headers }]))));
+      return () => buildHttpRequest(tool, { v: Object.fromEntries(names.map((name) => [name, new Blob(['1'])])) });
+    };
+
+    expect((fields(4)().body as Blob).size).toBeGreaterThan(4_000_000);
+    expect(fields(5)).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_VALUE' }));
+  });
+
   it('leaves out a value the input gives once, whatever its length', () => {
     const text = 'x'.repeat(5_000_000);
 

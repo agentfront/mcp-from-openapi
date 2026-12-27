@@ -127,8 +127,9 @@ export interface BuiltHttpRequest {
 }
 
 /**
- * The most characters a request repeats, all its parts together: a name written for each item of a list or for each
- * property below it (`filter[author][name]`), the headers of a multipart part, a path value the template names twice.
+ * The most characters a request repeats, all its parts together: a name and a separator written for each item of a list
+ * or for each property below it (`filter[author][name]`), the headers of each multipart part, a path value the template
+ * names twice.
  * What a call sends follows the size of its input, which holds such a text once. No server takes a URL of this size,
  * and a form that repeats as much has hundreds of thousands of fields.
  */
@@ -150,7 +151,7 @@ class RepeatedText {
     this.left -= length * Math.max(0, times);
     if (this.left >= 0) return;
     throw new RequestBuildError(
-      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, and a path value in each place that names it`,
+      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, the headers of a field with each of its parts, and a path value in each place that names it`,
       { param, location, ...context },
       'UNSUPPORTED_VALUE',
     );
@@ -1433,10 +1434,10 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
     if (value === undefined) continue;
     const owner = form.ownerFor!(field);
     const encoding = fieldEncoding(owner, field);
-    const itemsWith = (length: number, context?: ErrorContext): unknown[] =>
-      Array.isArray(value) ? form.repeated.itemsOf(value, length, field, 'body', context) : [value];
+    const itemsWith = (context?: ErrorContext): unknown[] =>
+      Array.isArray(value) ? form.repeated.itemsOf(value, field.length, field, 'body', context) : [value];
     if (encoding === undefined) {
-      for (const item of itemsWith(field.length)) {
+      for (const item of itemsWith()) {
         if (item === undefined) continue;
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, undefined), headers: [] });
@@ -1454,19 +1455,24 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
     // `contentType` is ignored when a style field is given
     const declared = encoding.styled ? undefined : partContentType(encoding, owner, field);
     const headLength = headers.reduce((sum, [name, text]) => sum + name.length + text.length, declared?.length ?? 0);
+    // The document has these texts once, also where many fields share them (a `$ref`)
+    const takeHeads = (count: number): void => form.repeated.take(headLength, count, field, 'body', context);
     if (isBinary(value)) {
+      takeHeads(1);
       parts.push({ name: field, value: fileBlob(value, declared), headers });
     } else if (encoding.styled) {
       const styled = { key: field, style: encoding.style, explode: encoding.explode };
       const pairs = serializeQueryPairs(styled, value, () => undefined, form.repeated, 'body', context);
-      form.repeated.take(headLength, pairs.length - 1, field, 'body', context);
+      takeHeads(pairs.length);
       let claimed: string | undefined;
       for (const [name, text] of pairs) {
         if (name !== claimed) form.claim?.(field, (claimed = name));
         parts.push({ name, value: text, headers });
       }
     } else {
-      for (const item of itemsWith(field.length + headLength, context)) {
+      const items = itemsWith(context);
+      takeHeads(items.length);
+      for (const item of items) {
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, declared), headers });
           continue;
