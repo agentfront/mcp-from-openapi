@@ -393,7 +393,9 @@ export function entriesByAlternative(entries: readonly ParameterMapper[]): Map<n
 
 /** The `mutualTLS` schemes of a choice (`security.clientCertificates`), with the alternatives that need each. Internal. */
 export function clientCertificatesOf(entries: readonly ParameterMapper[]): Array<{ scheme: string; alternatives: number[] }> {
-  return entries.flatMap((entry) => entry.security?.clientCertificates ?? []);
+  // The generator gives every entry the same list
+  const lists = new Set(entries.map((entry) => entry.security?.clientCertificates));
+  return [...lists].flatMap((certificates) => certificates ?? []);
 }
 
 /**
@@ -414,12 +416,8 @@ function unchosenCredentials(mapper: readonly ParameterMapper[], input: object |
     .map((index) => alternatives.get(index)!)
     .find((entries) => entries.every(given));
   if (chosen === undefined) return new Set();
-  const certificateMembers = new Set([...needCertificate].flatMap((index) => alternatives.get(index) ?? []));
-  return new Set(
-    mapper.filter(
-      (entry) => entry.security?.alternatives !== undefined && !chosen.includes(entry) && !certificateMembers.has(entry),
-    ),
-  );
+  const kept = new Set([...chosen, ...[...needCertificate].flatMap((index) => alternatives.get(index) ?? [])]);
+  return new Set(mapper.filter((entry) => entry.security?.alternatives !== undefined && !kept.has(entry)));
 }
 
 /**
@@ -1521,15 +1519,15 @@ function resolveWireMethod(method: unknown): string {
 }
 
 /**
- * The mapper entries that put each name on the wire, for the locations where
+ * The mapper entries that put a name on the wire, for the locations where
  * the input can choose names too (an exploded object's property names,
  * deepObject brackets). `body` holds the fields of a flattened body (the
  * entries that are not `wholeBody`).
  */
 interface ReservedNames {
-  query: Map<string, ParameterMapper[]>;
-  cookie: Map<string, ParameterMapper[]>;
-  body: Map<string, ParameterMapper[]>;
+  query: ParameterMapper[];
+  cookie: ParameterMapper[];
+  body: ParameterMapper[];
 }
 
 /**
@@ -1552,7 +1550,7 @@ function checkMapper(mapper: unknown): {
   }
   let wholeQuery: ParameterMapper | undefined;
   let otherQuery: ParameterMapper | undefined;
-  const reserved: ReservedNames = { query: new Map(), cookie: new Map(), body: new Map() };
+  const reserved: ReservedNames = { query: [], cookie: [], body: [] };
   const credentialNames = new Set<string>();
   for (const [index, entry] of (mapper as unknown[]).entries()) {
     if (entry === null || typeof entry !== 'object') {
@@ -1571,11 +1569,7 @@ function checkMapper(mapper: unknown): {
         'INVALID_TOOL',
       );
     }
-    if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) {
-      const owners = reserved[type].get(key);
-      if (owners === undefined) reserved[type].set(key, [typed]);
-      else owners.push(typed);
-    }
+    if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) reserved[type].push(typed);
     if (typed.security) credentialNames.add(wireName(typed));
     if (typed.wholeQuery) {
       if (type !== 'query' || typed.security) {
@@ -1614,18 +1608,23 @@ function checkMapper(mapper: unknown): {
   return { wholeQuery, reserved, credentialNames };
 }
 
-/** Where the value of an entry is sent, and under which name: a header's in any case, as `ParameterResolver` compares them */
+/**
+ * Where the value of an entry is sent, and under which name: a header's in any case, as `ParameterResolver` compares
+ * them. No name longer than {@link MAX_NAME_LENGTH} is sent, so one is told apart by as much of it.
+ */
 function wireName({ type, key }: ParameterMapper): string {
-  return `${type}:${type === 'header' ? key.toLowerCase() : key}`;
+  const name = key.slice(0, MAX_NAME_LENGTH);
+  return `${type}:${type === 'header' ? name.toLowerCase() : name}`;
 }
 
 /**
  * The parts common servers read in a name, one list for each way to read it: `filter[owner]` is `filter` and `owner`, and
  * `api_key[]`, `[api_key]` and `api_key]` are `api_key`. A space and a dot are `_`, a NUL ends the name, and a bracket
- * that is not closed is `_` too (`item[id` is `item_id` to PHP, and `item` and `id` to others).
+ * that is not closed is `_` too (`item[id` is `item_id` to PHP, and `item` and `id` to others). No more is read than a
+ * name can have.
  */
 function readName(name: string): string[][] {
-  const text = name.split('\0', 1)[0];
+  const text = name.slice(0, MAX_NAME_LENGTH).split('\0', 1)[0];
   const open = text.indexOf('[');
   const isClosed = open === -1 || text.includes(']', open);
   return (isClosed ? [text] : [text, `${text.slice(0, open)}_${text.slice(open + 1)}`]).map((reading) =>
@@ -1636,38 +1635,70 @@ function readName(name: string): string[][] {
   );
 }
 
-/** Names that are taken, by their parts ({@link readName}): what holds the name up to here, or else one that goes on */
+/**
+ * Names that are taken, by their parts ({@link readName}): what holds the name up to here, and what holds one that goes
+ * on. The first two of each are kept, so that a table read once can tell each holder of the others.
+ */
 interface TakenNames<T> {
-  holder?: T;
-  within?: T;
+  holders: T[];
+  within: T[];
   next: Map<string, TakenNames<T>>;
 }
 
-/** Add a name `holder` has; the first holder of a name keeps it */
+function noNames<T>(): TakenNames<T> {
+  return { holders: [], within: [], next: new Map() };
+}
+
+/** Add a name `holder` has */
 function takeName<T>(taken: TakenNames<T>, name: string, holder: T): void {
+  const add = (holders: T[]): void => {
+    if (holders.length < 2 && holders[0] !== holder) holders.push(holder);
+  };
   for (const parts of readName(name)) {
     let node = taken;
     for (const part of parts) {
-      node.within ??= holder;
+      add(node.within);
       let next = node.next.get(part);
-      if (next === undefined) node.next.set(part, (next = { next: new Map() }));
+      if (next === undefined) node.next.set(part, (next = noNames()));
       node = next;
     }
-    if (node !== taken) node.holder ??= holder;
+    if (node !== taken) add(node.holders);
   }
 }
 
-/** What holds a name, a name it is a part of (`filter` of `filter[owner]`), or one that is a part of it (`filter[owner][x]`) */
-function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
+/**
+ * What holds a name, a name it is a part of (`filter` of `filter[owner]`), or one that is a part of it
+ * (`filter[owner][x]`): the first holder that is not `owner`
+ */
+function holderOfName<T>(taken: TakenNames<T>, name: string, owner?: T): T | undefined {
+  const isOther = (holder: T): boolean => holder !== owner;
   for (const parts of readName(name)) {
     let node: TakenNames<T> | undefined = parts.length > 0 ? taken : undefined;
+    let holder: T | undefined;
     for (const part of parts) {
       node = node?.next.get(part);
-      if (node?.holder !== undefined) break;
+      holder = node?.holders.find(isOther);
+      if (node === undefined || holder !== undefined) break;
     }
-    if (node !== undefined) return node.holder ?? node.within;
+    holder ??= node?.within.find(isOther);
+    if (holder !== undefined) return holder;
   }
   return undefined;
+}
+
+/** The names mapper entries have in one location: as they are written, and those of credentials in any case */
+interface NameTable {
+  names: TakenNames<ParameterMapper>;
+  credentials: TakenNames<ParameterMapper>;
+}
+
+function nameTable(entries: readonly ParameterMapper[]): NameTable {
+  const table: NameTable = { names: noNames(), credentials: noNames() };
+  for (const entry of entries) {
+    takeName(table.names, entry.key, entry);
+    if (entry.security) takeName(table.credentials, entry.key.toLowerCase(), entry);
+  }
+  return table;
 }
 
 /**
@@ -1693,6 +1724,9 @@ function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
  * another case (`API_KEY`; some servers read names in any case, and a
  * credential is the one to protect).
  *
+ * `tableOfNames` gives the names of the location, which are read once for a
+ * call, when the first name is checked.
+ *
  * `fixed` holds the names nobody gives a value for in the call, and where they
  * are from: those of the query the document wrote behind the path, which say
  * which operation it is, and those of a query in the host's `baseUrl` (the key
@@ -1706,18 +1740,11 @@ function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
  */
 function nameClaimer(
   owner: ParameterMapper,
-  reserved: Map<string, ParameterMapper[]>,
+  tableOfNames: () => NameTable,
   { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: TakenNames<string> } = {},
 ): (name: string) => void {
   const kind = owner.type === 'cookie' ? 'cookie' : owner.type === 'body' ? 'form field' : 'query parameter';
   const source = `The input of ${owner.type} parameter '${shown(owner.key)}' (input key '${shown(owner.inputKey)}')`;
-  const holders: TakenNames<ParameterMapper> = { next: new Map() };
-  const credentialsInAnyCase: TakenNames<ParameterMapper> = { next: new Map() };
-  for (const holder of [...reserved.values()].flat()) {
-    if (holder === owner) continue;
-    takeName(holders, holder.key, holder);
-    if (holder.security) takeName(credentialsInAnyCase, holder.key.toLowerCase(), holder);
-  }
   return (name) => {
     if (name.length > MAX_NAME_LENGTH) {
       throw new RequestBuildError(
@@ -1726,7 +1753,8 @@ function nameClaimer(
         'UNSUPPORTED_VALUE',
       );
     }
-    const holder = holderOfName(holders, name) ?? holderOfName(credentialsInAnyCase, name.toLowerCase());
+    const { names, credentials } = tableOfNames();
+    const holder = holderOfName(names, name, owner) ?? holderOfName(credentials, name.toLowerCase(), owner);
     if (holder !== undefined) {
       throw new RequestBuildError(
         `${source} names the ${kind} '${shown(name)}', which this tool reserves for ${
@@ -2014,12 +2042,15 @@ export function buildHttpRequest(
     const text = readInput(values, mapper.inputKey);
     if (typeof text !== 'string') continue;
     cookieHeaders.push({ key: mapper.key, text });
-    for (const pair of text.split(';')) {
-      const key = pair.split('=', 1)[0].trim();
+    const names = new Set(text.split(';').map((pair) => pair.split('=', 1)[0].trim().slice(0, MAX_NAME_LENGTH)));
+    for (const key of names) {
       credentialNames.add(wireName({ ...mapper, type: 'cookie', key }));
-      reserved.cookie.set(key, [...(reserved.cookie.get(key) ?? []), { ...mapper, key }]);
+      reserved.cookie.push({ ...mapper, key });
     }
   }
+  const tables: Partial<Record<keyof ReservedNames, NameTable>> = {};
+  const namesIn = (location: keyof ReservedNames) => (): NameTable =>
+    (tables[location] ??= nameTable(reserved[location]));
 
   const allowPathSlashes = options.allowPathSlashes === true;
   const repeated = new RepeatedText();
@@ -2027,7 +2058,7 @@ export function buildHttpRequest(
   let outline = template.path;
   // The query the document wrote behind the path, sent as it stands there
   let fixedQuery = template.query;
-  const fixed: TakenNames<string> = { next: new Map() };
+  const fixed: TakenNames<string> = noNames();
   for (const [name] of readPairs(fixedQuery)) takeName(fixed, name, 'the path of this tool');
   for (const [name] of readPairs(queryOf(base))) takeName(fixed, name, 'the base URL');
   const queryPairs: FormPair[] = [];
@@ -2148,7 +2179,7 @@ export function buildHttpRequest(
                 code,
               );
             }
-            const claim = nameClaimer(mapper, reserved.query, { fixed });
+            const claim = nameClaimer(mapper, namesIn('query'), { fixed });
             for (const pair of formPairs(value, 'query', parameterForm(mapper, repeated, claim))) queryPairs.push(pair);
             formWholeQuery = true;
           } else {
@@ -2160,7 +2191,7 @@ export function buildHttpRequest(
           const text = serializeContent(mapper.key, value, mediaType, 'query', parameterForm(mapper, repeated));
           queryPairs.push([mapper.key, text]);
         } else {
-          const claim = nameClaimer(mapper, reserved.query, { fixed });
+          const claim = nameClaimer(mapper, namesIn('query'), { fixed });
           for (const [k, v, joined] of serializeQueryPairs(mapper, value, claim, repeated)) {
             queryPairs.push([k, v, mapper.allowReserved, joined]);
           }
@@ -2199,7 +2230,7 @@ export function buildHttpRequest(
           // Every name sent is checked: the parameter's own name, or each
           // property name of an exploded object (the parameter's is unused),
           // which the input chooses, so none may be a reserved one
-          const claim = nameClaimer(mapper, reserved.cookie, { claimed: inputCookieNames });
+          const claim = nameClaimer(mapper, namesIn('cookie'), { claimed: inputCookieNames });
           for (const [name, cookieValueList] of serializeCookieStyle(mapper, value, claim, repeated)) {
             assertCookieName(name);
             for (const cookieValue of cookieValueList) assertCookieValue(name, cookieValue, true);
@@ -2251,7 +2282,7 @@ export function buildHttpRequest(
     const name = nameOf(pair);
     if (name === undefined || name === nameOf(writtenPairs[index])) return;
     const owner = tool.mapper.find(({ type, key }) => type === 'path' && writtenPairs[index].includes(`{${key}}`));
-    nameClaimer(owner!, reserved.query, { fixed })(name);
+    nameClaimer(owner!, namesIn('query'), { fixed })(name);
   });
 
   // A parameter or a credential with a value takes the place of the pair of its name in the fixed query
@@ -2282,7 +2313,7 @@ export function buildHttpRequest(
       let claim = fieldClaimers.get(owner);
       if (claim === undefined) {
         assertTakesObject(tool, owner, bodyObject[field]);
-        fieldClaimers.set(owner, (claim = nameClaimer(owner, reserved.body)));
+        fieldClaimers.set(owner, (claim = nameClaimer(owner, namesIn('body'))));
       }
       claim(name);
     },
