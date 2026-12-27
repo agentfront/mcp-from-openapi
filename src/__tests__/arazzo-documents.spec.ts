@@ -159,10 +159,10 @@ describe('fromArazzo and how much a document holds', () => {
     const properties = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`p${i}`, { type: 'string' }]));
     const source = desk({ responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties } } } } } });
     const stepsOf = (length: number) => document({ workflowId: 'w', steps: Array.from({ length }, (_, i) => step(`s${i}`)) });
-    await expect(convert(stepsOf(500), source)).resolves.toHaveLength(1);
-    const { message } = await refusal(convert(stepsOf(1500), source));
-    expect(message).toMatch(/^Failed to build workflow "w": The generated tools hold more than 10000000 values/);
-    await expect(convert(stepsOf(1500), source, { generateOptions: { maxTotalSchemaNodes: Infinity } })).resolves.toHaveLength(1);
+    await expect(convert(stepsOf(150), source)).resolves.toHaveLength(1);
+    const { message } = await refusal(convert(stepsOf(500), source));
+    expect(message).toMatch(/^Failed to build workflow "w": The generated tools hold more than 3000000 values/);
+    await expect(convert(stepsOf(500), source, { generateOptions: { maxTotalSchemaNodes: Infinity } })).resolves.toHaveLength(1);
   });
 
   it('refuses sources with more operations than any real one has', async () => {

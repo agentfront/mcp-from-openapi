@@ -1,6 +1,6 @@
 import { SchemaError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
-import { RunBudget, documentLength, isRunFailure, runBudget, shareRunBudget } from '../run-budget';
+import { RunBudget, SHORT_DOCUMENT_NODES, documentLength, isRunFailure, runBudget, shareRunBudget } from '../run-budget';
 import { SECURE_MAX_TOTAL_SCHEMA_NODES } from '../schema-builder';
 import type { McpOpenAPITool } from '../types';
 
@@ -24,7 +24,7 @@ const failureOf = (act: () => unknown): Error => {
 };
 
 /** The text all tools may hold with `secureDefaults`; repeated text takes no memory until it is read */
-const MOST_TEXT = 'x'.repeat(50 * SECURE_MAX_TOTAL_SCHEMA_NODES);
+const MOST_TEXT = 'x'.repeat(50 * SHORT_DOCUMENT_NODES);
 
 describe('what all tools of a run hold', () => {
   it('counts every value of their schemas, and ends the run at the first one too many', () => {
@@ -68,21 +68,21 @@ describe('what all tools of a run hold', () => {
     const run = new RunBudget(1000);
     const failure = failureOf(() => run.keep(tool(extra as Partial<McpOpenAPITool>)) ?? run.keep(tool({ title: 'x' })));
     expect(failure.message).toBe(
-      'The generated tools hold more than 500000000 characters of text, which maxTotalSchemaNodes limits too; ' +
+      'The generated tools hold more than 150000000 characters of text, which maxTotalSchemaNodes limits too; ' +
         'generation stops. Filter the operations, set maxDescriptionLength, or raise maxTotalSchemaNodes.',
     );
     expect(isRunFailure(failure)).toBe(true);
   });
 
-  it('counts what a tool holds beside its schemas, with a limit no smaller than that of secureDefaults', () => {
-    const names = new Array<string>(SECURE_MAX_TOTAL_SCHEMA_NODES - 10).fill('');
+  it('counts what a tool holds beside its schemas, with a limit no smaller than that of a short document', () => {
+    const names = new Array<string>(SHORT_DOCUMENT_NODES - 10).fill('');
     const extra = { metadata: { path: '/pets', method: 'get', tags: names } } as Partial<McpOpenAPITool>;
     const run = new RunBudget(3);
     // The tool, its name, description, mapper and metadata, two texts and the list: 8, and an input schema
     run.keep(tool(extra));
     const failure = failureOf(() => run.keep(tool()));
     expect(failure.message).toBe(
-      'The generated tools hold more than 10000000 values, which maxTotalSchemaNodes limits too; generation stops. ' +
+      'The generated tools hold more than 3000000 values, which maxTotalSchemaNodes limits too; generation stops. ' +
         'Filter the operations, lower maxSchemaDepth or maxSchemaNodes, or raise maxTotalSchemaNodes.',
     );
     expect(isRunFailure(failure)).toBe(true);
@@ -95,19 +95,19 @@ describe('what all tools of a run hold', () => {
     run.hold(description);
     run.hold(description, undefined);
     run.keep(tool({ description }));
-    expect(() => run.hold('x'.repeat(200))).toThrow(/more than 500000000 characters/);
+    expect(() => run.hold('x'.repeat(200))).toThrow(/more than 150000000 characters/);
   });
 
   it('counts the text of a tool that was not finished', () => {
     const run = new RunBudget(1000);
     run.hold(MOST_TEXT);
     run.next();
-    expect(() => run.hold('x')).toThrow(/more than 500000000 characters/);
+    expect(() => run.hold('x')).toThrow(/more than 150000000 characters/);
   });
 });
 
 describe('what making the schemas of a run takes', () => {
-  const MOST_WORK = 6 * SECURE_MAX_TOTAL_SCHEMA_NODES;
+  const MOST_WORK = 6 * SHORT_DOCUMENT_NODES;
 
   it('counts the nodes of a step that fails like those of one that does not', () => {
     const run = new RunBudget(1);
@@ -126,16 +126,16 @@ describe('what making the schemas of a run takes', () => {
 
     const failure = failureOf(() => run.counting(budget, failing));
     expect(failure.message).toBe(
-      'Making the schemas of the tools took more than 60000000 nodes, which maxTotalSchemaNodes limits too; ' +
+      'Making the schemas of the tools took more than 18000000 nodes, which maxTotalSchemaNodes limits too; ' +
         'generation stops. Filter the operations, lower maxSchemaDepth or maxSchemaNodes, or raise maxTotalSchemaNodes.',
     );
     expect(isRunFailure(failure)).toBe(true);
   });
 
-  it('follows a limit above the one of secureDefaults', () => {
-    const run = new RunBudget(2 * SECURE_MAX_TOTAL_SCHEMA_NODES);
+  it('follows a limit above the one of a short document', () => {
+    const run = new RunBudget(2 * SHORT_DOCUMENT_NODES);
     expect(run.counting({ nodes: 2 * MOST_WORK }, () => 'done')).toBe('done');
-    expect(() => run.counting({ nodes: 1 }, () => 'done')).toThrow(/more than 120000000 nodes/);
+    expect(() => run.counting({ nodes: 1 }, () => 'done')).toThrow(/more than 36000000 nodes/);
   });
 
   it('is counted by the generator for each conversion, each cut and each client target, also those thrown away', async () => {
@@ -233,17 +233,19 @@ describe('the budget of a run', () => {
   });
 
   it.each([undefined, null, Number.NaN, 'many', {}, -5, 0])('reads %p as no limit given', (maxTotalSchemaNodes) => {
-    expect(limitOf({ maxTotalSchemaNodes }, true)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
-    expect(limitOf({ maxTotalSchemaNodes }, false)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
+    expect(limitOf({ maxTotalSchemaNodes }, true)).toBe(SHORT_DOCUMENT_NODES);
+    expect(limitOf({ maxTotalSchemaNodes }, false)).toBe(SHORT_DOCUMENT_NODES);
   });
 
-  it('allows more for long documents, all of them together, but not with secureDefaults', () => {
+  it('allows more for long documents, all of them together, and with secureDefaults up to its own value', () => {
     const long = { openapi: '3.1.0', info: { description: 'x'.repeat(2_000_000) } };
     const one = 6 * documentLength(long);
     expect(one).toBeGreaterThan(SECURE_MAX_TOTAL_SCHEMA_NODES);
     expect(limitOf({}, false, [long])).toBe(one);
     expect(limitOf({}, false, [long, long, small[0]])).toBe(2 * one + 6 * documentLength(small[0]));
     expect(limitOf({}, true, [long])).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
+    const middle = { description: 'x'.repeat(1_000_000) };
+    expect(limitOf({}, true, [middle])).toBe(6 * documentLength(middle));
   });
 });
 

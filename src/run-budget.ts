@@ -30,6 +30,13 @@ const TEXT_PER_NODE = 50;
  */
 const NODES_PER_CHARACTER = 6;
 
+/**
+ * What the tools of a short document may hold by default, about 0.5 GB of memory at the most: one can refer to itself,
+ * and each of 60 tools then fill `maxSchemaNodes` twice. The real ones we know with less than 500,000 characters hold
+ * 220,000.
+ */
+export const SHORT_DOCUMENT_NODES = 3_000_000;
+
 /** Errors that end a whole run instead of one tool */
 const runFailures = new WeakSet<object>();
 
@@ -60,21 +67,21 @@ export function documentLength(document: object): number {
 
 const lengths = new WeakMap<object, number>();
 
-/** `maxTotalSchemaNodes` when the host gives none: the value of `secureDefaults`, and without them more for a long document */
+/** `maxTotalSchemaNodes` when the host gives none: more for a long document, with `secureDefaults` up to its value */
 function defaultMaxNodes(documents: readonly object[], secureDefaults: boolean): number {
-  if (secureDefaults) return SECURE_MAX_TOTAL_SCHEMA_NODES;
   let length = 0;
   for (const document of documents) {
     let own = lengths.get(document);
     if (own === undefined) lengths.set(document, (own = documentLength(document)));
     length += own;
   }
-  return Math.max(SECURE_MAX_TOTAL_SCHEMA_NODES, NODES_PER_CHARACTER * length);
+  const nodes = Math.max(SHORT_DOCUMENT_NODES, NODES_PER_CHARACTER * length);
+  return secureDefaults ? Math.min(nodes, SECURE_MAX_TOTAL_SCHEMA_NODES) : nodes;
 }
 
 /**
  * Counts what a run makes against `maxTotalSchemaNodes` (`Infinity`: nothing is counted). The work, the text and what
- * the tools hold beside their schemas have limits that follow from it, never below those of `secureDefaults`: a small
+ * the tools hold beside their schemas have limits that follow from it, never below those of a short document: a small
  * one says what the schemas may hold, and not how much is trimmed from them. Past a limit the whole run ends with a
  * `SchemaError`.
  */
@@ -91,7 +98,7 @@ export class RunBudget {
   private held = 0;
 
   constructor(private readonly maxNodes: number) {
-    this.maxValues = Math.max(maxNodes, SECURE_MAX_TOTAL_SCHEMA_NODES);
+    this.maxValues = Math.max(maxNodes, SHORT_DOCUMENT_NODES);
     this.maxWork = this.maxValues * WORK_PER_NODE;
     this.maxText = this.maxValues * TEXT_PER_NODE;
   }
