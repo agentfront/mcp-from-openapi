@@ -71,6 +71,34 @@ describe('deriveSecurityElicitations', () => {
     expect(o.message).toBe('Provide an OAuth2 access token for "oidc".');
   });
 
+  it('quotes, cuts and escapes a text of the document that is no plain word', () => {
+    const describe = (security: object) => {
+      const [{ message, requestedSchema }] = deriveSecurityElicitations(toolWith({ mapper: [mapperEntry(security)] }));
+      return [message, ...Object.values(requestedSchema.properties).map(({ description }) => description)];
+    };
+
+    expect(describe({ scheme: 'a "b"\n', type: 'http', httpScheme: 'x: y', bearerFormat: 'see example.test' })).toEqual([
+      'Provide the "x: y" token for "a \\"b\\"\\n".',
+      'HTTP "x: y" authentication token ("see example.test").',
+    ]);
+    expect(describe({ scheme: 'n'.repeat(200), type: 'apiKey', apiKeyIn: 'a.b' })).toEqual([
+      `Provide the API key for "${'n'.repeat(128)}...".`,
+      `API key "${'n'.repeat(128)}..." sent via "a.b".`,
+    ]);
+  });
+
+  it('shows as many scopes as fit, and quotes one with a space', () => {
+    const messageOf = (scopes: string[]) =>
+      deriveSecurityElicitations(toolWith({ mapper: [mapperEntry({ scheme: 's', type: 'oauth2', scopes })] }))[0].message;
+
+    expect(messageOf(['read:user', 'https://api.test/auth/mail', 'a b'])).toBe(
+      'Provide an OAuth2 access token for "s". Scopes: read:user, https://api.test/auth/mail, "a b".',
+    );
+    expect(messageOf(Array.from({ length: 1_000 }, () => 'x'.repeat(98)))).toBe(
+      `Provide an OAuth2 access token for "s". Scopes: ${`${'x'.repeat(98)}, `.repeat(10)}and 990 more.`,
+    );
+  });
+
   it('skips schemes without elicitable credentials and dedupes repeats', () => {
     const tool = toolWith({
       mapper: [
