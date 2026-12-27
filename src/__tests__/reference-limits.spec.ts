@@ -79,6 +79,12 @@ const shapes: Record<string, (n: number) => Values> = {
     wide: { type: 'object', properties: {}, ...map(100, () => 0, 'x-') },
     k0: to('c0'),
   }),
+  // `$RefParser` reads all of them for every reference to one
+  'many keys beside a $ref, and references to them': (n) => ({
+    k0: { a: list(n / 4, (i) => to(`wide/p${i}`)) },
+    itself: to('itself'),
+    wide: to('itself', map(n, () => ({ type: 'string' }), 'p')),
+  }),
   // Every path is short, but the one through the references is long
   'long keys, one below each reference, above many objects': (n) => ({
     ...map(400, (i) => ({ ['p'.repeat(n / 100)]: to(`k${i + 1}`) })),
@@ -113,6 +119,7 @@ describe('the limits of what $RefParser does for the references of a document', 
         ['a long key above many references', 1000, 200_000, STEPS],
         ['references below a long key whose pointers pass many others', 1000, 200_000, STEPS],
         ['a chain of references with a key beside each', 1000, 100_000, STEPS],
+        ['many keys beside a $ref, and references to them', 20, 8000, STEPS],
         ['long keys, one below each reference, above many objects', 1000, 100_000, STEPS],
       ] as const
     ).map(([name, ...rest]) => [name, shapes[name], '3.0.3', ...rest] as const),
