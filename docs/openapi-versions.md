@@ -1791,6 +1791,9 @@ Programs that make one document of several files write such references: `swagger
 | The same, where the schema itself is called `My%20Pet` | The schema | The same |
 | A `$ref` to a list | An object with the entries of the list | The list |
 | A `$ref` to a text or a number | `{}` | The value |
+| `#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref` itself | `{}`, with a warning | What the pointer finds in the schema that `Alias` leads to |
+
+The last one is no pointer of RFC 6901, but some bundlers write it when several files share one. At each step, a key that stands beside the `$ref` counts first, and then what the `$ref` leads to. A pointer that leads round in a circle still becomes `{}`, with the warning.
 
 ### An example that refers to itself, as .NET writes it
 
@@ -1879,7 +1882,7 @@ What the library does not do yet. These exist today and apply as stated; each is
 - One default media type of a multipart part is not written: `application/octet-stream` for a base64 text (`format: byte` or `contentEncoding`), which is sent as it is, in a text part. An Encoding Object with a `contentType` writes it.
 - An Encoding Object `headers` entry is sent in a multipart part only when its `schema` fixes one value (`const`, or an `enum` of one member): a Header Object has no value of its own and the input has no place for one.
 - A document with no retrieval URI (`fromJSON` or `fromYAML` without `documentUri`) resolves a relative external `$ref` against an absolute `$self` when it has one, and otherwise against the process working directory. With a retrieval URI (`fromURL`, `fromFile`, `documentUri`) it resolves against that, whatever `$self` says.
-- A local reference (`#/...`) that leads nowhere becomes `{}`, with a warning (`UNRESOLVED_REFERENCE`) and no error. So does one that goes through another `$ref` (`#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref` itself). Only a reference that names the document by its URI is checked (rule `missing-target`). When the document also refers to another one, a pointer that leads nowhere fails the load, and an anchor that no schema has stays in the tool, with the same warning.
+- A local reference (`#/...`) that leads nowhere becomes `{}`, with a warning (`UNRESOLVED_REFERENCE`) and no error. Only a reference that names the document by its URI is checked (rule `missing-target`). When the document also refers to another one, a pointer that leads nowhere fails the load, and an anchor that no schema has stays in the tool, with the same warning.
 - The `$self` of a document reached through a `$ref` is not read: a relative reference inside it resolves against the URL or path it was fetched from.
 - A relative reference under a Schema Object with its own `$id` resolves against that `$id` in a document declaring 3.1, because the reference resolver applies nested `$id` scopes there. In a document declaring 3.0 or 3.2 it resolves against the document's base URI instead. Under a Schema Object with its own `$id`, only an absolute `$ref` that names the document's own URI is rewritten to a local reference (a relative one is not), and not even that one in a document where the reference resolver applies `$id` scopes (declaring 3.1, or naming a JSON Schema dialect or an `$id` of its own) and another document has to be read: it is left as written.
 - A `$ref` to the document's own URI is resolved locally only when its fragment is empty or a JSON Pointer; a plain-name fragment (`#Pet`, an `$anchor`) after that URI is left to the reference resolver.

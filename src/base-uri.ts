@@ -776,9 +776,9 @@ export function findRelativeReference(root: unknown): { ref: string; location: s
  * Why the reference tokens `tokens` do not lead to a value of `root` as
  * written (RFC 6901, own properties only), or `undefined` when they do.
  *
- * A pointer that goes through another `$ref` on its way is refused too: one
- * dereferencer would follow that reference and the other would not, so the
- * result would depend on the rest of the document.
+ * A pointer that goes through another `$ref` on its way is refused too, with
+ * a message that names that one. Only a `$ref` that starts with `#` goes on
+ * there when the document is dereferenced (`PointerTargets`).
  */
 export function pointerTargetProblem(root: unknown, tokens: readonly string[]): string | undefined {
   let current: unknown = root;
@@ -868,6 +868,15 @@ function localReferenceTarget(root: unknown, ref: string, base: DocumentBase | u
  * encoded (`#/a%20b` for the key `a%20b`).
  */
 export function localTokens(root: unknown, ref: string): readonly string[] {
+  return localReadings(root, ref)[0];
+}
+
+/**
+ * The ways to read `ref` that `localTokens` chooses from: the one that leads
+ * to something in `root`, or all when none does, as a pointer can still go on
+ * in what another reference leads to (`PointerTargets`).
+ */
+export function localReadings(root: unknown, ref: string): readonly (readonly string[])[] {
   const isNamed = (token: string): boolean => token !== '';
   const written = ref
     .slice(1)
@@ -875,11 +884,12 @@ export function localTokens(root: unknown, ref: string): readonly string[] {
     .filter(isNamed)
     .map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
   // Nearly every reference, for which all readings are the same
-  if (!/%|\/(?:\/|$)/.test(ref)) return written;
+  if (!/%|\/(?:\/|$)/.test(ref)) return [written];
   const fragment = ref.slice(1);
   const pointer = fragmentPointerTokens(fragment) ?? (fragmentPointerTokens(`/${fragment}`) as string[]);
   const named = pointer.filter(isNamed);
-  return [pointer, named, written].find((tokens) => tokens.reduce(ownProperty, root) !== undefined) ?? named;
+  const found = [pointer, named, written].find((tokens) => tokens.reduce(ownProperty, root) !== undefined);
+  return found === undefined ? [named, pointer, written] : [found];
 }
 
 /**

@@ -56,7 +56,6 @@ import {
   MAX_CONVERSION_ENTRIES,
   upgradeSwagger2,
   wireMethod,
-  wrapReferenceSiblings,
   diagnosticKey,
   type OperationEntry,
   type OperationLayout,
@@ -149,7 +148,7 @@ import {
   fragmentPointerTokens,
   localReferenceReader,
   referenceFollower,
-  localTokens,
+  localReadings,
   normalizeEscapes,
   parseDocumentUri,
   pointerTargetProblem,
@@ -167,6 +166,8 @@ import { ExampleReferences } from './example-references';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
 import { MAX_COPIED_VALUES, ReferenceLimitError, ReferenceLimits } from './reference-limits';
+import { rootPlace, type Place } from './places';
+import { MAX_PASSED_REFERENCES, PointerTargets, moveReferences, throughReferences } from './pointer-targets';
 import { referencesOf, type Reference } from './reference-places';
 import { RepeatedEntries, TOO_MANY_ENTRIES } from './repeated-entries';
 import { readPathKey } from './request-url';
@@ -184,7 +185,7 @@ import {
 } from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
-import { schemaTargets, setAside, type Place } from './schema-resources';
+import { schemaTargets, setAside } from './schema-resources';
 import { classifyMediaType } from './media-type';
 import { once } from './once';
 import {
@@ -808,6 +809,8 @@ interface PreparedDocument {
   exact: ReadonlyMap<object, readonly string[]>;
   /** Where each `#` reference leads that is read by an `$anchor` or `$id`, by its `$ref` object */
   targets: ReadonlyMap<object, Place>;
+  /** The `$ref` objects that were moved into the `allOf` of their schemas, by that schema (`moveReferences`) */
+  moved: ReadonlyMap<unknown, object>;
   /** Whether it is of OpenAPI 3.1 or later: its schemas have names, and what stands beside a `$ref` counts */
   named: boolean;
   /** The references that are taken out of it until all others are replaced */
@@ -2160,7 +2163,9 @@ export class OpenAPIToolGenerator {
    * resolved by those tokens, exactly as `$RefParser` reads their fragment.
    * `targets` does the same for those read by a name of a schema (`$anchor`,
    * `$id`: `schemaTargets`). Every other `$ref` is a pointer into the document
-   * (`localTokens`), and `{}` when that leads nowhere.
+   * (`localReadings`), and `{}` when that leads nowhere. A pointer that finds
+   * nothing in a `$ref` object goes on in what that leads to
+   * (`PointerTargets`), also in one that is in `moved` now.
    *
    * A `$ref` to a list, a boolean schema or any other value becomes that
    * value, as `$RefParser` makes it.
@@ -2180,20 +2185,30 @@ export class OpenAPIToolGenerator {
     exact: ReadonlyMap<object, readonly string[]> = new Map(),
     targets: ReadonlyMap<object, Place> = new Map(),
     keepsTexts = false,
+    moved: ReadonlyMap<unknown, object> = new Map(),
   ): OpenAPIDocument {
+    const refuse = (reason: string): never => {
+      throw new ParseError(`${DEREFERENCE_ERROR_PREFIX}Its references are too complex: ${reason}`, {
+        rule: 'too-complex' satisfies RefRule,
+      });
+    };
     // Every string `$ref` here is local: `prepare` made a self-reference so, and any other one
     // would have sent the document to `$RefParser`
-    const targetOf = (node: object, ref: string): unknown => {
-      const named = targets.get(node);
-      if (named !== undefined) return named.value;
-      let target: unknown = root;
-      // Own properties only: `#/__proto__` would put the prototype of every object into the document
-      for (const token of exact.get(node) ?? localTokens(root, ref)) target = ownProperty(target, token);
-      return target;
-    };
+    const from = rootPlace(root);
+    const pointers = new PointerTargets(
+      (node) => {
+        const named = targets.get(node);
+        if (named !== undefined) return [{ from: named, tokens: [] }];
+        const tokens = exact.get(node);
+        const readings = tokens === undefined ? localReadings(root, (node as ReferenceObject).$ref) : [tokens];
+        return readings.map((reading) => ({ from, tokens: reading }));
+      },
+      throughReferences(moved),
+    );
     // The document is the one value of a container of its own, as it can be a `$ref` itself
     const top: Record<string, unknown> = { document: root };
-    const { references, places, usedAs } = referencesOf(top, targetOf);
+    const { references, places, usedAs } = referencesOf(top, (node) => pointers.of(node).value);
+    if (pointers.isTooMany) refuse(`their pointers go through more than ${MAX_PASSED_REFERENCES} others`);
 
     // Copies to fill once every reference is replaced, each after the one it is made of
     const copies: Array<{ copy: Record<string, unknown>; of: Record<string, unknown>; texts?: Texts }> = [];
@@ -2247,11 +2262,6 @@ export class OpenAPIToolGenerator {
       recordReferenceSite(container, key, ref, values[index]);
     }
 
-    const refuse = (reason: string): never => {
-      throw new ParseError(`${DEREFERENCE_ERROR_PREFIX}Its references are too complex: ${reason}`, {
-        rule: 'too-complex' satisfies RefRule,
-      });
-    };
     const repeated = new RepeatedEntries();
     for (const { keys, node } of [...places, ...usedAs]) {
       const value = endOf(node);
@@ -2317,8 +2327,8 @@ export class OpenAPIToolGenerator {
     // Before any `$ref` is read: dereferencing would drop the keywords beside a schema's `$ref`
     // The versions in which that is so are those whose schemas are JSON Schema 2020-12, with its names
     const named = getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings === true;
-    if (named) wrapReferenceSiblings(copy);
-    const targets = named ? schemaTargets(copy, referenceFollower()) : new Map<object, Place>();
+    const moved = named ? moveReferences(copy) : new Map<unknown, object>();
+    const targets = named ? schemaTargets(copy, referenceFollower(), throughReferences(moved)) : new Map<object, Place>();
     const exact = new Map<object, readonly string[]>();
     const base = this.documentBase;
     if (base !== undefined) {
@@ -2365,12 +2375,12 @@ export class OpenAPIToolGenerator {
         );
       }
     }
-    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets, named, examples };
+    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets, moved, named, examples };
   }
 
   /** The document dereferenced, when nothing outside it is needed (`prepare` found no `external` reference) */
-  private dereferenceLocally({ copy, exact, targets, named, examples }: PreparedDocument): OpenAPIDocument {
-    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets, named);
+  private dereferenceLocally({ copy, exact, targets, moved, named, examples }: PreparedDocument): OpenAPIDocument {
+    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets, named, moved);
     examples.putBack(document);
     recordWrittenDocument(document, { document: this.document, follow: referenceFollower(this.documentBase) });
     return document;
