@@ -280,7 +280,7 @@ export function userInfoOf(text: string): string[] {
 }
 
 /** `text` as a URL path writes it: `a b` is `a%20b`, `/a b/` is `/a%20b/`. */
-export function asUrlPath(text: string): string {
+function asUrlPath(text: string): string {
   return new URL(`http://h/${text}`).pathname.slice(1);
 }
 

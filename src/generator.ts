@@ -140,7 +140,6 @@ import {
   DEFAULT_MAX_RESPONSE_BYTES,
 } from './ssrf';
 import {
-  asUrlPath,
   findRelativeReference,
   findSelfReferences,
   localReferenceReader,
@@ -619,10 +618,31 @@ const WORKING_DIRECTORY = '<working directory>/';
 /** The most stretches of user information an error hides one by one: a reference that holds more is shown as `***` */
 const MAX_HIDDEN_STRETCHES = 16;
 
-/** The working directory as a reference resolved against it holds it, written out and as a URL path writes it */
-function workingDirectoryForms(): string[] {
-  const directory = `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
-  return directory === '/' ? [] : [...new Set([directory, asUrlPath(directory)])];
+/** The working directory with `/` between and behind its folders */
+function workingDirectory(): string {
+  return `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
+}
+
+/**
+ * A pattern for `folder`, as an address or an error of the system holds it: what writes a path as a URL escapes some
+ * characters and leaves others, so each may be either. `folder` has `/` for a `\`, which is a separator or not.
+ */
+function folderPattern(folder: string): string {
+  const encoder = new TextEncoder();
+  return folder.replace(/[^A-Za-z0-9]/gu, (character) => {
+    if (character === '/') return '(?:[/\\\\]|%5C)';
+    const escapes = [...encoder.encode(character)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`);
+    return `(?:${character.replace(/[.*+?^${}()|[\]\\]/, '\\$&')}|${escapes.join('')})`;
+  });
+}
+
+/** `text` with the working directory shown by a name, unless it is the root, which tells nothing */
+function hideWorkingDirectory(text: string): string {
+  const directory = workingDirectory();
+  if (directory === '/') return text;
+  // The parser of URLs writes the letter of a drive small
+  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  return text.replace(new RegExp(folderPattern(directory), flags), () => WORKING_DIRECTORY);
 }
 
 /**
@@ -633,19 +653,10 @@ function hideFoldersAbove(text: string): string {
   const above = (folder: string): string => folder.slice(0, folder.lastIndexOf('/', folder.length - 2) + 1);
   let hidden = text;
   let label = WORKING_DIRECTORY;
-  for (
-    let folders = workingDirectoryForms().map(above);
-    folders.some((folder) => folder.length > 1);
-    folders = folders.map(above)
-  ) {
+  for (let folder = above(workingDirectory()); folder.length > 1; folder = above(folder)) {
     label += '../';
-    for (const folder of folders) {
-      const pattern = folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      hidden = hidden.replace(
-        new RegExp(`(^|[\\s"]|file://)${pattern}`, 'g'),
-        (_match, before: string) => before + label,
-      );
-    }
+    const pattern = new RegExp(`(^|[\\s"]|file://)${folderPattern(folder)}`, 'g');
+    hidden = hidden.replace(pattern, (_match, before: string) => before + label);
   }
   return hidden;
 }
@@ -655,8 +666,7 @@ function hideFoldersAbove(text: string): string {
  * `ExternalRefError` it shows no query, no user information and no working directory.
  */
 function scrubMessage(message: string): string {
-  const relative = workingDirectoryForms().reduce((text, form) => text.split(form).join(WORKING_DIRECTORY), message);
-  return hideFoldersAbove(relative).replace(/[^\s"]+/g, (word) =>
+  return hideFoldersAbove(hideWorkingDirectory(message)).replace(/[^\s"]+/g, (word) =>
     word.includes('/') ? redactUserInfo(withoutQuery(word)) : word,
   );
 }
@@ -679,17 +689,11 @@ class ExternalRefError extends Error {
     // User information may be a real credential: never quoted, also where resolving moved it into a path
     // (`https:u:p@h/x` read as the local file `<cwd>/u:p@h/x`); nor are queries or the working directory
     const secrets = userInfoOf(target.reference);
-    const hidden = [
-      ...secrets.map((secret): [string, string] => [secret, '***']),
-      ...workingDirectoryForms().map((form): [string, string] => [form, WORKING_DIRECTORY]),
-    ];
-    const scrub = (text: string): string =>
-      secrets.length > MAX_HIDDEN_STRETCHES
-        ? '***'
-        : hidden.reduce(
-            (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
-            redactUserInfo(withoutQuery(text)),
-          );
+    const scrub = (text: string): string => {
+      if (secrets.length > MAX_HIDDEN_STRETCHES) return '***';
+      const shown = redactUserInfo(withoutQuery(text));
+      return hideWorkingDirectory(secrets.reduce((scrubbed, secret) => scrubbed.split(secret).join('***'), shown));
+    };
     const base = target.baseUrl === undefined ? undefined : hideFoldersAbove(scrub(target.baseUrl));
     // What an absolute reference resolves to is what the document says, and stays: another text would confirm a guess
     const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference);

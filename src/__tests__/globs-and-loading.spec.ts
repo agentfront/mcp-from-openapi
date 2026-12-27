@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { ParseError, SsrfError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
+import { onWindows } from './helpers/on-windows';
 import {
   assertUrlSafe,
   blockListIncludes,
@@ -228,6 +230,36 @@ describe('a refused reference tells nothing about the host it runs on', () => {
     } finally {
       cwd.mockRestore();
     }
+  });
+
+  it.each(['/work [1]', '/50%', '/a|b', '/tab\there', '/a#b', '/what?', '/a\\b', '/%41', '/日 é', '/~me+you'])(
+    'knows the working directory %j in every form an address has it',
+    async (folder) => {
+      jest.spyOn(process, 'cwd').mockReturnValue(`/srv${folder}/app`);
+      try {
+        const openapi = documentReferencing('../other.json');
+        const documentUri = pathToFileURL(`/srv${folder}/app/openapi.json`).href.replace(/[|]/g, encodeURIComponent);
+        for (const options of [{}, { documentUri }]) {
+          const generator = await OpenAPIToolGenerator.fromJSON(openapi, options);
+          const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+          const base = `<working directory>/${'documentUri' in options ? 'openapi.json' : ''}`;
+          expect(failure.context).toMatchObject({ base, resolved: '<working directory>/../other.json' });
+        }
+      } finally {
+        jest.restoreAllMocks();
+      }
+    },
+  );
+
+  it('knows it on Windows, where an address has other separators and a small drive letter', async () => {
+    await onWindows('C:\\Users\\me\\my app', async () => {
+      const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing('sub\\other.json'));
+      const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+      expect(failure.context).toMatchObject({
+        base: '<working directory>/',
+        resolved: '<working directory>/sub/other.json',
+      });
+    });
   });
 
   it('shows no folder above it for a document that is read from there', async () => {
