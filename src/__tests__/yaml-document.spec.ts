@@ -34,6 +34,12 @@ function sharedGraph(depth: number): Record<string, unknown> {
   return { openapi: '3.0.3', info: { title: 't', version: '1' }, paths: {}, 'x-shared': shared };
 }
 
+/** The CPU time since `started`: what else the machine does has no part in it */
+const cpuMs = (started: NodeJS.CpuUsage): number => {
+  const { user, system } = process.cpuUsage(started);
+  return (user + system) / 1000;
+};
+
 describe('parseYamlText', () => {
   it('parses a document with a few aliases like yaml.parse', () => {
     const text = `${header}x-error: &error {type: object}\nx-uses: [*error, *error]\n`;
@@ -121,21 +127,21 @@ describe('parseYamlText', () => {
 
   it('reads a map of many keys in one pass', () => {
     const keys = Array.from({ length: 60_000 }, (_, i) => `k${i}`);
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(Object.keys(parseYamlText(`x: {${keys.join(',')}}\n`) as object)).toEqual(['x']);
     expect(() => parseYamlText(`x: {${keys.join(',')},k59999}\n`)).toThrow(
       /^Map keys must be unique at line 1, column/,
     );
-    expect(Date.now() - started).toBeLessThan(8000);
+    expect(cpuMs(started)).toBeLessThan(8000);
   });
 
   it.each(['', '%YAML 1.1\n---\n'])('reads an ordered map as the list of its pairs (%j)', (version) => {
     const text = `${version}x: !!omap [a: 1, b: 2]\n`;
     expect(parseYamlText(text)).toEqual({ x: [{ a: 1 }, { b: 2 }] });
     const pairs = Array.from({ length: 60_000 }, (_, i) => `k${i}: 1`);
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(parseYamlText(`${version}x: !!omap [${pairs.join(',')}]\n`)).toHaveProperty(['x', 59_999, 'k59999'], 1);
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it.each(['', '# nothing\n', '---\n', '~'])('reads a text without a value as null (%j)', (text) => {
@@ -236,7 +242,7 @@ describe('parseYamlText', () => {
 
     it('may have comments behind them, up to a limit', () => {
       const text = (levels: number, comments: number) => `x:\n  ${'- '.repeat(levels)}a\n${'# b\n'.repeat(comments)}`;
-      const started = Date.now();
+      const started = process.cpuUsage();
       expect(() => parseYamlText(text(20, 100_000))).not.toThrow();
       const message = 'The YAML document has too many comment lines behind nested values';
       expect(() => parseYamlText(text(400, 100_000))).toThrow(message);
@@ -244,7 +250,7 @@ describe('parseYamlText', () => {
       const groups = Array.from({ length: 100 }, (_, i) => `x${i}:\n  ${'- '.repeat(400)}a\n${'# b\n'.repeat(200)}`);
       expect(() => parseYamlText(groups.join(''))).toThrow(message);
       expect(() => parseYamlText(groups.slice(0, 50).join(''))).not.toThrow();
-      expect(Date.now() - started).toBeLessThan(8000);
+      expect(cpuMs(started)).toBeLessThan(8000);
     });
   });
 
@@ -291,18 +297,18 @@ describe('parseYamlText', () => {
 
   it('resolves the aliases of an alias graph without reading the document again for each', () => {
     const uses = (name: string) => `[${Array(500).fill(name).join(', ')}]`;
-    const started = Date.now();
+    const started = process.cpuUsage();
     const parsed = parseYamlText(`x: &x []\na: &a ${uses('*x')}\nb: ${uses('*a')}\n`) as Record<string, unknown[]>;
     expect(parsed['b']).toEqual(Array(500).fill(Array(500).fill([])));
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it('reads many unknown tags on a long line', () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(parseYamlText(`x: [${'!a 1,'.repeat(2_000)}] # ${'\r'.repeat(8_000)}x`)).toEqual({
       x: Array(2_000).fill('1'),
     });
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it.each(['', '\ufeff', '# a comment\n'])('refuses a tag prefix every tag would write out (%j)', (start) => {
@@ -323,9 +329,9 @@ describe('parseYamlText', () => {
   });
 
   it('refuses an alias graph that expands past the limit', () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(() => parseYamlText(aliasGraphYaml(30))).toThrow(/expand to more than/);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
   });
 });
 
@@ -452,19 +458,19 @@ describe('merge keys', () => {
     ['a map around the one it is in', `a: &a {k: ${list(10_000)}, l: {m: {<<: [*a]}}}\n`],
     ['maps with aliases behind many anchors', `n: [${anchors}]\nl0: &a0 {k: *n0}\n${doubled.slice(0, 16).join('')}`],
   ])('refuses merge keys that repeat %s, quickly', (_, text) => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(() => parseYamlText(text)).toThrow(
       `The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`,
     );
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 });
 
 describe('loaders refuse values that expand without bound', () => {
   it('fromYAML rejects an alias graph with a ParseError', async () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     await expect(OpenAPIToolGenerator.fromYAML(aliasGraphYaml(30))).rejects.toThrow(ParseError);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
   });
 
   it('fromArazzo shows a YAML error in one line, like fromYAML', async () => {
@@ -478,9 +484,9 @@ describe('loaders refuse values that expand without bound', () => {
   });
 
   it('fromJSON rejects a shared object graph instead of expanding it', async () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     await expect(OpenAPIToolGenerator.fromJSON(sharedGraph(40))).rejects.toThrow(/expand to more than/);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
   });
 
   it('fromJSON still loads a document that reuses one object', async () => {
