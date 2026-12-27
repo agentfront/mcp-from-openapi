@@ -125,6 +125,7 @@ import {
   pathItemPointer,
   requestBodyTypeDiagnostics,
   serverUrlDiagnostics,
+  type ServerMarks,
   skippedOperationDiagnostics,
   validationInfos,
   versionError,
@@ -199,6 +200,8 @@ import { classifyMediaType } from './media-type';
 import { once } from './once';
 import {
   fieldTypeDiagnostic,
+  pathEntries,
+  pathItemOf,
   readOperationFields,
   readScopes,
   scalarText,
@@ -911,17 +914,14 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
   const isArray = type === 'array' || (Array.isArray(type) && type.includes('array'));
   if (isArray && record['maxItems'] === undefined) return true;
 
-  const children: unknown[] = [];
+  const holds = (child: unknown): boolean => hasUnboundedArray(child, seen);
   const properties = record['properties'];
-  if (properties && typeof properties === 'object') for (const property of Object.values(properties)) children.push(property);
-  for (const key of ['items', 'additionalProperties', 'contentSchema']) {
-    const value = record[key];
-    if (value && typeof value === 'object') children.push(value);
-  }
-  for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
-    if (Array.isArray(record[key])) for (const member of record[key]) children.push(member);
-  }
-  return children.some((child) => hasUnboundedArray(child, seen));
+  if (properties && typeof properties === 'object' && Object.values(properties).some(holds)) return true;
+  if (['items', 'additionalProperties', 'contentSchema'].some((key) => holds(record[key]))) return true;
+  return ['allOf', 'anyOf', 'oneOf', 'prefixItems'].some((key) => {
+    const members = record[key];
+    return Array.isArray(members) && members.some(holds);
+  });
 }
 
 /**
@@ -1559,7 +1559,7 @@ export class OpenAPIToolGenerator {
    * `path` comes in two forms, like `ValidationErrorDetail.path`: a
    * forwarded validator warning whose code predates OpenAPI 3.2 support
    * (`NO_OPERATION_ID`, `NO_OPERATIONS`) keeps its historical form, the path
-   * key unescaped (`/paths//pets/get/operationId`); every other diagnostic
+   * key with its slashes (`/paths//pets/get/operationId`); every other diagnostic
    * carries an RFC 6901 JSON Pointer (`/paths/~1pets/get`), whose segments
    * are escaped for display and capped, so a capped one does not resolve.
    *
@@ -1772,9 +1772,12 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
-  /** Validates `document`. With `LoadOptions.baseUrl` no request goes to its servers, so their URLs give no warning */
+  /**
+   * Validates `document` as the version generation reads it by. With `LoadOptions.baseUrl` no request goes to its
+   * servers, so their URLs give no warning
+   */
   private validated(document: OpenAPIDocument): Promise<ValidationResult> {
-    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl);
+    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl, this.specVersion);
   }
 
   /**
@@ -2451,6 +2454,8 @@ export class OpenAPIToolGenerator {
     const usedNames = new Set<string>();
     let failures = 0;
     const run = runBudget(options, this.options.secureDefaults, [this.declaredDocument()]);
+    this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
     const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
@@ -2466,7 +2471,7 @@ export class OpenAPIToolGenerator {
     // OpenAPI 3.2, `query` and `additionalOperations` sorted by method. Stable
     // output across spec re-serializations keeps clients' prompt caches
     // effective. (object keys are unique, so the comparator never sees equal paths)
-    const sortedPaths = Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
+    const sortedPaths = pathEntries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
 
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
@@ -2598,7 +2603,8 @@ export class OpenAPIToolGenerator {
   /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
   private checkServers(owner: unknown, pointer: string): void {
     if (this.options.baseUrl) return;
-    for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
+    const servers = ownProperty(owner, 'servers');
+    for (const diagnostic of serverUrlDiagnostics(servers, appendPointer(pointer, 'servers'), this.serverMarks)) {
       this.addDiagnostic(diagnostic);
     }
   }
@@ -2633,7 +2639,7 @@ export class OpenAPIToolGenerator {
 
     // Own-property lookups: a path or method named `constructor` must not
     // resolve through the prototype chain. One lookup, constant time.
-    const pathItem = ownProperty(document.paths, pathStr);
+    const pathItem = pathItemOf(document.paths, String(pathStr));
     if (pathItem !== undefined) this.walkPathItem(pathStr, pathItem, false);
     const entry = getOperation(pathItem, method, { layout: this.operationLayout });
 
@@ -2641,6 +2647,8 @@ export class OpenAPIToolGenerator {
       throw new GenerationError(`Operation not found: ${operationLabel(String(method), pathStr)}`, { path: pathStr, method });
     }
     const run = runBudget(options, this.options.secureDefaults, [this.declaredDocument()]);
+    this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     const tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
     run.keep(tool);
     return tool;
@@ -2877,6 +2885,12 @@ export class OpenAPIToolGenerator {
     return unnamed;
   }
 
+  /** The copies `withTextNames` made in this run, by parameter: thousands of operations can name one */
+  private textNamed = new WeakMap<object, object>();
+
+  /** What the URL of each Server Object has, for one run (`serverUrlDiagnostics`) */
+  private serverMarks: ServerMarks = new WeakMap();
+
   /**
    * A parameter list with each number or boolean `name` read as its text,
    * recording `PARAMETER_NAME_NOT_STRING` for each (`pointer` locates the
@@ -2896,7 +2910,9 @@ export class OpenAPIToolGenerator {
           appendPointer(pointer, this.sourceIndex(list, index)),
         ),
       );
-      return { ...parameter, name: name.name };
+      let copy = this.textNamed.get(parameter);
+      if (copy === undefined) this.textNamed.set(parameter, (copy = { ...parameter, name: name.name }));
+      return copy;
     });
     return changed ? named : list;
   }

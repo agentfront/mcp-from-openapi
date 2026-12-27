@@ -9,6 +9,7 @@
 import { isSpecObject, listOperations, ownProperty, type OperationLayout } from 'openapi-spec';
 import { ParseError } from './errors';
 import { MAX_REPEATED_VALUES } from './json-copy';
+import { pathEntries } from './operation-fields';
 import { undescribed } from './reference-sites';
 import { DEFAULT_MAX_SCHEMA_NODES } from './schema-builder';
 import { isReferenceObject, type OpenAPIDocument } from './types';
@@ -165,7 +166,7 @@ export function assertBoundedOperations(
   };
 
   const operationsRead = new Set<object>();
-  for (const [path, pathItem] of Object.entries(document.paths ?? {})) {
+  for (const [path, pathItem] of pathEntries(document.paths)) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;
     const { operations } = listOperations(pathItem, { layout });
     once('path item', pathItem, () => {

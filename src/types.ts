@@ -2286,9 +2286,10 @@ export interface ValidationErrorDetail {
    *   `MISSING_PATH_PARAMETER`, `MISSING_PARAMETER_NAME`,
    *   `MISSING_PARAMETER_IN`, `INVALID_PARAMETER_IN`,
    *   `PATH_PARAMETER_NOT_REQUIRED`, `MISSING_PARAMETER_SCHEMA`) keep their
-   *   historical form: `/paths/` and the path key as written, NOT escaped
-   *   (`/paths//pets/{id}/get/responses`). A path key longer than
-   *   `LEGACY_PATH_KEY_MAX_LENGTH` characters is cut.
+   *   historical form: `/paths/` and the path key as written, its slashes
+   *   and `~` not escaped (`/paths//pets/{id}/get/responses`). A path key
+   *   longer than `LEGACY_PATH_KEY_MAX_LENGTH` characters is cut, and
+   *   control, bidirectional and invisible characters are `\uXXXX`.
    * - Every other code uses an RFC 6901 JSON Pointer
    *   (`/paths/~1pets~1{id}/get/parameters/0`), whose segments are capped.
    */

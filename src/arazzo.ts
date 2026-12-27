@@ -41,6 +41,7 @@ import {
 } from 'openapi-spec';
 import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens, referenceFollower } from './base-uri';
 import { MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
+import { pathEntries, pathItemOf } from './operation-fields';
 import { operationOrigins, valueComparer } from './operation-origins';
 import { listNames } from './lint';
 import { runBudget, shareRunBudget, type RunBudget } from './run-budget';
@@ -622,8 +623,8 @@ async function documentToIndex(
   const layout = operationLayout(document);
   const holdsReference =
     isReference(document.paths) ||
-    Object.values(document.paths ?? {}).some(
-      (pathItem) =>
+    pathEntries(document.paths).some(
+      ([, pathItem]) =>
         isReference(pathItem) ||
         (layout.additionalOperations && isReference(ownProperty(pathItem, 'additionalOperations'))) ||
         listOperations(pathItem, { layout }).operations.some(({ operation }) => isReference(operation)),
@@ -710,7 +711,7 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
     const layout = operationLayout(document);
     const { originOf, problemOf } = writtenPaths(generator);
     const isSame = operationComparer();
-    for (const [pathStr, pathItem] of Object.entries(document.paths ?? {})) {
+    for (const [pathStr, pathItem] of pathEntries(document.paths)) {
       const { operations } = listOperations(pathItem, { layout });
       if ((indexed += operations.length) > MAX_SOURCE_OPERATIONS) {
         err(
@@ -732,7 +733,7 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
         // Compared as they are now: the owner of a generator can change the document it returns
         const origin = originOf(pathStr, source === 'fixed' ? [method] : ['additionalOperations', method]);
         if (origin !== undefined) {
-          const repeated = getOperation(ownProperty(document.paths, origin.path), origin.method, { layout })?.operation;
+          const repeated = getOperation(pathItemOf(document.paths, origin.path), origin.method, { layout })?.operation;
           if (isSame(repeated, operation)) continue;
         }
         const hits = operationIndex.get(operationId) ?? [];
@@ -1072,7 +1073,7 @@ async function resolveStepOperation(
     // (an operationPath can name any method of any path) and, for an
     // additional operation, under exactly the key the pointer spells
     const document = generator.getDocument();
-    const entry = getOperation(ownProperty(document.paths, ref.path), ref.method, { layout: operationLayout(document) });
+    const entry = getOperation(pathItemOf(document.paths, ref.path), ref.method, { layout: operationLayout(document) });
     if (entry === undefined) {
       const note = unresolvedPathNote(ctx.sources, { source: ref.source, path: ref.path });
       throw failure(`Operation not found: ${label}${note}`);

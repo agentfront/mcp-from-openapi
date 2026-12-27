@@ -2,6 +2,7 @@
  * Tests for Validator class
  */
 
+import { OpenAPIToolGenerator } from '../generator';
 import { Validator } from '../validator';
 import { swagger2SkippedOperations } from 'openapi-spec';
 import { LEGACY_PATH_KEY_MAX_LENGTH, MAX_DIAGNOSTICS } from '../types';
@@ -1584,6 +1585,55 @@ describe('version-aware validation (issue #55)', () => {
     });
   });
 
+  describe('documents whose operations share values', () => {
+    const query = (name: string) => ({ name, in: 'query', schema: { type: 'string' } });
+    const parameters = Array.from({ length: 800 }, (_, i) => query(`q${i}`));
+    const message = 'The operations of the document share more than 500000 values';
+    const refused = {
+      valid: false,
+      errors: [{ code: 'TOO_MANY_SHARED_VALUES', message: expect.stringContaining(message) }],
+    };
+    const shared = (count: number, pathItem: object) =>
+      doc('3.1.0', Object.fromEntries(Array.from({ length: count }, (_, i) => [`/p${i}`, pathItem])));
+
+    it('refuses one whose shared values are read again too often, as the generator does', async () => {
+      const pathItem = { parameters, get: { operationId: 'a', responses: ok } };
+      expect(await validate(shared(800, pathItem))).toEqual(refused);
+      expect(await validate(shared(800, { get: { operationId: 'a', responses: ok, parameters } }))).toEqual(refused);
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        ...doc('3.1.0', Object.fromEntries(Array.from({ length: 800 }, (_, i) => [`/p${i}`, { $ref: '#/components/pathItems/P' }]))),
+        components: { pathItems: { P: pathItem } },
+      });
+      await expect(generator.validate()).rejects.toThrow(message);
+    });
+
+    it('validates each place of what is shared less', async () => {
+      const result = await validate(shared(3, { parameters: [query('a'), query('a')], get: { responses: ok } }));
+      expect(result.valid).toBe(true);
+      expect(result.warnings?.map(({ code, path }) => [code, path])).toEqual(
+        [0, 1, 2].flatMap((i) => [
+          ['DUPLICATE_PARAMETER', `/paths/~1p${i}/parameters/0`],
+          ['NO_OPERATION_ID', `/paths//p${i}/get/operationId`],
+        ]),
+      );
+    });
+
+    it('follows a local parameter reference, and leaves any other', async () => {
+      const refs = [{ $ref: '#/components/parameters/id' }, { $ref: 'other.yaml#/x' }];
+      const paths = { '/a/{id}': { get: { operationId: 'a', parameters: refs, responses: { 200: { $ref: '#/components/responses/R' } } } } };
+      const components = { parameters: { id: { name: 'id', in: 'path', required: true, schema: {} } }, responses: { R: ok[200] } };
+      expect(await validate(doc('3.1.0', paths, { components }))).toEqual(VALID);
+    });
+  });
+
+  it('reads a value that is no object as an empty document', async () => {
+    const empty = await validate({});
+    expect(empty.errors?.map(({ code }) => code)).toEqual(['MISSING_OPENAPI_VERSION', 'MISSING_INFO']);
+    for (const value of [null, undefined, 'openapi: 3.1.0', 3, []]) {
+      expect(await validate(value as unknown as object)).toEqual(empty);
+    }
+  });
+
   describe('bounded findings on hostile documents', () => {
     it('caps errors and the historical paths, and escapes document text in messages', async () => {
       const path = `/${'p'.repeat(50_000)}\u001b[31m`;
@@ -1596,7 +1646,7 @@ describe('version-aware validation (issue #55)', () => {
         code: 'DIAGNOSTICS_TRUNCATED',
         message: `Only the first ${MAX_DIAGNOSTICS} errors are listed; the document has more`,
       });
-      // historical form, unescaped, with the path key cut
+      // historical form, the slashes of the path key as written, and the key cut
       expect(result.errors![0]).toEqual({
         code: 'MISSING_PARAMETER_NAME',
         path: `/paths/${path.slice(0, LEGACY_PATH_KEY_MAX_LENGTH)}.../get/parameters/0/name`,
@@ -1610,6 +1660,52 @@ describe('version-aware validation (issue #55)', () => {
       expect(warning.message).toBe(`Operation missing operationId: GET /${'p'.repeat(LEGACY_PATH_KEY_MAX_LENGTH - 1)}...`);
       const escaped = await validate(doc('3.0.3', { '/a\u001b[31m\n': { get: { responses: ok } } }));
       expect(escaped.warnings![0].message).toBe('Operation missing operationId: GET /a\\u001b[31m\\u000a');
+    });
+
+    it('writes the characters no one sees as escapes in the historical paths, and any other as it is', async () => {
+      const paths = async (key: string) => {
+        const { errors } = await validate(doc('3.0.3', { [key]: { get: { operationId: 'a' } } }));
+        return errors?.map(({ code, path }) => [code, path]);
+      };
+      const escaped = '/a\\u001b[31m\\u000d\\u000a\\u202e\\u200b\\ud800';
+      expect(await paths('/a\u001b[31m\r\n\u202e\u200b\ud800')).toEqual([['NO_RESPONSES', `/paths/${escaped}/get/responses`]]);
+      const ordinary = '/caf\u00e9/~1/%2F "\\ \u4ef6/\ud83d\ude00/{id}';
+      // A backslash is refused in a path, and shown as it is
+      expect((await paths(ordinary))?.[0]).toEqual(['INVALID_PATH_FORMAT', `/paths/${ordinary}`]);
+    });
+
+    it('lists the template names no parameter defines up to the cap, over any number of operations', async () => {
+      const names = Array.from({ length: 600 }, (_, i) => `n${i}`);
+      const additionalOperations = Object.fromEntries(names.map((name) => [name.toUpperCase(), { operationId: name, responses: ok }]));
+      const path = `/${names.map((name) => `{${name}}`).join('')}`;
+      const result = await validate(doc('3.2.0', { [path]: { additionalOperations } }));
+
+      expect(result.errors).toHaveLength(MAX_DIAGNOSTICS + 1);
+      expect(result.errors!.at(-1)!.code).toBe('DIAGNOSTICS_TRUNCATED');
+      const missing = result.errors!.slice(0, MAX_DIAGNOSTICS);
+      expect(new Set(missing.map(({ code }) => code))).toEqual(new Set(['MISSING_PATH_PARAMETER']));
+      expect(missing.map(({ message }) => /'(n\d+)'/.exec(message)![1])).toEqual([...names, ...names.slice(0, 400)]);
+    });
+
+    it('reads a list and a path key of any length', async () => {
+      const servers = Array.from({ length: 200_000 }, () => ({ url: '/?' }));
+      const listed = await validate({ ...doc('3.0.3', { '/a': { get: { operationId: 'a', responses: ok } } }), servers });
+      expect([listed.valid, listed.warnings!.length]).toEqual([true, MAX_DIAGNOSTICS + 1]);
+      expect(listed.warnings![0]).toMatchObject({ code: 'INVALID_SERVER_URL', path: '/servers/0/url' });
+
+      const long = await validate(doc('3.0.3', { [`/${'p'.repeat(8_500_000)}`]: { get: { operationId: 'a', responses: ok } } }));
+      expect(long).toMatchObject({ valid: true, errors: undefined, warnings: undefined });
+    });
+
+    it('tells about a server for each place that names it, and reads one that was changed again', async () => {
+      const server = { url: 'https://{h}.test', variables: { h: { default: 'a?b' } } };
+      const paths = { '/a': { get: { operationId: 'a', responses: ok, servers: [server] } } };
+      const document = { ...doc('3.0.3', paths), servers: [server, server] };
+      const said = async () => (await validate(document)).warnings?.map(({ code, path }) => `${code} ${path}`);
+      const places = ['/servers/0/url', '/servers/1/url', '/paths/~1a/get/servers/0/url'];
+      expect((await said())?.sort()).toEqual(places.map((path) => `INVALID_SERVER_URL ${path}`).sort());
+      server.variables.h.default = 'a';
+      expect(await said()).toBeUndefined();
     });
 
     it('caps warnings the same way', async () => {

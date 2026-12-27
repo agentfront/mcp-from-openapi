@@ -139,7 +139,8 @@ describe('security scopes of one scheme named twice are merged in linear time', 
       paths,
     });
     const started = Date.now();
-    const tools = await generator.generateTools();
+    // The tools hold 4.8 million scopes, more than a run may by default
+    const tools = await generator.generateTools({ maxTotalSchemaNodes: Infinity });
     expect(Date.now() - started).toBeLessThan(5000);
     expect(tools).toHaveLength(400);
     expect(tools[0].metadata.security?.[0]?.scopes).toHaveLength(scopeCount * 2);
