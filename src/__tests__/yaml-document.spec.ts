@@ -9,6 +9,7 @@ import { Composer, parse, parseDocument, type Document } from 'yaml';
 import {
   MAX_REPEATED_CHARACTERS,
   MAX_YAML_LEVELS,
+  MAX_YAML_TOKENS,
   parseYamlText,
 } from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
@@ -203,6 +204,15 @@ describe('parseYamlText', () => {
       expect(() => parseYamlText(text(200))).toThrow('expand to more than');
     });
 
+    it('counts where it is a part of keys, which become their text', () => {
+      const text = (levels: number) => {
+        const maps = Array.from({ length: levels }, (_, i) => `x${i + 1}: &x${i + 1} {*x${i} : 1, *x${i} : 2}\n`);
+        return `x0: &x0 {a: 1}\n${maps.join('')}y: *x${levels}\n`;
+      };
+      expect(parseYamlText(text(1))).toHaveProperty('y', { '*x0': 2 });
+      for (const levels of [30, 1_100]) expect(() => parseYamlText(text(levels))).toThrow('expand to more than');
+    });
+
     it('is the one its name had last', () => {
       const text = `x: &x ${'t'.repeat(1_000_000)}\ny: &x a\nz: ${uses('*x', 1_000)}\n`;
       expect(parseYamlText(text)).toHaveProperty('z', Array(1_000).fill('a'));
@@ -235,6 +245,37 @@ describe('parseYamlText', () => {
       expect(() => parseYamlText(groups.join(''))).toThrow(message);
       expect(() => parseYamlText(groups.slice(0, 50).join(''))).not.toThrow();
       expect(Date.now() - started).toBeLessThan(8000);
+    });
+  });
+
+  describe('its tokens', () => {
+    const totals = (tokens = 0) => ({ values: 0, tokens });
+
+    it.each([
+      // The beginning of the document is one, and one for each 4 characters is not counted
+      ['a list in brackets', 'x: [a, b,c, "d"]', 1 + 11 - 4],
+      ['a list', 'x:\n  - a\n  - b\n', 1 + 6 - 3],
+      ['comments and blank lines', '# a, b\n\n\n#c\nx: 1 # [d]\n', 0],
+      ['a long text', `x: ${'a, [b] '.repeat(50)}`, 0],
+    ])('count beside those its size allows: %s', (_, text, tokens) => {
+      const counted = totals();
+      parseYamlText(text, counted);
+      expect(counted.tokens).toBe(tokens);
+    });
+
+    it(`are ${MAX_YAML_TOKENS} at most, over all documents of a caller`, () => {
+      const text = 'x: [a, b,c, "d"]';
+      const counted = totals(MAX_YAML_TOKENS - 16);
+      parseYamlText(text, counted);
+      expect(parseYamlText(text, counted)).toEqual({ x: ['a', 'b', 'c', 'd'] });
+      expect(() => parseYamlText(text, counted)).toThrow(
+        'The YAML document has more than 500000 tokens beside one for each 4 characters',
+      );
+    });
+
+    it('may be as many as those of a large document of short values', () => {
+      const text = `x: [${Array(120_000).fill('{a: 1}').join(', ')}]\n`;
+      expect(parseYamlText(text)).toHaveProperty(['x', 119_999], { a: 1 });
     });
   });
 
@@ -285,6 +326,34 @@ describe('parseYamlText', () => {
     const started = Date.now();
     expect(() => parseYamlText(aliasGraphYaml(30))).toThrow(/expand to more than/);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe('assertBoundedExpansion: the characters of texts and names', () => {
+  const text = 'a description of more than 32 characters';
+  const failure = (limit: number) => ({
+    name: 'ParseError',
+    message: `The document repeats texts, or shared objects with texts, that expand to more than ${limit} characters when copied`,
+    context: { maxRepeatedCharacters: limit },
+  });
+
+  it.each<[string, unknown, number]>([
+    ['a text in three places', [text, text, { text }], 2 * text.length],
+    ['a name in two', [{ [text]: 1 }, { [text]: 2 }], text.length],
+    ['a name that is a text elsewhere', { [text]: text }, text.length],
+    ['a shared object, with its names and short texts', ((shared) => [shared, shared])({ ab: 'cde', f: [1, 'g'] }), 7],
+    ['a text of 10,000 characters', ['x'.repeat(10_000), 'x'.repeat(10_000)], 10_000],
+  ])('counts %s', (_label, value, repeated) => {
+    expect(() => assertBoundedExpansion(value, 100, repeated)).not.toThrow();
+    expect(() => assertBoundedExpansion(value, 100, repeated - 1)).toThrow(
+      expect.objectContaining(failure(repeated - 1)),
+    );
+  });
+
+  it('does not count texts that differ, or short ones', () => {
+    const long = 'x'.repeat(10_000);
+    const values = [text, `${text}.`, 'type', 'type', long, `${long}.`, `${long}y`, `y${long.slice(1)}`];
+    expect(() => assertBoundedExpansion(values, 100, 0)).not.toThrow();
   });
 });
 

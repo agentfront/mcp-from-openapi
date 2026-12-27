@@ -138,12 +138,12 @@ import {
   blockListIncludes,
   isBlockedHostname,
   normalizeSsrfOptions,
+  assertAccessOptions,
   safeFetch,
   safeFetchWithFinalUrl,
   DEFAULT_MAX_RESPONSE_BYTES,
 } from './ssrf';
 import {
-  asUrlPath,
   findRelativeReference,
   findSelfReferences,
   localReferenceReader,
@@ -380,10 +380,12 @@ const SHARED_CONVERSION_BUDGET_FACTOR = 4;
 /**
  * Apply the `secureDefaults` load preset: redirects off, external `$ref`
  * resolution disabled. Explicitly-set options always win over the preset.
+ * An option that says what may be read and has another type is a `LoadError`.
  */
 function applySecureDefaults(given: LoadOptions | null): LoadOptions {
   // `null`, from a caller without types, is no options
   const options = given ?? {};
+  assertAccessOptions(options);
   if (!options.secureDefaults) return options;
   return {
     ...options,
@@ -535,10 +537,21 @@ const SSRF_REASON_RULES: ReadonlyMap<unknown, RefRule> = new Map<unknown, RefRul
   ['too-large', 'too-large'],
 ]);
 
+/**
+ * Why a request failed, from the error it threw: the code of the system or of TLS when it has one, as its message can
+ * name the address that a name leads to, or the names in a certificate. Node.js's own mistakes of use have a message.
+ */
+function requestProblem(error: unknown): string {
+  const { code, message } = Object(error) as { code?: unknown; message?: unknown };
+  return typeof code === 'string' && !/^ERR_(?!TLS_|SSL_)/.test(code)
+    ? `the request failed (${messageText(code, 64)})`
+    : messageText(String(message), REF_TEXT_MAX_LENGTH);
+}
+
 /** Why fetching a reference failed, from the error the fetch threw. */
 function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
   // By name and fields: Node's own errors can come from another realm, where `instanceof Error` is false
-  const { name, message } = Object(error) as { name?: unknown; message?: unknown };
+  const { name } = Object(error) as { name?: unknown };
   if (error instanceof SsrfError) {
     // Every reason the guard gives for an allowed URL has a rule; the others cannot happen here
     const rule = SSRF_REASON_RULES.get(error.context?.['reason']);
@@ -548,7 +561,7 @@ function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
   if (name === 'AbortError') {
     return { rule: 'timeout', reason: `no answer within ${timeoutMs} ms (LoadOptions.timeout)` };
   }
-  return { rule: 'fetch-failed', reason: messageText(String(message), REF_TEXT_MAX_LENGTH) };
+  return { rule: 'fetch-failed', reason: requestProblem(error) };
 }
 
 /** Escapes of characters in a file path that `decodeURI` keeps */
@@ -570,11 +583,25 @@ async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer | und
 }
 
 /**
- * The local file a reference names, read only when it is a regular file of at most `DEFAULT_MAX_RESPONSE_BYTES`: a device never ends, and opening a pipe waits for a writer
- * (it is opened without waiting). A `file:` URL naming a host (a network share) is refused.
+ * What `read` makes of the local file `path`, which must be a regular file: a device never ends, and opening a pipe
+ * waits for a writer (it is opened without waiting).
  */
+async function withRegularFile<T>(path: string, read: (handle: FileHandle, size: number) => Promise<T>): Promise<T> {
+  const { promises, constants } = await import('node:fs');
+  // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
+  const handle = await promises.open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) throw new Error('it is not a regular file');
+    return await read(handle, stats.size);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The local file a reference names, of at most `DEFAULT_MAX_RESPONSE_BYTES`. A `file:` URL naming a host (a network share) is refused. */
 async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
-  const [{ promises, constants }, { fileURLToPath }] = await Promise.all([import('node:fs'), import('node:url')]);
+  const { fileURLToPath } = await import('node:url');
   try {
     let path: string;
     if (/^file:/i.test(reference)) {
@@ -585,20 +612,14 @@ async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
       const escaped = reference.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
       path = decodeURI(escaped.replace(RESERVED_PATH_ESCAPES, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16))));
     }
-    // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
-    const handle = await promises.open(path.replace(/[\\/]$/, ''), constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      const stats = await handle.stat();
-      if (!stats.isFile()) return { rule: 'file-error', reason: 'it is not a regular file' };
-      const tooLarge: RefRefusal = {
-        rule: 'too-large',
-        reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
-      };
-      if (stats.size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
+    const tooLarge: RefRefusal = {
+      rule: 'too-large',
+      reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
+    };
+    return await withRegularFile(path.replace(/[\\/]$/, ''), async (handle, size) => {
+      if (size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
       return (await readUpTo(handle, DEFAULT_MAX_RESPONSE_BYTES)) ?? tooLarge;
-    } finally {
-      await handle.close();
-    }
+    });
   } catch (error: unknown) {
     const { code, message } = Object(error) as { code?: unknown; message?: unknown };
     return {
@@ -627,10 +648,31 @@ const WORKING_DIRECTORY = '<working directory>/';
 /** The most stretches of user information an error hides one by one: a reference that holds more is shown as `***` */
 const MAX_HIDDEN_STRETCHES = 16;
 
-/** The working directory as a reference resolved against it holds it, written out and as a URL path writes it */
-function workingDirectoryForms(): string[] {
-  const directory = `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
-  return directory === '/' ? [] : [...new Set([directory, asUrlPath(directory)])];
+/** The working directory with `/` between and behind its folders */
+function workingDirectory(): string {
+  return `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
+}
+
+/**
+ * A pattern for `folder`, as an address or an error of the system holds it: what writes a path as a URL escapes some
+ * characters and leaves others, so each may be either. `folder` has `/` for a `\`, which is a separator or not.
+ */
+function folderPattern(folder: string): string {
+  const encoder = new TextEncoder();
+  return folder.replace(/[^A-Za-z0-9]/gu, (character) => {
+    if (character === '/') return '(?:[/\\\\]|%5C)';
+    const escapes = [...encoder.encode(character)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`);
+    return `(?:${character.replace(/[.*+?^${}()|[\]\\]/, '\\$&')}|${escapes.join('')})`;
+  });
+}
+
+/** `text` with the working directory shown by a name, unless it is the root, which tells nothing */
+function hideWorkingDirectory(text: string): string {
+  const directory = workingDirectory();
+  if (directory === '/') return text;
+  // The parser of URLs writes the letter of a drive small
+  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  return text.replace(new RegExp(folderPattern(directory), flags), () => WORKING_DIRECTORY);
 }
 
 /**
@@ -641,19 +683,10 @@ function hideFoldersAbove(text: string): string {
   const above = (folder: string): string => folder.slice(0, folder.lastIndexOf('/', folder.length - 2) + 1);
   let hidden = text;
   let label = WORKING_DIRECTORY;
-  for (
-    let folders = workingDirectoryForms().map(above);
-    folders.some((folder) => folder.length > 1);
-    folders = folders.map(above)
-  ) {
+  for (let folder = above(workingDirectory()); folder.length > 1; folder = above(folder)) {
     label += '../';
-    for (const folder of folders) {
-      const pattern = folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      hidden = hidden.replace(
-        new RegExp(`(^|[\\s"]|file://)${pattern}`, 'g'),
-        (_match, before: string) => before + label,
-      );
-    }
+    const pattern = new RegExp(`(^|[\\s"]|file://)${folderPattern(folder)}`, 'g');
+    hidden = hidden.replace(pattern, (_match, before: string) => before + label);
   }
   return hidden;
 }
@@ -663,8 +696,7 @@ function hideFoldersAbove(text: string): string {
  * `ExternalRefError` it shows no query, no user information and no working directory.
  */
 function scrubMessage(message: string): string {
-  const relative = workingDirectoryForms().reduce((text, form) => text.split(form).join(WORKING_DIRECTORY), message);
-  return hideFoldersAbove(relative).replace(/[^\s"]+/g, (word) =>
+  return hideFoldersAbove(hideWorkingDirectory(message)).replace(/[^\s"]+/g, (word) =>
     word.includes('/') ? redactUserInfo(withoutQuery(word)) : word,
   );
 }
@@ -687,17 +719,11 @@ class ExternalRefError extends Error {
     // User information may be a real credential: never quoted, also where resolving moved it into a path
     // (`https:u:p@h/x` read as the local file `<cwd>/u:p@h/x`); nor are queries or the working directory
     const secrets = userInfoOf(target.reference);
-    const hidden = [
-      ...secrets.map((secret): [string, string] => [secret, '***']),
-      ...workingDirectoryForms().map((form): [string, string] => [form, WORKING_DIRECTORY]),
-    ];
-    const scrub = (text: string): string =>
-      secrets.length > MAX_HIDDEN_STRETCHES
-        ? '***'
-        : hidden.reduce(
-            (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
-            redactUserInfo(withoutQuery(text)),
-          );
+    const scrub = (text: string): string => {
+      if (secrets.length > MAX_HIDDEN_STRETCHES) return '***';
+      const shown = redactUserInfo(withoutQuery(text));
+      return hideWorkingDirectory(secrets.reduce((scrubbed, secret) => scrubbed.split(secret).join('***'), shown));
+    };
     const base = target.baseUrl === undefined ? undefined : hideFoldersAbove(scrub(target.baseUrl));
     // What an absolute reference resolves to is what the document says, and stays: another text would confirm a guess
     const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference);
@@ -1614,6 +1640,10 @@ export class OpenAPIToolGenerator {
         timeoutMs: options.timeout ?? 30000,
         followRedirects: options.followRedirects ?? true,
         ssrf: normalizeSsrfOptions(options.refResolution),
+      }).catch((error: unknown) => {
+        if (error instanceof LoadError) throw error;
+        const context = { url: shownUrl(url), originalError: error };
+        throw new LoadError(`Failed to load OpenAPI spec from URL: ${requestProblem(error)}`, context);
       });
 
       if (!response.ok) {
@@ -1658,12 +1688,13 @@ export class OpenAPIToolGenerator {
   static async fromFile(filePath: string, options: LoadOptions = {}): Promise<OpenAPIToolGenerator> {
     try {
       // A bad option fails before anything is read
-      if (options?.documentUri !== undefined) parseDocumentUri(options.documentUri);
+      const { documentUri } = applySecureDefaults(options);
+      if (documentUri !== undefined) parseDocumentUri(documentUri);
       // Lazy-load Node builtins so the module is importable off-Node (Workers).
-      const [path, fs, url] = await Promise.all([import('path'), import('fs/promises'), import('url')]);
+      const [path, url] = await Promise.all([import('path'), import('url')]);
       /* c8 ignore next -- both branches tested but V8 source-map misaligns ternary */
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(process.cwd(), filePath);
-      const content = await fs.readFile(absolutePath, 'utf-8');
+      const content = await withRegularFile(absolutePath, (handle) => handle.readFile('utf-8'));
       const ext = path.extname(filePath).toLowerCase();
 
       let document: OpenAPIDocument;
@@ -2322,7 +2353,7 @@ export class OpenAPIToolGenerator {
     });
     try {
       const documents = new ReferencedDocuments(this.documentReader(reads), (document) => examples.takeOut(document, true));
-      await documents.load(copy, entryAddress(await this.entryRoot()));
+      await documents.load(copy, entryAddress(await this.entryRoot()), this.documentBase?.isRemote);
       const references = new MergedReferences(documents, namedReferences(copy, targets));
       const document = documentOf(references.replaceIn(copy)) as OpenAPIDocument;
       examples.putBack(document);

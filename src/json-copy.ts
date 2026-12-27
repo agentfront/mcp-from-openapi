@@ -86,6 +86,19 @@ export const MAX_VALUE_DEPTH = 1000;
 /** Values a document may repeat through shared objects or YAML aliases, beyond the ones it holds */
 export const MAX_REPEATED_VALUES = 500_000;
 
+/**
+ * Characters of texts and names a document may repeat, beyond the ones it holds. A text that is in several places looks
+ * the same as several equal texts, which real API descriptions have too: up to a quarter of their JSON. So this allows
+ * for one of 200 MB.
+ */
+export const MAX_REPEATED_TEXT = 50_000_000;
+
+/** A text up to this length takes little more than what it takes to name it again, so it is not looked for */
+const SHORT_TEXT = 32;
+
+/** The length from which V8 hashes a text by its length alone, so that telling many apart takes time for all of them */
+const LONG_TEXT = 10_000;
+
 /** The JSON values in `roots` and the characters of their texts and names, counted without recursion */
 export function measure(roots: unknown[]): { nodes: number; text: number } {
   let nodes = 0;
@@ -118,44 +131,86 @@ export function copySize(value: unknown): number {
   return nodes + text / 100;
 }
 
-interface ExpansionFrame {
+/** What tells a text from others: a long one is known by its length, its ends and its middle */
+const markOf = (text: string): string => {
+  if (text.length < LONG_TEXT) return text;
+  const middle = text.length >> 1;
+  return `${text.length} ${text.slice(0, 100)}${text.slice(middle, middle + 100)}${text.slice(-100)}`;
+};
+
+/** How much a copy of a value writes */
+interface Expansion {
+  values: number;
+  /** The characters of its texts and names */
+  text: number;
+}
+
+interface ExpansionFrame extends Expansion {
   node: object;
   children: unknown[];
   next: number;
-  size: number;
 }
 
-/** Refuse a value whose shared objects a JSON copy would repeat to more than `limit` values; cycles are left to the copy */
-export function assertBoundedExpansion(root: unknown, limit = MAX_REPEATED_VALUES): void {
+/**
+ * Refuse a value of which a JSON copy would repeat more than `maxValues` values through shared objects, or more than
+ * `maxText` characters through those and equal texts; cycles are left to the copy
+ */
+export function assertBoundedExpansion(
+  root: unknown,
+  maxValues = MAX_REPEATED_VALUES,
+  maxText = MAX_REPEATED_TEXT,
+): void {
   if (root === null || typeof root !== 'object') return;
-  const sizes = new Map<object, number>();
+  const sizes = new Map<object, Expansion>();
+  const texts = new Set<string>();
   const onPath = new Set<object>([root]);
+  const repeated: Expansion = { values: 0, text: 0 };
+  const repeat = (values: number, text: number): void => {
+    repeated.values += values;
+    repeated.text += text;
+    if (repeated.values > maxValues) {
+      throw new ParseError(
+        `The document repeats shared values (YAML aliases or shared objects) that expand to more than ${maxValues} values when copied`,
+        { maxRepeatedValues: maxValues },
+      );
+    }
+    if (repeated.text > maxText) {
+      throw new ParseError(
+        `The document repeats texts, or shared objects with texts, that expand to more than ${maxText} characters when copied`,
+        { maxRepeatedCharacters: maxText },
+      );
+    }
+  };
+  const write = (frame: ExpansionFrame, text: string): void => {
+    frame.text += text.length;
+    if (text.length <= SHORT_TEXT) return;
+    const mark = markOf(text);
+    if (texts.has(mark)) repeat(0, text.length);
+    else texts.add(mark);
+  };
   const frameOf = (node: object): ExpansionFrame => {
     const children = Object.values(node);
     // An array hole, which a copy writes as `null`, is one value too: counted, never walked
     const holes = Array.isArray(node) ? node.length - children.length : 0;
-    return { node, children, next: 0, size: 1 + holes };
+    const frame = { node, children, next: 0, values: 1 + holes, text: 0 };
+    if (!Array.isArray(node)) for (const name of Object.keys(node)) write(frame, name);
+    return frame;
   };
   const frames: ExpansionFrame[] = [frameOf(root)];
-  let repeated = 0;
   while (frames.length > 0) {
     const frame = frames[frames.length - 1];
     if (frame.next < frame.children.length) {
       const child = frame.children[frame.next++];
       if (child === null || typeof child !== 'object') {
-        frame.size++;
+        frame.values++;
+        if (typeof child === 'string') write(frame, child);
         continue;
       }
-      const knownSize = sizes.get(child);
-      if (knownSize !== undefined) {
-        repeated += knownSize;
-        frame.size += knownSize;
-        if (repeated > limit) {
-          throw new ParseError(
-            `The document repeats shared values (YAML aliases or shared objects) that expand to more than ${limit} values when copied`,
-            { maxRepeatedValues: limit },
-          );
-        }
+      const known = sizes.get(child);
+      if (known !== undefined) {
+        frame.values += known.values;
+        frame.text += known.text;
+        repeat(known.values, known.text);
       } else if (!onPath.has(child)) {
         onPath.add(child);
         frames.push(frameOf(child));
@@ -164,8 +219,13 @@ export function assertBoundedExpansion(root: unknown, limit = MAX_REPEATED_VALUE
     }
     frames.pop();
     onPath.delete(frame.node);
-    sizes.set(frame.node, frame.size);
-    if (frames.length > 0) frames[frames.length - 1].size += frame.size;
+    const { values, text } = frame;
+    sizes.set(frame.node, { values, text });
+    if (frames.length > 0) {
+      const parent = frames[frames.length - 1];
+      parent.values += values;
+      parent.text += text;
+    }
   }
 }
 

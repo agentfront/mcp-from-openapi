@@ -410,6 +410,14 @@ paths:
       });
     });
 
+    it('should read only a regular file', async () => {
+      await expect(OpenAPIToolGenerator.fromFile(os.tmpdir())).rejects.toMatchObject({
+        name: 'LoadError',
+        message: 'Failed to load OpenAPI spec from file: it is not a regular file',
+        context: { filePath: os.tmpdir() },
+      });
+    });
+
     it('should load from relative file path', async () => {
       const fileName = `test-spec-relative-${Date.now()}.json`;
       const absolutePath = path.join(process.cwd(), fileName);

@@ -1,6 +1,14 @@
 import type { JSONSchema } from 'zod/v4/core';
-import { SchemaError } from './errors';
-import { chargeBudget, chargeText, copyJsonValue, mapSlots, type TextBudget } from './json-copy';
+import { SchemaError, type ParseError } from './errors';
+import {
+  MAX_REPEATED_VALUES,
+  assertBoundedExpansion,
+  chargeBudget,
+  chargeText,
+  copyJsonValue,
+  mapSlots,
+  type TextBudget,
+} from './json-copy';
 import { jsonLength } from './json-length';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
@@ -180,8 +188,8 @@ const TEXT_PER_NODE = 400;
 /** The text a schema may hold whatever its node budget: a small one says how many values it has, not how long they are */
 const MIN_SCHEMA_TEXT = DEFAULT_MAX_SCHEMA_NODES * TEXT_PER_NODE;
 
-/** The characters a schema may have as JSON for `SchemaBuilder.clone` to write it, which takes about half a second */
-const MAX_CLONE_LENGTH = 50_000_000;
+/** The characters that shared texts and schemas may repeat in one `SchemaBuilder.clone`, which takes about half a second */
+const MAX_CLONE_TEXT = 50_000_000;
 
 /** The node budget of a function called on its own, without `maxNodes`: about a second of work */
 const DEFAULT_MAX_NODES = 1_000_000;
@@ -352,24 +360,20 @@ export class SchemaBuilder {
   }
 
   /**
-   * Deep clone a schema, as JSON. A `SchemaError` for one that has more than
-   * 50 million characters as JSON, where each part counts as often as it is
-   * there, that contains itself, or that is nested too deeply for JSON
+   * Deep clone a schema, as JSON
+   *
+   * @throws SchemaError when the parts it shares would be repeated to more than 500,000 values or 50,000,000
+   * characters, when it contains itself, or when it is nested too deeply for JSON
    */
   static clone(schema: JsonSchema): JsonSchema {
     return withinCallStack('The schema is nested too deeply to copy', () => {
-      let length: number;
       try {
-        length = jsonLength(schema, (text) => text.length + 2);
+        assertBoundedExpansion(schema, MAX_REPEATED_VALUES, MAX_CLONE_TEXT);
+        // Read for a schema that contains itself: `JSON.stringify` names the parts of one in its error
+        jsonLength(schema, (text) => text.length);
       } catch (error: unknown) {
-        throw new SchemaError(`The schema cannot be copied: ${(error as Error).message}.`);
-      }
-      if (length > MAX_CLONE_LENGTH) {
-        throw new SchemaError(
-          `The schema cannot be copied: it has more than ${MAX_CLONE_LENGTH} characters as JSON, as the schemas that ` +
-            `several others share are written for each of them.`,
-          { maxLength: MAX_CLONE_LENGTH },
-        );
+        const { message, context } = error as ParseError;
+        throw new SchemaError(`The schema cannot be copied: ${message.replace('The document', 'it')}.`, context);
       }
       return JSON.parse(JSON.stringify(schema));
     });

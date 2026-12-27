@@ -173,13 +173,13 @@ SchemaBuilder.withLength(schema, undefined, 100); // max only
 
 ### clone
 
-Deep clones a schema (JSON serialize/deserialize):
+Deep clones a schema (JSON serialize/deserialize). `removeRefs`, `flatten` and `simplify` clone first:
 
 ```typescript
 const copy = SchemaBuilder.clone(schema);
 ```
 
-A schema that several others hold is written for each of them, as JSON has no way to share it, so a schema of a dereferenced document can be far larger as JSON than in memory. One of more than 50 million characters is refused with a `SchemaError`, and so is one that contains itself or is nested too deeply for JSON. `removeRefs`, `flatten` and `simplify` work on such a copy.
+A schema that several others hold is written for each of them, as JSON has no way to share it, so a schema of a dereferenced document can be far larger as JSON than in memory. A schema whose clone would repeat more than 500,000 values or 50,000,000 characters is refused with a `SchemaError`, and so is one that contains itself or is nested too deeply for JSON.
 
 ### removeRefs
 

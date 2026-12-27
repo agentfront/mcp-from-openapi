@@ -49,6 +49,8 @@ Controls how external `$ref` pointers are resolved during dereferencing. See [SS
 | `maxDocuments`     | `number`   | `10000`             | Most referenced documents one load reads (rule `too-many-documents`) |
 | `maxTotalBytes`    | `number`   | `104857600`         | Most bytes all referenced documents may hold together (rule `too-large`) |
 
+The lists must be arrays of strings and `allowInternalIPs` a boolean, as must `followRedirects` and `secureDefaults`: a value of another type is a `LoadError` that names the option (`null` and `undefined` are the default).
+
 Host entries match case-insensitively and ignore trailing root dots and IPv6 brackets: `['internal.corp']` also blocks `internal.corp.` and `INTERNAL.CORP`.
 
 A `$ref` that no resolver may read fails with a `ParseError` that names the reference, its base, the rule that refused it and the option that would allow it, and carries them in `error.context`: see [When a Reference Cannot Be Read](./ssrf-prevention.md#when-a-reference-cannot-be-read).

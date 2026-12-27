@@ -20,6 +20,7 @@ import {
   type ResolvedSsrfOptions,
   type ResolvedAddress,
   type NodeHttpModules,
+  type SafeFetchOptions,
 } from '../ssrf';
 import { SsrfError } from '../errors';
 
@@ -150,6 +151,44 @@ describe('ssrf: isBlockedAddress (IP literal ranges)', () => {
     expect(isBlockedAddress('example.com')).toBe(false);
     expect(isBlockedAddress('127.0.0.1.nip.io')).toBe(false); // string is not an IP literal
     expect(isBlockedAddress('256.1.1.1')).toBe(false); // octet out of range -> not a valid IPv4 literal
+  });
+});
+
+describe('ssrf: an IPv4 address in a Teredo or ISATAP address', () => {
+  it.each([
+    ['2001:0:4136:e378:8000:63bf:80ff:fffe', true], // Teredo: the address of the client, inverted
+    ['2001:0:a00:1:8000:63bf:f7f7:f7f7', true], // that of its server
+    ['2001:0:808:808:8000:63bf:f7f7:f7f7', false],
+    ['2001:1::80ff:fffe', false], // no Teredo address
+    ['2606:4700::5efe:10.0.0.1', true], // ISATAP
+    ['2606:4700::200:5efe:10.0.0.1', true],
+    ['2606:4700::5efe:8.8.8.8', false],
+    ['2606:4700::1:5efe:10.0.0.1', false], // no ISATAP address
+  ])('%s is internal: %p', (address, isInternal) => {
+    expect(isBlockedAddress(address)).toBe(isInternal);
+  });
+
+  it('is the one a block list names', () => {
+    expect(blockListIncludes(['8.8.8.8'], '[2001:0:101:101:0:0:f7f7:f7f7]')).toBe(true);
+    expect(blockListIncludes(['8.8.8.8'], '[2606:4700::5efe:808:808]')).toBe(true);
+    expect(blockListIncludes(['1.1.1.1'], '[2001:0:101:101:0:0:f7f7:f7f7]')).toBe(false);
+  });
+});
+
+describe('ssrf: options of another type', () => {
+  it.each([
+    [{ allowedHosts: new Set(['a.example']) }, 'ssrf.allowedHosts must be a list of strings, found an object'],
+    [{ blockedHosts: 'a.example' }, 'ssrf.blockedHosts must be a list of strings, found "a.example"'],
+    [{ allowedHosts: ['a.example', 5] }, 'ssrf.allowedHosts must be a list of strings, found an array'],
+    [{ allowInternalIPs: 'false' }, 'ssrf.allowInternalIPs must be a boolean, found "false"'],
+  ])('%j is refused', async (option, message) => {
+    const ssrf = { ...OPEN, ...option } as unknown as ResolvedSsrfOptions;
+    await expect(assertUrlSafe('https://93.184.216.34/', ssrf)).rejects.toMatchObject({ name: 'LoadError', message });
+  });
+
+  it('is not one that is absent', async () => {
+    const ssrf = { ...OPEN, allowInternalIPs: null } as unknown as ResolvedSsrfOptions;
+    await expect(assertUrlSafe('https://93.184.216.34/', ssrf)).resolves.toEqual([]);
   });
 });
 
@@ -567,6 +606,47 @@ describe('ssrf: safeFetch (fetch-transport path via injected fetchImpl)', () => 
     );
   });
 
+  describe('the body of the response', () => {
+    const get = (response: unknown, options: Partial<SafeFetchOptions> = {}) => {
+      const fetchImpl = (async () => response) as unknown as typeof fetch;
+      return safeFetch('https://93.184.216.34/openapi.json', { ssrf: OPEN, fetchImpl, ...options });
+    };
+
+    it('is read up to maxResponseBytes', async () => {
+      const response = new Response('{"ok":true}', { status: 404, statusText: 'None', headers: { 'x-a': 'b' } });
+      Object.defineProperty(response, 'url', { value: 'https://93.184.216.34/openapi.json' });
+      const read = await get(response, { maxResponseBytes: 11 });
+      expect([read.status, read.statusText, read.ok, read.headers.get('x-a')]).toEqual([404, 'None', false, 'b']);
+      expect(read.url).toBe('https://93.184.216.34/openapi.json');
+      expect(await read.text()).toBe('{"ok":true}');
+      const large = new Response('{"ok":true}');
+      await expect(get(large, { maxResponseBytes: 10 })).rejects.toMatchObject({
+        name: 'SsrfError',
+        message: 'Response body exceeds 10 bytes',
+        context: { reason: 'too-large', url: 'https://93.184.216.34/openapi.json' },
+      });
+    });
+
+    it('has the time of the request, and is given up on after it', async () => {
+      const cancel = jest.fn(async () => {
+        throw new Error('cannot stop');
+      });
+      const pull = () => new Promise<void>(() => undefined);
+      const body = new ReadableStream<Uint8Array>({ pull, cancel });
+      await expect(get(new Response(body), { timeoutMs: 20 })).rejects.toMatchObject({ name: 'AbortError' });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      const neverAnswers = (() => new Promise(() => undefined)) as typeof fetch;
+      await expect(get(null, { timeoutMs: 20, fetchImpl: neverAnswers })).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('stays as it is if there is none, or it is no web stream', async () => {
+      const empty = new Response(null, { status: 204 });
+      expect(await get(empty)).toBe(empty);
+      const other = { status: 200, body: { pipe: () => undefined } };
+      expect(await get(other)).toBe(other);
+    });
+  });
+
   it('follows redirects and re-validates each hop', async () => {
     const fetchImpl = jest
       .fn()
@@ -837,6 +917,23 @@ describe('ssrf: nodePinnedTransport (real server, connection pinning)', () => {
     await expect(
       transport(`http://127.0.0.1:${serverPort}/big`, { signal: freshSignal(), pinned: [], maxBytes: 100 }),
     ).rejects.toThrow(SsrfError);
+  });
+
+  it('gives a body the server sends in many pieces, up to maxBytes', async () => {
+    const pieces = Array.from({ length: 300 }, (_, index) => `${index},`);
+    const body = pieces.join('');
+    serverHandler = (_req, res) => {
+      res.writeHead(200);
+      for (const piece of pieces) res.write(piece);
+      res.end();
+    };
+    const get = async (maxBytes: number) => {
+      const url = `http://127.0.0.1:${serverPort}/pieces`;
+      const response = await transport(url, { signal: freshSignal(), pinned: [], maxBytes });
+      return response.text();
+    };
+    expect(await get(body.length)).toBe(body);
+    await expect(get(body.length - 1)).rejects.toThrow(`Response body exceeds ${body.length - 1} bytes`);
   });
 
   it('never reuses a pooled keep-alive socket that was connected to another address', async () => {

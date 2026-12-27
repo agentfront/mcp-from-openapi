@@ -4,7 +4,9 @@
  * Every `$ref` to another document is read, also one in a document that was
  * read for another, before any is replaced. A `$ref` is relative to the
  * document it stands in, or to the nearest `$id` above it in a document that
- * uses those (`scopesIds`).
+ * uses those (`scopesIds`). What an `$id` names has that name for the
+ * references of its own document only: the address of another document always
+ * leads to that document, whatever order they are read in.
  *
  * How a document is fetched, and whether it may be, is up to the caller.
  *
@@ -16,7 +18,7 @@ import { MAX_HOST_NAME, fragmentPointerTokens, namesLongHost, scopesIds } from '
 import { MAX_REPEATED_VALUES } from './json-copy';
 import { at, rootPlace, type Place } from './places';
 import { ReferenceLimitError } from './reference-limits';
-import { parseYamlText } from './yaml-document';
+import { parseYamlText, type YamlTotals } from './yaml-document';
 
 /** What a document is read for */
 export interface DocumentRequest {
@@ -41,12 +43,21 @@ export class InvalidDocumentError extends Error {}
 /** A `$ref` that leads to nothing */
 export class MissingTargetError extends Error {}
 
-/** A document, or a schema that an `$id` names */
-interface Resource {
+/** A document that a reference leads to, or stands in */
+interface ReadDocument {
+  readonly address: string;
+  /** Whether it came over the network: its references to local files are refused */
+  readonly isRemote: boolean;
   /** `undefined` while it is not read */
   value?: unknown;
-  /** The address of the document */
-  readonly source: string;
+  /** Its schemas with an `$id`, by the address that gives them */
+  readonly schemas: Map<string, Container>;
+}
+
+/** What the references in a part of a document are relative to */
+interface Scope {
+  readonly base: string;
+  readonly document: ReadDocument;
 }
 
 /** Where a reference leads: the keys `tokens`, from `value` */
@@ -55,7 +66,7 @@ export interface Route {
   readonly tokens: readonly string[];
   /** The fragment they were read from, for a message */
   readonly fragment: string;
-  /** Where that is, with the address of the document */
+  /** Where that is: its address, behind that of the document and a space when an `$id` in the document names it */
   readonly address: string;
 }
 
@@ -108,11 +119,17 @@ export function resolveAddress(base: string, reference: string): string {
   return resolved.pathname + resolved.search + resolved.hash + spaces;
 }
 
+/** A local path as an address, with every character escaped that is no part of a path there */
+const addressOfPath = (path: string): string => {
+  const slashed = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  return encodeURI(slashed).replace(/\?/g, '%3F').replace(/#/g, '%23');
+};
+
 /** The address of the document that is dereferenced: a URL, or the local path `root`, or the working directory */
 export function entryAddress(root = ''): string {
   if (/^\w{2,}:\/\//.test(root)) return resolveAddress('', root);
-  const path = encodeURI(withSlashes(root)).replace(/\?/g, '%3F').replace(/#/g, '%23');
-  return resolveAddress(`${process.cwd().replace(/[\\/]$/, '')}/`, path);
+  const directory = addressOfPath(process.cwd()).replace(/\/$/, '');
+  return resolveAddress(`${directory}/`, addressOfPath(root));
 }
 
 const isRemote = (address: string): boolean => /^https?:\/\//i.test(address);
@@ -148,14 +165,12 @@ function hasLegacyIds(node: Container, above: boolean): boolean {
 }
 
 export class ReferencedDocuments {
-  private readonly documents = new Map<string, Resource>();
-  /** The schemas with an `$id`, by the address that gives them */
-  private readonly schemas = new Map<string, Resource>();
-  /** What each `$ref` object is relative to */
-  private readonly bases = new Map<object, string>();
+  private readonly documents = new Map<string, ReadDocument>();
+  /** The scope of each `$ref` object */
+  private readonly scopes = new Map<object, Scope>();
   /** The documents that are asked for, in the order of the references to them */
-  private readonly requests: { readonly address: string; readonly content: Promise<string | Uint8Array> }[] = [];
-  private readonly merged = { values: 0 };
+  private readonly requests: { readonly document: ReadDocument; readonly content: Promise<string | Uint8Array> }[] = [];
+  private readonly yaml: YamlTotals = { values: 0, tokens: 0 };
   private resolved = 0;
   private characters = 0;
 
@@ -168,17 +183,19 @@ export class ReferencedDocuments {
     private readonly visit: (document: unknown) => void,
   ) {}
 
-  /** Reads every document that `root`, which is at `address`, needs. The first of them that fails counts. */
-  async load(root: object, address: string): Promise<void> {
-    const entry: Resource = { value: root, source: address };
-    this.documents.set(withoutFragment(address), entry);
+  /**
+   * Reads every document that `root`, which is at `address`, needs. The first of them that fails counts. `isFromNetwork`
+   * says of a `root` whose own address cannot be used that it came over the network.
+   */
+  async load(root: object, address: string, isFromNetwork = false): Promise<void> {
+    const entry = this.add(address, isFromNetwork || isRemote(address));
+    entry.value = root;
     this.crawl(entry, true);
     // The list grows while it is read
-    for (const { address: source, content } of this.requests) {
+    for (const { document, content } of this.requests) {
       const text = await content;
       this.characters += text.length;
-      const document = this.documents.get(source) as Resource;
-      document.value = this.parse(text, source);
+      document.value = this.parse(text, document.address);
       this.visit(document.value);
       this.crawl(document, false);
     }
@@ -193,21 +210,30 @@ export class ReferencedDocuments {
 
   /** The way that the `$ref` object `reference` says */
   routeOf(reference: Container): Route {
-    const address = this.resolve(this.bases.get(reference) as string, reference['$ref'] as string);
+    const { base, document } = this.scopes.get(reference) as Scope;
+    const address = this.resolve(base, reference['$ref'] as string);
     const source = withoutFragment(address);
-    const resource = (this.documents.get(source) ?? this.schemas.get(source)) as Resource;
+    const schema = document.schemas.get(source);
+    const value = schema ?? (this.documents.get(source) as ReadDocument).value;
     const fragment = address.slice(source.length + 1);
     const tokens = fragmentPointerTokens(fragment);
     if (tokens === undefined) {
       throw new MissingTargetError(`Invalid $ref pointer "${decoded(fragment)}". Pointers must begin with "#/"`);
     }
-    return { value: resource.value, tokens, fragment: decoded(fragment), address };
+    const place = schema === undefined ? address : `${document.address} ${address}`;
+    return { value, tokens, fragment: decoded(fragment), address: place };
   }
 
   /** Has the `$ref` of `copy`, if it holds one, lead where that of `original` does */
   copied(copy: object, original: object): void {
-    const base = this.bases.get(original);
-    if (base !== undefined) this.bases.set(copy, base);
+    const scope = this.scopes.get(original);
+    if (scope !== undefined) this.scopes.set(copy, scope);
+  }
+
+  private add(address: string, isFromNetwork: boolean): ReadDocument {
+    const document: ReadDocument = { address, isRemote: isFromNetwork, schemas: new Map() };
+    this.documents.set(address, document);
+    return document;
   }
 
   private resolve(base: string, reference: string): string {
@@ -228,60 +254,62 @@ export class ReferencedDocuments {
   }
 
   /** Finds the references and the names in a document, and asks for the documents that are not read yet */
-  private crawl({ value: document, source }: Resource, isInEntry: boolean): void {
-    if (!isContainer(document)) return;
-    const hasIds = scopesIds(document);
+  private crawl(document: ReadDocument, isInEntry: boolean): void {
+    if (!isContainer(document.value)) return;
+    const hasIds = scopesIds(document.value);
     const others: { place: Place; base: string }[] = [];
     const seen = new Set<unknown>();
-    const root = { place: rootPlace(document), base: source, legacy: false };
+    const scope: Scope = { base: document.address, document };
+    const root = { place: rootPlace(document.value), scope, legacy: false };
     const visits = [root];
     for (let next = visits.pop(); next !== undefined; next = visits.pop()) {
       const { place } = next;
       const node = place.value;
       if (!isContainer(node) || seen.has(node)) continue;
       seen.add(node);
-      let { base, legacy } = next;
+      let { scope, legacy } = next;
       if (hasIds) {
         legacy = hasLegacyIds(node, legacy);
         const id = legacy ? node['id'] : node['$id'];
-        if (typeof id === 'string' && id !== '') base = this.name(node, this.resolve(base, id), source);
+        if (typeof id === 'string' && id !== '') {
+          scope = { base: this.resolve(scope.base, id), document };
+          this.name(node, scope);
+        }
       }
       if (typeof node['$ref'] === 'string') {
-        this.bases.set(node, base);
-        if (this.isFollowed(node) && !node['$ref'].startsWith('#')) others.push({ place, base });
+        this.scopes.set(node, scope);
+        if (this.isFollowed(node) && !node['$ref'].startsWith('#')) others.push({ place, base: scope.base });
       }
       const keys = Object.keys(node);
       for (let index = keys.length - 1; index >= 0; index--) {
-        visits.push({ place: at(place, keys[index]), base, legacy });
+        visits.push({ place: at(place, keys[index]), scope, legacy });
       }
     }
-    for (const { place, base } of others) this.request(place, base, source, isInEntry);
+    for (const { place, base } of others) this.request(place, base, document, isInEntry);
   }
 
-  /** Remembers the first schema that has `address`, unless a document is there */
-  private name(schema: Container, address: string, source: string): string {
-    const name = withoutFragment(address);
-    if (!this.documents.has(name) && !this.schemas.has(name)) this.schemas.set(name, { value: schema, source });
-    return address;
+  /** Remembers the first schema of a document that has the address of its scope, unless that is the document itself */
+  private name(schema: Container, { base, document }: Scope): void {
+    const name = withoutFragment(base);
+    if (name !== document.address && !document.schemas.has(name)) document.schemas.set(name, schema);
   }
 
-  /** Asks for the document that the `$ref` object at `place` leads to, once */
-  private request(place: Place, base: string, source: string, isInEntry: boolean): void {
+  /** Asks for the document that the `$ref` object at `place` in `document` leads to, once */
+  private request(place: Place, base: string, document: ReadDocument, isInEntry: boolean): void {
     const ref = (place.value as Container)['$ref'] as string;
     // All of it, as a space at the end of the name is read otherwise than one before a `#`
     const address = withoutFragment(this.resolve(base, ref));
-    const named = this.schemas.get(address);
-    if (this.documents.has(address)) return;
-    if (isRemote(source) && isLocal(address) && (named === undefined || isLocal(named.source))) {
-      throw new Error(`Cannot resolve local file "${address}" from remote schema "${source}"`);
+    if (document.schemas.has(address)) return;
+    if (document.isRemote && isLocal(address)) {
+      const from = isRemote(document.address) ? `remote schema "${document.address}"` : 'a remote schema';
+      throw new Error(`Cannot resolve local file "${address}" from ${from}`);
     }
-    if (named !== undefined) return;
+    if (this.documents.has(address)) return;
     const baseUrl = withoutFragment(base);
     const reference = withoutFragment(ref);
     const request = { url: address, reference, baseUrl, isInEntry, keys: () => keysTo(place) };
     const content = (this.read as DocumentReader)(request);
-    this.documents.set(address, { source: address });
-    this.requests.push({ address, content });
+    this.requests.push({ document: this.add(address, isRemote(address)), content });
   }
 
   /** What a file holds: a document, or its text or bytes when its name says that it is none */
@@ -301,8 +329,8 @@ export class ReferencedDocuments {
       }
     }
     try {
-      const document = parseYamlText(text, this.merged, { schema: 'core', resolveKnownTags: true });
-      if (this.merged.values > MAX_REPEATED_VALUES) {
+      const document = parseYamlText(text, this.yaml, { schema: 'core', resolveKnownTags: true });
+      if (this.yaml.values > MAX_REPEATED_VALUES) {
         const reason = `the merge keys of the YAML documents repeat more than ${MAX_REPEATED_VALUES} values`;
         throw new ReferenceLimitError(reason, false);
       }

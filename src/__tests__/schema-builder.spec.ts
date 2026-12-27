@@ -93,6 +93,23 @@ describe('SchemaBuilder', () => {
       expect(cloned).not.toBe(schema);
       expect(cloned.properties).not.toBe(schema.properties);
     });
+
+    it('takes a schema that shares its parts, up to a limit', () => {
+      const doubled = (levels: number) => {
+        let schema: any = { type: 'string' };
+        for (let level = 0; level < levels; level++) schema = { anyOf: [schema, schema] };
+        return schema;
+      };
+      expect(SchemaBuilder.clone(doubled(5))).toEqual(doubled(5));
+      expect(() => SchemaBuilder.clone(doubled(40))).toThrow(
+        expect.objectContaining({
+          name: 'SchemaError',
+          message:
+            'The schema cannot be copied: it repeats shared values (YAML aliases or shared objects) that expand to more than 500000 values when copied.',
+          context: { maxRepeatedValues: 500_000 },
+        }),
+      );
+    });
   });
 
   describe('removeRefs', () => {
@@ -837,7 +854,7 @@ describe('SchemaBuilder copies of shared, circular and deeply nested schemas', (
     expect(result.properties.a).not.toBe(result.properties.b);
   });
 
-  it('refuses to clone a schema that contains itself, is nested too deeply, or is too long as JSON', () => {
+  it('refuses to clone a schema that contains itself, is nested too deeply, or repeats too much text', () => {
     const node: any = { type: 'object', properties: {} };
     node.properties.self = node;
     expect(() => SchemaBuilder.clone(node)).toThrow(
@@ -847,7 +864,9 @@ describe('SchemaBuilder copies of shared, circular and deeply nested schemas', (
       new SchemaError('The schema is nested too deeply to copy (maximum call stack size exceeded).'),
     );
     const long = { description: 'x'.repeat(20_000_000) };
-    expect(() => SchemaBuilder.simplify({ anyOf: [long, long, long] } as any)).toThrow(/more than 50000000 characters as JSON/);
+    expect(() => SchemaBuilder.simplify({ anyOf: [long, long, long, long] } as any)).toThrow(
+      /^The schema cannot be copied: it repeats texts, .* more than 50000000 characters when copied\.$/,
+    );
   });
 
   it('passes on an error that is not about the nesting', () => {

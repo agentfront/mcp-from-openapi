@@ -7,6 +7,7 @@ import {
   resolveAddress,
   type DocumentRequest,
 } from '../referenced-documents';
+import { onWindows } from './helpers/on-windows';
 
 type Values = Record<string, unknown>;
 
@@ -66,10 +67,20 @@ describe('entryAddress', () => {
     ['/work', '/srv/50%.json', '/srv/50%25.json'],
     ['/work', 'https://a.example/b.json?c=d', 'https://a.example/b.json?c=d'],
     ['/', undefined, '/'],
+    // Neither has the working directory
+    ['/what? #1', undefined, '/what%3F%20%231/'],
+    ['/50%41', 'api.json', '/50%2541/api.json'],
+    ['/a\\b', '/srv/c\\d.json', '/srv/c%5Cd.json'],
   ])('in the working directory %p, of %p is %p', (directory, root, address) => {
     jest.spyOn(process, 'cwd').mockReturnValue(directory);
     expect(entryAddress(root)).toBe(address);
   });
+
+  it('reads the separators of Windows there', () =>
+    onWindows('C:\\api\\#1', () => {
+      expect(entryAddress()).toBe('c:/api/%231/');
+      expect(entryAddress('C:\\srv\\api.json')).toBe('c:/srv/api.json');
+    }));
 });
 
 describe('ReferencedDocuments', () => {
@@ -100,6 +111,11 @@ describe('ReferencedDocuments', () => {
     const address = 'https://a.example/openapi.json';
     await expect(load({ $ref: 'file:///etc/passwd' }, {}, address)).rejects.toThrow(
       `Cannot resolve local file "file:///etc/passwd" from remote schema "${address}"`,
+    );
+    // Also one whose address is not used
+    const unnamed = new ReferencedDocuments(async () => '1', () => undefined);
+    await expect(unnamed.load({ $ref: 'file:///etc/passwd' }, '/api/', true)).rejects.toThrow(
+      'Cannot resolve local file "file:///etc/passwd" from a remote schema',
     );
     const named = { openapi: '3.1.0', a: { $ref: 'file:///named.json' }, b: { $id: 'file:///named.json' } };
     const { urls } = await load(named, {}, address);
@@ -208,6 +224,23 @@ describe('ReferencedDocuments', () => {
       const { documents } = await load(root);
       expect(documents.routeOf(root.a).value).toBe(first);
       expect(documents.routeOf(root.b).value).toBe(root);
+    });
+
+    it('takes one from the document of the reference only, in whatever order the documents are read', async () => {
+      const ids = 'https://ids.example/pet.json';
+      const named = { openapi: '3.1.0', pet: { $id: ids, title: 'named' }, use: { $ref: ids } };
+      const other = { use: { $ref: `${ids}#/title` } };
+      const files = { '/api/named.json': named, '/api/other.json': other, [ids]: { title: 'read' } };
+      for (const names of [['named.json', 'other.json'], ['other.json', 'named.json']]) {
+        const { documents, visited } = await load(names.map(($ref) => ({ $ref })), files);
+        const uses = visited.flatMap((document) => ('use' in (document as Values) ? [(document as typeof other).use] : []));
+        expect(uses).toHaveLength(2);
+        const [ofNamed, ofOther] = names[0] === 'named.json' ? uses : uses.reverse();
+        expect(documents.routeOf(ofNamed)).toMatchObject({ value: { title: 'named' }, address: `/api/named.json ${ids}` });
+        expect(documents.routeOf(ofOther)).toMatchObject({ value: { title: 'read' }, address: `${ids}#/title` });
+      }
+      const alone = await load({ $ref: 'named.json' }, files);
+      expect(alone.urls()).toEqual(['/api/named.json']);
     });
 
     it('ignores one that is empty or no text', async () => {

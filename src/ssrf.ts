@@ -16,7 +16,8 @@
  * This module validates the **resolved IP**, not just the hostname string:
  *   - parses/normalizes IPv4 (incl. numeric/hex/octal forms canonicalized by
  *     `new URL()`), IPv4-mapped IPv6, and the IPv6 transition forms that embed
- *     an IPv4 (NAT64, 6to4, IPv4-compatible/translated) before range checks;
+ *     an IPv4 (NAT64, 6to4, Teredo, ISATAP, IPv4-compatible/translated) before
+ *     range checks;
  *   - matches `allowedHosts` / `blockedHosts` (and the built-in internal names)
  *     on a normalized hostname — lowercase, trailing root dot(s) and IPv6
  *     brackets removed — so `host.` can't dodge an entry for `host`;
@@ -47,9 +48,10 @@
  * step ({@link SsrfResolverUnavailableError}).
  */
 
-import type { RefResolutionOptions } from './types';
+import { describeValue } from 'openapi-spec';
+import type { LoadOptions, RefResolutionOptions } from './types';
 import { shownUrl } from './base-uri';
-import { SsrfError } from './errors';
+import { LoadError, SsrfError } from './errors';
 
 /** The subset of {@link RefResolutionOptions} relevant to address blocking. */
 export interface ResolvedSsrfOptions {
@@ -102,6 +104,25 @@ export const BLOCKED_HOSTNAMES: ReadonlySet<string> = new Set([
   'metadata.goog',
 ]);
 
+/** Refuse a list or a switch of another type: a `Set` has no `length` and would be no list, and the text `false` is true */
+function assertTypes(options: object, name: string, lists: readonly string[], switches: readonly string[]): void {
+  for (const key of [...lists, ...switches]) {
+    const value = (options as Record<string, unknown>)[key];
+    if (value === undefined || value === null) continue;
+    const isList = Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+    if (lists.includes(key) ? isList : typeof value === 'boolean') continue;
+    const type = lists.includes(key) ? 'a list of strings' : 'a boolean';
+    throw new LoadError(`${name}.${key} must be ${type}, found ${describeValue(value, 64)}`);
+  }
+}
+
+/** Refuse a load option that says what may be read, when it has another type */
+export function assertAccessOptions(options: LoadOptions): void {
+  assertTypes(options, 'LoadOptions', [], ['followRedirects', 'secureDefaults']);
+  const lists = ['allowedProtocols', 'allowedHosts', 'blockedHosts'];
+  assertTypes(options.refResolution ?? {}, 'LoadOptions.refResolution', lists, ['allowInternalIPs']);
+}
+
 /** Normalize a (possibly undefined) {@link RefResolutionOptions} to the SSRF subset. */
 export function normalizeSsrfOptions(refResolution?: RefResolutionOptions): ResolvedSsrfOptions {
   return {
@@ -136,7 +157,7 @@ function canonicalHost(hostname: string, embeddedAsIpv4: boolean): string {
   const host = normalizeHostname(hostname);
   const groups = host.includes(':') ? parseIpv6(host) : null;
   if (groups) {
-    const embedded = embeddedAsIpv4 ? embeddedIpv4(groups) : null;
+    const [embedded] = embeddedAsIpv4 ? embeddedIpv4(groups) : [];
     return embedded?.join('.') ?? groups.map((group) => group.toString(16)).join(':');
   }
   try {
@@ -196,17 +217,19 @@ export function decodeIpv4MappedIpv6(hostname: string): string | null {
   return null;
 }
 
+type Octets = [number, number, number, number];
+
 /** Parse a dotted-quad IPv4 string into octets, or `null` if not valid IPv4. */
-function parseIpv4(host: string): [number, number, number, number] | null {
+function parseIpv4(host: string): Octets | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return null;
-  const octets: [number, number, number, number] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  const octets: Octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
   if (octets.some((n) => n > 255)) return null;
   return octets;
 }
 
 /** Is this dotted-quad IPv4 in a blocked (non-public) range? */
-function isBlockedIpv4(octets: [number, number, number, number]): boolean {
+function isBlockedIpv4(octets: Octets): boolean {
   const [a, b, c] = octets;
   if (a === 0) return true; // 0.0.0.0/8 "this network" / unspecified
   if (a === 10) return true; // 10.0.0.0/8 private
@@ -247,21 +270,25 @@ function parseIpv6(host: string): number[] | null {
 }
 
 /**
- * The IPv4 address embedded in an IPv6 transition form, or `null`. A host or
- * network translator (NAT64 gateway, 6to4 relay, dual-stack kernel) may carry
- * such an address to its IPv4 target, so a public-looking IPv6 address can
- * still reach an internal IPv4 one.
+ * The IPv4 addresses embedded in an IPv6 transition form, first the one it
+ * leads to. A host or network translator (NAT64 gateway, 6to4 or Teredo
+ * relay, dual-stack kernel) may carry such an address to its IPv4 target, so
+ * a public-looking IPv6 address can still reach an internal IPv4 one. A NAT64
+ * gateway with a prefix of the network's own cannot be told from any other
+ * address.
  */
-function embeddedIpv4(groups: number[]): [number, number, number, number] | null {
+function embeddedIpv4(groups: number[]): Octets[] {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
-  const octets = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+  const octets = (hi: number, lo: number): Octets => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0) {
-    if (g4 === 0 && (g5 === 0 || g5 === 0xffff)) return octets(g6, g7); // ::a.b.c.d compatible, ::ffff:a.b.c.d mapped
-    if (g4 === 0xffff && g5 === 0) return octets(g6, g7); // ::ffff:0:a.b.c.d translated (SIIT)
+    if (g4 === 0 && (g5 === 0 || g5 === 0xffff)) return [octets(g6, g7)]; // ::a.b.c.d compatible, ::ffff:a.b.c.d mapped
+    if (g4 === 0xffff && g5 === 0) return [octets(g6, g7)]; // ::ffff:0:a.b.c.d translated (SIIT)
   }
-  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return octets(g6, g7); // 64:ff9b::/96 NAT64
-  if (g0 === 0x2002) return octets(g1, g2); // 2002::/16 6to4
-  return null;
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return [octets(g6, g7)]; // 64:ff9b::/96 NAT64
+  if (g0 === 0x2002) return [octets(g1, g2)]; // 2002::/16 6to4
+  if (g0 === 0x2001 && g1 === 0) return [octets(g6 ^ 0xffff, g7 ^ 0xffff), octets(g2, g3)]; // 2001::/32 Teredo: client, server
+  if ((g4 === 0 || g4 === 0x200) && g5 === 0x5efe) return [octets(g6, g7)]; // <prefix>::5efe:a.b.c.d ISATAP
+  return [];
 }
 
 /** Is this IPv6 host (bracketed or not, possibly zoned) in a blocked range? */
@@ -281,13 +308,12 @@ function isBlockedIpv6(host: string): boolean {
   const groups = parseIpv6(lower);
   if (!groups) return false;
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true; // 64:ff9b:1::/48 local-use NAT64
-  const v4 = embeddedIpv4(groups);
-  return v4 !== null && isBlockedIpv4(v4);
+  return embeddedIpv4(groups).some(isBlockedIpv4);
 }
 
 /**
  * Predicate: is `host` (an IP literal — dotted-quad IPv4, bracketed/zoned IPv6,
- * or an IPv6 form embedding an IPv4: mapped, NAT64, 6to4, compatible) in a
+ * or an IPv6 form embedding an IPv4: mapped, NAT64, 6to4, Teredo, ISATAP, compatible) in a
  * blocked, non-public range? Returns `false` for non-IP-literal hostnames (use
  * DNS resolution for those).
  */
@@ -325,7 +351,7 @@ function isIpLiteral(hostname: string): boolean {
  */
 export function isBlockedHostname(hostname: string, ssrf: ResolvedSsrfOptions): boolean {
   if (blockListIncludes(ssrf.blockedHosts, hostname)) return true;
-  if (ssrf.allowInternalIPs) return false;
+  if (ssrf.allowInternalIPs === true) return false;
 
   const host = normalizeHostname(hostname);
   if (BLOCKED_HOSTNAMES.has(host)) return true;
@@ -375,6 +401,7 @@ export async function assertUrlSafe(
   ssrf: ResolvedSsrfOptions,
   lookup: SsrfHostLookup = defaultLookup,
 ): Promise<ResolvedAddress[]> {
+  assertTypes(ssrf, 'ssrf', ['allowedHosts', 'blockedHosts'], ['allowInternalIPs']);
   const shown = shownUrl(url);
   let parsed: URL;
   try {
@@ -461,12 +488,13 @@ export interface SafeFetchOptions {
    * (scheme, host, or port), they are dropped for every remaining hop.
    */
   headers?: Record<string, string>;
+  /** Time for each hop, from the name lookup to the end of the body. @default 30000 */
   timeoutMs?: number;
   /** Follow 3xx redirects (re-validating each hop). @default true */
   followRedirects?: boolean;
   /** Max redirect hops before failing. @default 5 */
   maxRedirects?: number;
-  /** Max response body bytes before the request is aborted (Node transport). @default 10 MiB */
+  /** Max response body bytes before the request is aborted. @default 10 MiB */
   maxResponseBytes?: number;
   ssrf: ResolvedSsrfOptions;
   /** Injectable DNS resolver (tests). */
@@ -474,7 +502,8 @@ export interface SafeFetchOptions {
   /**
    * Injectable fetch implementation (tests / custom runtimes). Providing this
    * bypasses the Node connection-pinning transport, so the implementation is
-   * responsible for connecting to the validated address itself.
+   * responsible for connecting to the validated address itself. The body of its
+   * response is read here, so `timeoutMs` and `maxResponseBytes` hold for it.
    */
   fetchImpl?: typeof fetch;
 }
@@ -539,6 +568,36 @@ export function makePinnedLookup(pinned: ResolvedAddress[]) {
   };
 }
 
+/** The bytes of a response body. They are joined as they arrive: a piece of one byte takes hundreds to be kept as one */
+class ReceivedBytes {
+  private bytes = new Uint8Array(0);
+  private length = 0;
+
+  constructor(private readonly limit: number) {}
+
+  /** Add `piece`, unless the body is larger than the limit with it */
+  add(piece: Uint8Array): boolean {
+    const length = this.length + piece.length;
+    if (length > this.limit) return false;
+    if (length > this.bytes.length) {
+      const larger = new Uint8Array(Math.max(length, Math.min(2 * this.bytes.length, this.limit)));
+      larger.set(this.bytes.subarray(0, this.length));
+      this.bytes = larger;
+    }
+    this.bytes.set(piece, this.length);
+    this.length = length;
+    return true;
+  }
+
+  joined(): Uint8Array<ArrayBuffer> {
+    return this.bytes.subarray(0, this.length);
+  }
+}
+
+function bodyTooLarge(limit: number, url: string): SsrfError {
+  return new SsrfError(`Response body exceeds ${limit} bytes`, { url: shownUrl(url), reason: 'too-large' });
+}
+
 /** HTTP statuses that must not carry a response body (Fetch spec). */
 const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);
 
@@ -546,7 +605,7 @@ const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 103, 204, 205, 304])
 const SENDABLE_REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
 /** A fetch `Response` for a Node response; a final status outside 200-599 is an error, an unusable reason phrase is dropped */
-function toFetchResponse(response: import('node:http').IncomingMessage, chunks: Buffer[]): Response {
+function toFetchResponse(response: import('node:http').IncomingMessage, received: ReceivedBytes): Response {
   const status = response.statusCode as number;
   if (status < 200 || status > 599) {
     throw new Error(`The server answered with status ${status}, which is not an HTTP response status`);
@@ -557,7 +616,7 @@ function toFetchResponse(response: import('node:http').IncomingMessage, chunks: 
   for (const [name, value] of Object.entries(response.headers)) {
     for (const item of Array.isArray(value) ? value : [value as string]) responseHeaders.append(name, item);
   }
-  const body = NULL_BODY_STATUS.has(status) ? null : Buffer.concat(chunks);
+  const body = NULL_BODY_STATUS.has(status) ? null : received.joined();
   return new Response(body, { status, statusText, headers: responseHeaders });
 }
 
@@ -584,20 +643,15 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
         requestOptions['lookup'] = makePinnedLookup(pinned);
       }
       const request = lib.request(url, requestOptions as import('node:http').RequestOptions, (response) => {
-        const chunks: Buffer[] = [];
-        let received = 0;
-        response.on('data', (chunk: Buffer) => {
-          received += chunk.length;
-          if (received > limit) {
-            request.destroy();
-            reject(new SsrfError(`Response body exceeds ${limit} bytes`, { url: shownUrl(url), reason: 'too-large' }));
-            return;
-          }
-          chunks.push(chunk);
+        const received = new ReceivedBytes(limit);
+        response.on('data', (piece: Buffer) => {
+          if (received.add(piece)) return;
+          request.destroy();
+          reject(bodyTooLarge(limit, url));
         });
         response.on('end', () => {
           try {
-            resolve(toFetchResponse(response, chunks));
+            resolve(toFetchResponse(response, received));
           } catch (error) {
             reject(error);
           }
@@ -615,9 +669,41 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
     });
 }
 
-/** Fetch-based transport (injected impl or platform fetch). Cannot pin. */
+/** The bytes of the body of a fetch response, within the limit and the time of the request as over the Node transport */
+async function readBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  url: string,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = body.getReader();
+  const received = new ReceivedBytes(limit);
+  const readAll = async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return received.joined();
+      if (!received.add(value)) throw bodyTooLarge(limit, url);
+    }
+  };
+  try {
+    return await untilAborted(readAll(), signal);
+  } catch (error) {
+    // Nothing waits for the rest of the body, nor for what giving it up says
+    reader.cancel(error).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Fetch-based transport (injected impl or platform fetch). Cannot pin. A body that is no web stream is not read here. */
 function fetchTransport(fetchImpl: typeof fetch): SsrfTransport {
-  return (url, { headers, signal }) => fetchImpl(url, { headers, signal, redirect: 'manual' });
+  return async (url, { headers, signal, maxBytes }) => {
+    const response = await untilAborted(fetchImpl(url, { headers, signal, redirect: 'manual' }), signal);
+    if (typeof response.body?.getReader !== 'function') return response;
+    const body = await readBody(response.body, maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES, url, signal);
+    const { status, statusText } = response;
+    const read = new Response(body, { status, statusText, headers: response.headers });
+    return Object.defineProperty(read, 'url', { value: response.url });
+  };
 }
 
 /** Choose the transport: injected fetch, else Node pinned, else platform fetch. */
