@@ -336,6 +336,33 @@ describe('the base URL', () => {
         refusal(() => urlOf('https://proxy.test/?url=', [object, credential('api_key')], { o: { api_key: 'x' } }))
           .message,
       ).toContain('reserves for the credential of security scheme');
+      for (const name of ['API_KEY', 'Url[a]']) {
+        expect(refusal(() => urlOf(base, [object], { o: { [name]: 'x' } })).message).toContain('which the base URL has a value for');
+      }
+    });
+
+    it('has each of its names once: a request that adds a parameter of one is refused', () => {
+      const base = 'https://proxy.test/?api_key=k1&url=https://api.test';
+      const build = (path: string, mapper: ParameterMapper[], input: object) => () =>
+        buildHttpRequest(toolAt(path, mapper), input as Record<string, unknown>, { baseUrl: base });
+      const [q, url] = [query('q'), query('Url')];
+
+      for (const path of ['/items&url=a', '/items?a=1&api_key=2', '/items?a=1&%75rl[]=2', '/items;url=a']) {
+        expect(refusal(build(path, [], {}))).toMatchObject({
+          code: 'RESERVED_NAME',
+          message: 'The path or a value of this tool adds a second parameter to the query of the base URL under a name it has',
+          context: { location: 'path' },
+        });
+      }
+      expect(refusal(build('/items', [q, url], { q: 1, Url: 2 }))).toMatchObject({
+        code: 'RESERVED_NAME',
+        message: "The query parameter 'Url' of this tool adds a second parameter to the query of the base URL under a name it has",
+        context: { location: 'query', param: 'Url' },
+      });
+      expect(refusal(build('/items?a=1', [credential('api_key')], { cred: 'real' })).code).toBe('RESERVED_NAME');
+      // Behind the first `?` it is a part of the address the proxy is given
+      expect(build('/items', [q, url], { q: undefined, Url: 2 })().url).toBe(`${base}/items?Url=2`);
+      expect(build('/items&page=2', [q], { q: 1 })().url).toBe(`${base}/items&page=2?q=1`);
     });
   });
 

@@ -1703,6 +1703,41 @@ function holderOfName<T>(taken: TakenNames<T>, name: string, owner?: T): T | und
   return undefined;
 }
 
+/** The names in the query of a request nobody gives a value for in the call */
+interface FixedNames {
+  /** Those of the query the document wrote behind the path */
+  path: TakenNames<true>;
+  /** Those of a query in the base URL, in lower case */
+  base: TakenNames<true>;
+}
+
+/** Which text has a fixed name */
+function placeOfName({ path, base }: FixedNames, name: string): string | undefined {
+  if (holderOfName(path, name)) return 'the path of this tool';
+  return holderOfName(base, name.toLowerCase()) && 'the base URL';
+}
+
+/**
+ * Refuse a request that adds a parameter to the query of its base URL under a name that query has, in any case: a server
+ * that reads the last of two would take the document's, and send the call and the key of the host to another target.
+ * `added` is what stands behind the base URL. Its text up to the first `&` is a part of the value the base URL ends with
+ * (`?url=https://api.test`), and some servers read a `;` as an `&`. `sent` are the parameters in it, in order.
+ */
+function assertBaseNamesAreKept({ base }: FixedNames, added: string, sent: ReadonlyArray<FormPair>): void {
+  if (base.next.size === 0) return;
+  const isOfBase = (name: string | undefined): boolean =>
+    name !== undefined && holderOfName(base, name.toLowerCase()) !== undefined;
+  if (!added.split(/[&;]/).slice(1).some((pair) => isOfBase(nameOfPair(pair)))) return;
+  const name = sent.find(([sentName]) => isOfBase(sentName))?.[0];
+  throw new RequestBuildError(
+    `${
+      name === undefined ? 'The path or a value of this tool' : `The query parameter '${shown(name)}' of this tool`
+    } adds a second parameter to the query of the base URL under a name it has`,
+    { location: name === undefined ? 'path' : 'query', ...(name !== undefined && { param: name }) },
+    'RESERVED_NAME',
+  );
+}
+
 /** The names mapper entries have in one location: as they are written, and those of credentials in any case */
 interface NameTable {
   names: TakenNames<ParameterMapper>;
@@ -1747,7 +1782,8 @@ function nameTable(entries: readonly ParameterMapper[]): NameTable {
  * `fixed` holds the names nobody gives a value for in the call, and where they
  * are from: those of the query the document wrote behind the path, which say
  * which operation it is, and those of a query in the host's `baseUrl` (the key
- * and the target of a proxy). The input cannot choose one either.
+ * and the target of a proxy), these in any case, as they are credentials too.
+ * The input cannot choose one either.
  *
  * A name the input chooses has at most {@link MAX_NAME_LENGTH} characters.
  *
@@ -1758,7 +1794,7 @@ function nameTable(entries: readonly ParameterMapper[]): NameTable {
 function nameClaimer(
   owner: ParameterMapper,
   tableOfNames: () => NameTable,
-  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: TakenNames<string> } = {},
+  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: FixedNames } = {},
 ): (name: string) => void {
   const kind = owner.type === 'cookie' ? 'cookie' : owner.type === 'body' ? 'form field' : 'query parameter';
   const source = `The input of ${owner.type} parameter '${shown(owner.key)}' (input key '${shown(owner.inputKey)}')`;
@@ -1783,7 +1819,7 @@ function nameClaimer(
         'RESERVED_NAME',
       );
     }
-    const place = fixed && holderOfName(fixed, name);
+    const place = fixed && placeOfName(fixed, name);
     if (place !== undefined) {
       throw new RequestBuildError(
         `${source} names the ${kind} '${shown(name)}', which ${place} has a value for`,
@@ -2088,13 +2124,13 @@ export function buildHttpRequest(
   const pathValues = new Map<string, PathValue>();
   // The query the document wrote behind the path, sent as it stands there
   const writtenPairs = splitKey(template.query, '&');
-  const fixed: TakenNames<string> = noNames();
+  const fixed: FixedNames = { path: noNames(), base: noNames() };
   for (const pair of writtenPairs) {
     // An expression in a name is a part the input chooses
     const name = nameOfPair(fillExpressions(nameTextOf(pair), () => '{}'));
-    if (name !== undefined) takeName(fixed, name, 'the path of this tool');
+    if (name !== undefined) takeName(fixed.path, name, true);
   }
-  for (const [name] of readPairs(queryOf(base))) takeName(fixed, name, 'the base URL');
+  for (const [name] of readPairs(queryOf(base))) takeName(fixed.base, name.toLowerCase(), true);
   const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
   // pairs are in queryPairs) or any other (its percent-encoded text)
@@ -2424,6 +2460,9 @@ export function buildHttpRequest(
     queryString = [fixedQuery, queryString].filter((part) => part !== '').join('&');
   }
 
+  const pathAndQuery = `${path}${queryString ? `?${queryString}` : ''}`;
+  assertBaseNamesAreKept(fixed, pathAndQuery, queryPairs);
+
   // Fold cookies into a single Cookie header — values verbatim, so the
   // header always matches the `cookies` record
   const cookieNames = Object.keys(cookieValues);
@@ -2465,7 +2504,7 @@ export function buildHttpRequest(
   }
 
   return {
-    url: `${base}${path}${queryString ? `?${queryString}` : ''}`,
+    url: `${base}${pathAndQuery}`,
     method,
     headers: toPlainRecord(headers),
     query: toPlainRecord(query),
