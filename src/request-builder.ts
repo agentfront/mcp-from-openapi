@@ -1,7 +1,19 @@
 import type { McpOpenAPITool, ParameterLocation, ParameterMapper } from './types';
-import { RequestBuildError, type RequestBuildErrorCode } from './errors';
-import { queryOf, readBaseUrl, readPairs, readPathKey } from './request-url';
+import { RequestBuildError, printable, type RequestBuildErrorCode } from './errors';
+import {
+  expressionsOf,
+  fillExpressions,
+  nameOfPair,
+  nameTextOf,
+  queryOf,
+  readBaseUrl,
+  readPairs,
+  readPathKey,
+  shown,
+  splitKey,
+} from './request-url';
 import { describeValue, isDotSegment, isHttpToken, isRefusedMethod, setOwnProperty, wireMethod } from 'openapi-spec';
+import { isConnectionHeader, isCredentialHeader } from './header-names';
 import {
   FORM_URLENCODED,
   classifyMediaType,
@@ -114,6 +126,47 @@ export interface BuiltHttpRequest {
   rawBody?: unknown;
 }
 
+/**
+ * The most characters a request repeats, all its parts together: a name and a separator written for each item of a list
+ * or for each property below it (`filter[author][name]`), the headers of each multipart part, a path value the template
+ * names twice.
+ * What a call sends follows the size of its input, which holds such a text once. No server takes a URL of this size,
+ * and a form that repeats as much has hundreds of thousands of fields.
+ */
+const MAX_REPEATED_LENGTH = 4_194_304;
+
+/**
+ * The longest name of a parameter, a cookie or a form field of its own: the length servers take a whole request line
+ * in. V8 hashes a string of more than 16,383 characters by its length alone, so longer names would all meet in one
+ * slot of a `Map` or a `Set`.
+ */
+const MAX_NAME_LENGTH = 8_192;
+
+/** Counts what a request repeats against {@link MAX_REPEATED_LENGTH}, before it is written. One for a whole request. */
+class RepeatedText {
+  private left = MAX_REPEATED_LENGTH;
+
+  /** Count a text of `length` characters that is written `times` times (none for an empty list) for the parameter `param` */
+  take(length: number, times: number, param: string, location: string, context: ErrorContext = {}): void {
+    this.left -= length * Math.max(0, times);
+    if (this.left >= 0) return;
+    throw new RequestBuildError(
+      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, the headers of a field with each of its parts, and a path value in each place that names it`,
+      { param, location, ...context },
+      'UNSUPPORTED_VALUE',
+    );
+  }
+
+  /**
+   * The items of a list, each written with a text of `length` characters and a separator, counted before one is read. A
+   * place without an item is `undefined`, as `JSON.stringify` reads it, and is not skipped.
+   */
+  itemsOf(list: readonly unknown[], length: number, param: string, location: string, context?: ErrorContext): unknown[] {
+    this.take(length + 1, list.length, param, location, context);
+    return Array.from(list);
+  }
+}
+
 /** A UTF-16 surrogate without its pair: it has no UTF-8 encoding */
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
@@ -122,11 +175,12 @@ const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[
  * UTF-8 encoding. A lone surrogate has none: `encodeURIComponent` throws a
  * bare `URIError` on it and `URLSearchParams` silently replaces it with
  * U+FFFD, so both encoders check here first and refuse it the same way.
+ * Internal.
  */
-function assertWellFormed(text: string, param: string, location: string): void {
+export function assertWellFormed(text: string, param: string, location: string): void {
   if (LONE_SURROGATE.test(text)) {
     throw new RequestBuildError(
-      `${location} parameter '${param}' contains a lone surrogate (an unpaired UTF-16 code unit), which has no UTF-8 encoding`,
+      `${location} parameter '${shown(param)}' contains a lone surrogate (an unpaired UTF-16 code unit), which has no UTF-8 encoding`,
       { param, location },
       'INVALID_TEXT',
     );
@@ -187,6 +241,11 @@ function keepReserved(encoded: string): string {
   return encoded.replace(KEPT_ESCAPE, (escape) => KEPT_BY_ESCAPE[escape]).replace(/%25([0-9A-Fa-f]{2})/g, '%$1');
 }
 
+/** A percent-encoded text as the query of an http(s) URL holds it: `encodeURIComponent` leaves `'`, which a URL parser escapes there */
+function inQuery(encoded: string): string {
+  return encoded.replaceAll("'", '%27');
+}
+
 /**
  * Percent-encode one URL component (RFC 3986). With `allowReserved` (a query
  * value only), reserved expansion as {@link ALLOW_RESERVED_KEPT} defines it.
@@ -194,7 +253,8 @@ function keepReserved(encoded: string): string {
 function percentEncode(value: string, param: string, location: string, allowReserved?: boolean): string {
   assertWellFormed(value, param, location);
   const encoded = encodeURIComponent(value);
-  return allowReserved ? keepReserved(encoded) : encoded;
+  if (allowReserved) return keepReserved(encoded);
+  return location === 'query' ? inQuery(encoded) : encoded;
 }
 
 /**
@@ -298,18 +358,35 @@ function isBytes(value: unknown): boolean {
  */
 type ErrorContext = { inputKey?: string };
 
+/** Whether a value is sent as its text: a function and a symbol have one too, which is no value. Internal. */
+export function isPrimitive(value: unknown): value is string | number | boolean | bigint {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint';
+}
+
+/** What an input value is, as a message names it: never the value, which can be a credential. Internal. */
+export function kindOf(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (isBytes(value)) return 'a file or bytes';
+  if (Array.isArray(value)) return 'an array';
+  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
+}
+
+/** The first line of what an error says. What a getter or a proxy of the input throws can be anything. */
+function reasonOf(error: unknown): string {
+  try {
+    const text = error instanceof Error ? String(error.message) : describeValue(error);
+    return shown(text.split('\n', 1)[0]);
+  } catch {
+    return 'it throws an error without a message';
+  }
+}
+
 function primitiveString(value: unknown, paramName: string, location: string, context: ErrorContext = {}): string {
-  if (value === null || value === undefined || typeof value === 'object') {
+  if (!isPrimitive(value)) {
     const isFile = isBytes(value);
-    const received = isFile
-      ? 'a file or bytes'
-      : Array.isArray(value)
-        ? 'an array'
-        : value === null
-          ? 'null'
-          : typeof value;
+    const received = isFile || Array.isArray(value) || value === null ? kindOf(value) : typeof value;
     throw new RequestBuildError(
-      `${location} parameter '${paramName}' must serialize to a primitive; received ${received}`,
+      `${location} parameter '${shown(paramName)}' must serialize to a primitive; received ${received}`,
       { param: paramName, location, ...context },
       isFile ? 'UNSUPPORTED_FILE' : 'UNSUPPORTED_VALUE',
     );
@@ -360,9 +437,11 @@ export function entriesByAlternative(entries: readonly ParameterMapper[]): Map<n
   return alternatives;
 }
 
-/** The `mutualTLS` schemes of a choice (`security.clientCertificates`), with the alternatives that need each. Internal. */
+/** The `mutualTLS` schemes of a tool (`security.clientCertificates`), with the alternatives that need each. Internal. */
 export function clientCertificatesOf(entries: readonly ParameterMapper[]): Array<{ scheme: string; alternatives: number[] }> {
-  return entries.flatMap((entry) => entry.security?.clientCertificates ?? []);
+  // The generator gives every entry the same list
+  const lists = new Set(entries.map((entry) => entry.security?.clientCertificates));
+  return [...lists].flatMap((certificates) => certificates ?? []);
 }
 
 /**
@@ -383,12 +462,8 @@ function unchosenCredentials(mapper: readonly ParameterMapper[], input: object |
     .map((index) => alternatives.get(index)!)
     .find((entries) => entries.every(given));
   if (chosen === undefined) return new Set();
-  const certificateMembers = new Set([...needCertificate].flatMap((index) => alternatives.get(index) ?? []));
-  return new Set(
-    mapper.filter(
-      (entry) => entry.security?.alternatives !== undefined && !chosen.includes(entry) && !certificateMembers.has(entry),
-    ),
-  );
+  const kept = new Set([...chosen, ...[...needCertificate].flatMap((index) => alternatives.get(index) ?? [])]);
+  return new Set(mapper.filter((entry) => entry.security?.alternatives !== undefined && !kept.has(entry)));
 }
 
 /**
@@ -410,7 +485,7 @@ function withoutParameters(segment: string): string {
 function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boolean): string {
   const fail = (reason: string): never => {
     throw new RequestBuildError(
-      `path parameter '${mapper.key}' (input key '${mapper.inputKey}') ${reason}`,
+      `path parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') ${reason}`,
       { param: mapper.key, inputKey: mapper.inputKey, location: 'path' },
       'INVALID_PATH',
     );
@@ -438,7 +513,12 @@ function encodePathText(text: string, mapper: ParameterMapper, allowSlashes: boo
  * The name, which style matrix writes too, is the document's own: it is
  * encoded as a whole, so a `/`, `?` or `;` in it stays part of the name.
  */
-function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashes: boolean): string {
+function serializePathValue(
+  mapper: ParameterMapper,
+  value: unknown,
+  allowSlashes: boolean,
+  repeated: RepeatedText,
+): string {
   const style = mapper.style ?? 'simple';
   const explode = mapper.explode ?? false;
   const matrixName = style === 'matrix' ? percentEncode(mapper.key, mapper.key, 'path') : '';
@@ -446,15 +526,11 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
   const enc = (v: unknown) => encKey(primitiveString(v, mapper.key, 'path'));
 
   if (Array.isArray(value)) {
-    if (style === 'label') {
-      return `.${value.map(enc).join(explode ? '.' : ',')}`;
-    }
-    if (style === 'matrix') {
-      return explode
-        ? value.map((v) => `;${matrixName}=${enc(v)}`).join('')
-        : `;${matrixName}=${value.map(enc).join(',')}`;
-    }
-    return value.map(enc).join(',');
+    const repeatsName = style === 'matrix' && explode;
+    const texts = repeated.itemsOf(value, repeatsName ? matrixName.length : 0, mapper.key, 'path').map(enc);
+    if (style === 'label') return `.${texts.join(explode ? '.' : ',')}`;
+    if (repeatsName) return texts.map((text) => `;${matrixName}=${text}`).join('');
+    return `${style === 'matrix' ? `;${matrixName}=` : ''}${texts.join(',')}`;
   }
 
   if (isPlainObject(value)) {
@@ -508,7 +584,8 @@ function serializePathValue(mapper: ParameterMapper, value: unknown, allowSlashe
  *   `items[0][key]=v`, `items[][key]=v`), so it is a RequestBuildError.
  *
  * A `deepObject` object is checked like a JSON value first (no cycle, at
- * most 1,000 levels, bounded size), so the walk is bounded.
+ * most 1,000 levels, bounded size), so the walk is bounded. A name written for
+ * each item or property is counted in `repeated` before it is made.
  *
  * `claimName` sees every pair name the INPUT chooses: the property names of
  * an exploded object, which replace the parameter's own name on the wire,
@@ -522,6 +599,7 @@ function serializeQueryPairs(
   mapper: Pick<ParameterMapper, 'key' | 'style' | 'explode'>,
   value: unknown,
   claimName: (name: string) => void,
+  repeated: RepeatedText,
   location = 'query',
   context: ErrorContext = {},
 ): Array<[name: string, value: string, joined?: string[]]> {
@@ -535,7 +613,7 @@ function serializeQueryPairs(
   const item = (v: unknown) => {
     if (style === 'deepObject' && isPlainObject(v)) {
       throw new RequestBuildError(
-        `${location} parameter '${name}' has style deepObject, which has no form for an array of objects: OpenAPI defines deepObject for an object with primitive properties, and servers write the items of an array differently (${name}[0][key]=value, ${name}[][key]=value)`,
+        `${location} parameter '${shown(name)}' has style deepObject, which has no form for an array of objects: OpenAPI defines deepObject for an object with primitive properties, and servers write the items of an array differently (${shown(name)}[0][key]=value, ${shown(name)}[][key]=value)`,
         { param: name, location, style: 'deepObject', ...context },
         'UNSUPPORTED_VALUE',
       );
@@ -546,9 +624,10 @@ function serializeQueryPairs(
   if (Array.isArray(value)) {
     // deepObject applies to objects; arrays fall back to form semantics
     if ((style === 'deepObject' ? mapper.explode ?? true : explode) || value.length === 0) {
-      return value.map((v) => [name, item(v)] as [string, string]);
+      const items = repeated.itemsOf(value, name.length, name, location, context);
+      return items.map((v) => [name, item(v)] as [string, string]);
     }
-    const texts = value.map(item);
+    const texts = repeated.itemsOf(value, 0, name, location, context).map(item);
     return [[name, texts.join(delimiter), delimiter === ',' ? texts : undefined]];
   }
 
@@ -562,16 +641,14 @@ function serializeQueryPairs(
       const walk = (prefix: string, node: Record<string, unknown>): void => {
         for (const [k, v] of Object.entries(node)) {
           if (v === undefined) continue;
+          const items = repeated.itemsOf(Array.isArray(v) ? v : [v], prefix.length + k.length + 2, name, location, context);
+          const pairName = `${prefix}[${k}]`;
           if (isPlainObject(v)) {
-            walk(`${prefix}[${k}]`, v);
-          } else if (Array.isArray(v)) {
-            for (const element of v) {
-              claimName(`${prefix}[${k}]`);
-              pairs.push([`${prefix}[${k}]`, item(element)]);
-            }
-          } else {
-            claimName(`${prefix}[${k}]`);
-            pairs.push([`${prefix}[${k}]`, str(v)]);
+            walk(pairName, v);
+          } else if (items.length > 0) {
+            claimName(pairName);
+            const write = Array.isArray(v) ? item : str;
+            for (const element of items) pairs.push([pairName, write(element)]);
           }
         }
       };
@@ -594,13 +671,13 @@ function serializeQueryPairs(
 }
 
 /** Serialize a HEADER parameter (style `simple`). */
-function serializeHeaderValue(mapper: ParameterMapper, value: unknown): string {
+function serializeHeaderValue(mapper: ParameterMapper, value: unknown, repeated: RepeatedText): string {
   const explode = mapper.explode ?? false;
   const name = mapper.key;
   const str = (v: unknown) => primitiveString(v, name, 'header');
 
   if (Array.isArray(value)) {
-    return value.map(str).join(',');
+    return repeated.itemsOf(value, 0, name, 'header').map(str).join(',');
   }
   if (isPlainObject(value)) {
     const entries = Object.entries(value);
@@ -627,6 +704,7 @@ function serializeCookieStyle(
   mapper: ParameterMapper,
   value: unknown,
   claimName: (name: string) => void,
+  repeated: RepeatedText,
 ): Array<[string, string[]]> {
   const name = mapper.key;
   const str = (v: unknown) => primitiveString(v, name, 'cookie');
@@ -635,7 +713,7 @@ function serializeCookieStyle(
   }
   if (mapper.explode === false) {
     throw new RequestBuildError(
-      `Cookie parameter '${name}' has style 'cookie' with explode false, which cannot serialize ${
+      `Cookie parameter '${shown(name)}' has style 'cookie' with explode false, which cannot serialize ${
         Array.isArray(value) ? 'an array' : 'an object'
       } (n/a in the OpenAPI style table: it would need commas, which the Cookie header forbids)`,
       { param: name, location: 'cookie', style: 'cookie' },
@@ -643,8 +721,7 @@ function serializeCookieStyle(
     );
   }
   if (Array.isArray(value)) {
-    const values: string[] = [];
-    for (const item of value) values.push(str(item));
+    const values = repeated.itemsOf(value, name.length, name, 'cookie').map(str);
     return values.length > 0 ? [[name, values]] : [];
   }
   const groups: Array<[string, string[]]> = [];
@@ -661,7 +738,7 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
   // secureDefaults, so they get the RFC 7230 token check too.
   if (!/^[\w!#$%&'*+\-.^`|~]+$/.test(name)) {
     throw new RequestBuildError(
-      `Invalid header name '${name}' (RFC 7230 token required)`,
+      `Invalid header name '${shown(name)}' (RFC 7230 token required)`,
       { header: name, ...context },
       'INVALID_HEADER_NAME',
     );
@@ -669,7 +746,7 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
   // eslint-disable-next-line no-control-regex
   if (/[\r\n\x00]/.test(value)) {
     throw new RequestBuildError(
-      `Header '${name}' value contains control characters (possible header injection)`,
+      `Header '${shown(name)}' value contains control characters (possible header injection)`,
       { header: name, ...context },
       'INVALID_HEADER_VALUE',
     );
@@ -683,17 +760,31 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
   if (invalid) {
     const codePoint = invalid[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0');
     throw new RequestBuildError(
-      `Header '${name}' value contains U+${codePoint} at index ${invalid.index}, which a header value cannot hold (only tab, space, visible ASCII and U+0080 to U+00FF)`,
+      `Header '${shown(name)}' value contains U+${codePoint} at index ${invalid.index}, which a header value cannot hold (only tab, space, visible ASCII and U+0080 to U+00FF)`,
       { header: name, ...context },
       'INVALID_HEADER_VALUE',
     );
   }
 }
 
+/**
+ * Refuses an entry sent in a header a tool has no say in: one the HTTP client writes (`Host`, `Content-Length`), and for
+ * a credential also one that names another host, path or method (`X-HTTP-Method-Override`). The generator makes no such
+ * entry; a tool can be made or changed elsewhere.
+ */
+export function assertHeaderOfTool({ key, inputKey, security }: ParameterMapper): void {
+  if (security ? isCredentialHeader(key) : !isConnectionHeader(key)) return;
+  throw new RequestBuildError(
+    `Header '${shown(key)}' cannot be sent for ${security ? 'a credential' : 'a parameter'} of a tool (input key '${shown(inputKey)}'): the HTTP client or a proxy sets it`,
+    { header: key, inputKey },
+    'INVALID_HEADER_NAME',
+  );
+}
+
 export function assertCookieName(name: string): void {
   if (!/^[\w!#$%&'*+\-.^`|~]+$/.test(name)) {
     throw new RequestBuildError(
-      `Invalid cookie name '${name}' (RFC 6265 token required)`,
+      `Invalid cookie name '${shown(name)}' (RFC 6265 token required)`,
       { cookie: name },
       'INVALID_COOKIE_NAME',
     );
@@ -720,7 +811,7 @@ const BREAKS_COOKIE = /[\x00-\x1f\x7f\s";\\]|[^\x00-\xff]/;
 export function assertCookieValue(name: string, value: string, strict = false): void {
   if (strict ? !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$/.test(value) : BREAKS_COOKIE.test(value)) {
     throw new RequestBuildError(
-      `Cookie '${name}' value contains characters that break the Cookie header (RFC 6265 cookie-octet violation)`,
+      `Cookie '${shown(name)}' value contains characters that break the Cookie header (RFC 6265 cookie-octet violation)`,
       { cookie: name },
       'INVALID_COOKIE_VALUE',
     );
@@ -732,11 +823,25 @@ export function assertCookieValue(name: string, value: string, strict = false): 
  * is sent as it is. Any other is percent-encoded (OpenAPI 3.2.0 Appendix D.1: "If automatic percent-encoding is desired,
  * `style: "form"` ... provides this behavior"), each item of a list by itself, a `%` as `%25`: decoded once, it is the
  * value that was given. In a value sent as it is a `%` stays one, so a server that decodes its cookies reads `%41` as `A`.
+ *
+ * Some servers split the Cookie header at a comma too. A value in which one of `credentials`, the names of the tool's
+ * credential cookies in lower case, stands behind a comma (`x,session=1`) is percent-encoded for them.
  */
-function formCookieValue(name: string, value: unknown): string {
-  const texts = (Array.isArray(value) ? value : [value]).map((item) => primitiveString(item, name, 'cookie'));
+function formCookieValue(
+  name: string,
+  value: unknown,
+  credentials: ReadonlySet<string>,
+  repeated: RepeatedText,
+): string {
+  const items = Array.isArray(value) ? repeated.itemsOf(value, 0, name, 'cookie') : [value];
+  const texts = items.map((item) => primitiveString(item, name, 'cookie'));
   const plain = texts.join(',');
-  return BREAKS_COOKIE.test(plain) ? texts.map((text) => percentEncode(text, name, 'cookie')).join(',') : plain;
+  const namesCredential = (text: string): boolean => {
+    const end = text.indexOf('=');
+    return end !== -1 && end <= MAX_NAME_LENGTH && credentials.has(text.slice(0, end).trim().toLowerCase());
+  };
+  const isPlain = !BREAKS_COOKIE.test(plain) && !(credentials.size > 0 && plain.split(',').slice(1).some(namesCredential));
+  return isPlain ? plain : texts.map((text) => percentEncode(text, name, 'cookie')).join(',');
 }
 
 /**
@@ -806,7 +911,7 @@ function assertJsonTree(
   if (isBytes(root)) return true;
   const fail = (reason: string): never => {
     throw new RequestBuildError(
-      `${location} parameter '${param}' cannot be serialized ${serialization}: ${reason}`,
+      `${location} parameter '${shown(param)}' cannot be serialized ${serialization}: ${reason}`,
       { param, location, ...context },
       'INVALID_JSON',
     );
@@ -833,6 +938,8 @@ function assertJsonTree(
     if (typeof (node as { toJSON?: unknown }).toJSON === 'function') canHoldBytes = true;
     const keys = Array.isArray(node) ? undefined : Object.keys(node);
     const slots = keys === undefined ? (node as unknown[]).length : keys.length;
+    // Each has a character and a comma at least, a place without an item too
+    if (slots > MAX_JSON_TEXT_LENGTH / 2) fail(tooLong);
     stack.push({ node, keys, slots, next: 0, members: 0, height: 1, length: 2 });
   };
   enter(root);
@@ -901,7 +1008,7 @@ function jsonText(
   const refuseBytes = (_key: string, member: unknown): unknown => {
     if (!isBytes(member)) return member;
     throw new RequestBuildError(
-      `${location} parameter '${param}' cannot be serialized as JSON: it holds a file or bytes, which JSON has no form for (send the bytes as a text, such as base64, where the API takes one)`,
+      `${location} parameter '${shown(param)}' cannot be serialized as JSON: it holds a file or bytes, which JSON has no form for (send the bytes as a text, such as base64, where the API takes one)`,
       { param, location, ...context },
       'UNSUPPORTED_FILE',
     );
@@ -913,16 +1020,15 @@ function jsonText(
     text = write(value, assertJsonTree(value, param, location, context) ? refuseBytes : undefined);
   } catch (error) {
     if (error instanceof RequestBuildError) throw error;
-    const reason = error instanceof Error ? error.message.split('\n', 1)[0] : describeValue(error);
     throw new RequestBuildError(
-      `${location} parameter '${param}' cannot be serialized as JSON: ${reason}`,
+      `${location} parameter '${shown(param)}' cannot be serialized as JSON: ${reasonOf(error)}`,
       { param, location, ...context },
       'INVALID_JSON',
     );
   }
   if (text === undefined) {
     throw new RequestBuildError(
-      `${location} parameter '${param}' has no JSON representation; received ${describeValue(value)}`,
+      `${location} parameter '${shown(param)}' has no JSON representation; received ${kindOf(value)}`,
       { param, location, ...context },
       'INVALID_JSON',
     );
@@ -969,7 +1075,7 @@ function ownValue(record: Record<string, unknown>, key: string): unknown {
 function fieldEncoding(owner: ParameterMapper, field: string): FieldEncoding | undefined {
   const fail = (problem: string): never => {
     throw new RequestBuildError(
-      `${owner.type} parameter '${owner.key}' (input key '${owner.inputKey}') has an invalid Encoding Object for '${field}' in serialization.encoding: ${problem}`,
+      `${owner.type} parameter '${shown(owner.key)}' (input key '${shown(owner.inputKey)}') has an invalid Encoding Object for '${shown(field)}' in serialization.encoding: ${problem}`,
       { param: owner.key, inputKey: owner.inputKey, location: owner.type, field },
       'INVALID_ENCODING_OBJECT',
     );
@@ -1010,13 +1116,14 @@ function fieldEncoding(owner: ParameterMapper, field: string): FieldEncoding | u
 }
 
 /**
- * What a form serializer needs besides the value: where each field's
- * Encoding Object and mapper entry are, and who checks the names that go on
- * the wire.
+ * What a form serializer needs besides the value: what the request has
+ * repeated so far, where each field's Encoding Object and mapper entry are,
+ * and who checks the names that go on the wire.
  */
 interface FormContext {
-  /** The mapper entry a field comes from (Encoding Object, error context) */
-  ownerFor: (field: string) => ParameterMapper;
+  repeated: RepeatedText;
+  /** The mapper entry a field comes from (Encoding Object, error context); none for a form nested in a field */
+  ownerFor?: (field: string) => ParameterMapper;
   /** Sees every pair name, with the field whose value put it on the wire */
   claim?: (field: string, name: string) => void;
 }
@@ -1036,10 +1143,17 @@ function defaultText(value: unknown, field: string, location: string, context?: 
  * text, a form string, or a primitive as it is); without one, its
  * {@link defaultText}.
  */
-function contentText(value: unknown, encoding: FieldEncoding, field: string, location: string, context: ErrorContext): string {
+function contentText(
+  value: unknown,
+  encoding: FieldEncoding,
+  field: string,
+  location: string,
+  { repeated }: FormContext,
+  context: ErrorContext,
+): string {
   if (encoding.contentTypes !== undefined) {
     // A form nested in a field is written without Encoding Objects or name checks
-    return serializeContent(field, value, encoding.contentTypes[0], location, undefined, context);
+    return serializeContent(field, value, encoding.contentTypes[0], location, { repeated }, context);
   }
   return defaultText(value, field, location, context);
 }
@@ -1067,34 +1181,42 @@ function contentText(value: unknown, encoding: FieldEncoding, field: string, loc
  *   item ("Encoding By Name": "applying the given Encoding Object to produce
  *   one encoded value per array item, each with the same `name`").
  *
- * `context.claim` sees every pair name with its field: a name the input
- * chooses (an exploded object's properties, deepObject brackets) is checked
- * there.
+ * `context.claim` sees every pair name with its field, a name that several
+ * pairs in a row have once: a name the input chooses (an exploded object's
+ * properties, deepObject brackets) is checked there.
  */
-function formPairs(value: Record<string, unknown>, location: string, context?: FormContext): FormPair[] {
+function formPairs(value: Record<string, unknown>, location: string, context: FormContext): FormPair[] {
   const pairs: FormPair[] = [];
   for (const [k, v] of Object.entries(value)) {
     if (v === undefined || v === null) continue;
-    const owner = context?.ownerFor(k);
+    const owner = context.ownerFor?.(k);
     const encoding = owner === undefined ? undefined : fieldEncoding(owner, k);
+    const errorContext: ErrorContext = encoding === undefined ? {} : { inputKey: owner!.inputKey };
     const fieldPairs: FormPair[] = [];
-    if (encoding === undefined) {
-      for (const item of Array.isArray(v) ? v : [v]) fieldPairs.push([k, defaultText(item, k, location)]);
+    if (encoding?.styled) {
+      const styled = { key: k, style: encoding.style, explode: encoding.explode };
+      for (const [name, text, joined] of serializeQueryPairs(
+        styled,
+        v,
+        () => undefined,
+        context.repeated,
+        location,
+        errorContext,
+      )) {
+        fieldPairs.push([name, text, encoding.allowReserved, joined]);
+      }
     } else {
-      const errorContext: ErrorContext = { inputKey: owner!.inputKey };
-      if (encoding.styled) {
-        const styled = { key: k, style: encoding.style, explode: encoding.explode };
-        for (const [name, text, joined] of serializeQueryPairs(styled, v, () => undefined, location, errorContext)) {
-          fieldPairs.push([name, text, encoding.allowReserved, joined]);
-        }
-      } else {
-        for (const item of Array.isArray(v) ? v : [v]) {
-          fieldPairs.push([k, contentText(item, encoding, k, location, errorContext)]);
-        }
+      for (const item of Array.isArray(v) ? context.repeated.itemsOf(v, k.length, k, location, errorContext) : [v]) {
+        const text =
+          encoding === undefined
+            ? defaultText(item, k, location)
+            : contentText(item, encoding, k, location, context, errorContext);
+        fieldPairs.push([k, text]);
       }
     }
+    let claimed: string | undefined;
     for (const pair of fieldPairs) {
-      context?.claim?.(k, pair[0]);
+      if (pair[0] !== claimed) context.claim?.(k, (claimed = pair[0]));
       pairs.push(pair);
     }
   }
@@ -1122,7 +1244,7 @@ function serializeContent(
   value: unknown,
   contentType: string,
   location: string,
-  form?: FormContext,
+  form: FormContext,
   context: ErrorContext = {},
 ): string {
   const mediaClass = classifyMediaType(contentType);
@@ -1136,19 +1258,17 @@ function serializeContent(
     if (!isPlainObject(value)) {
       const [received, code] = refusedValue(value);
       throw new RequestBuildError(
-        `${location} parameter '${param}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
+        `${location} parameter '${shown(param)}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
         { param, location, contentType, ...context },
         code,
       );
     }
     return formEncode(formPairs(value, location, form), location);
   }
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-    return String(value);
-  }
+  if (isPrimitive(value)) return String(value);
   const [received, code] = refusedValue(value);
   throw new RequestBuildError(
-    `${location} parameter '${param}' is sent as ${contentType}, which needs a string or another primitive; received ${received}`,
+    `${location} parameter '${shown(param)}' is sent as ${shown(contentType)}, which needs a string or another primitive; received ${received}`,
     { param, location, contentType, ...context },
     code,
   );
@@ -1156,12 +1276,16 @@ function serializeContent(
 
 /** A value its media type has no form for, as the message names it, and the code of the refusal */
 function refusedValue(value: unknown): [received: string, code: RequestBuildErrorCode] {
-  return isBytes(value) ? ['a file or bytes', 'UNSUPPORTED_FILE'] : [describeValue(value), 'UNSUPPORTED_VALUE'];
+  return [kindOf(value), isBytes(value) ? 'UNSUPPORTED_FILE' : 'UNSUPPORTED_VALUE'];
 }
 
 /** The form context of a parameter whose value is one form: every field is its own */
-function parameterForm(mapper: ParameterMapper, claim?: (name: string) => void): FormContext {
-  return { ownerFor: () => mapper, ...(claim !== undefined && { claim: (_field: string, name: string) => claim(name) }) };
+function parameterForm(mapper: ParameterMapper, repeated: RepeatedText, claim?: (name: string) => void): FormContext {
+  return {
+    repeated,
+    ownerFor: () => mapper,
+    ...(claim !== undefined && { claim: (_field: string, name: string) => claim(name) }),
+  };
 }
 
 /** One part of a `multipart/form-data` body */
@@ -1249,7 +1373,7 @@ function partHeaders(encoding: FieldEncoding, owner: ParameterMapper, field: str
   if (encoding.headers === undefined) return [];
   if (!isPlainObject(encoding.headers)) {
     throw new RequestBuildError(
-      `body parameter '${owner.key}' (input key '${owner.inputKey}') has an invalid Encoding Object for '${field}' in serialization.encoding: headers must be an object; received ${describeValue(encoding.headers)}`,
+      `body parameter '${shown(owner.key)}' (input key '${shown(owner.inputKey)}') has an invalid Encoding Object for '${shown(field)}' in serialization.encoding: headers must be an object; received ${describeValue(encoding.headers)}`,
       context,
       'INVALID_ENCODING_OBJECT',
     );
@@ -1298,7 +1422,8 @@ function partHeaders(encoding: FieldEncoding, owner: ParameterMapper, field: str
  *   primitive's default, `text/plain`, is the multipart default and is not
  *   written).
  *
- * Every part of a field carries its Encoding Object's {@link partHeaders}.
+ * Every part of a field carries its Encoding Object's {@link partHeaders},
+ * counted for each part with its name and its `Content-Type`.
  * OpenAPI 3.0 ignores `style`, `explode` and `allowReserved` in a multipart
  * body; the builder applies them as OpenAPI 3.2 does, the only reading in
  * which a document that gives them means something.
@@ -1307,17 +1432,19 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
   const parts: MultipartPart[] = [];
   for (const [field, value] of Object.entries(body)) {
     if (value === undefined) continue;
-    const owner = form.ownerFor(field);
+    const owner = form.ownerFor!(field);
     const encoding = fieldEncoding(owner, field);
+    const itemsWith = (context?: ErrorContext): unknown[] =>
+      Array.isArray(value) ? form.repeated.itemsOf(value, field.length, field, 'body', context) : [value];
     if (encoding === undefined) {
-      for (const item of Array.isArray(value) ? value : [value]) {
+      for (const item of itemsWith()) {
         if (item === undefined) continue;
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, undefined), headers: [] });
         } else if (item !== null && typeof item === 'object') {
           parts.push({ name: field, value: jsonText(item, field, 'body'), contentType: 'application/json', headers: [] });
         } else {
-          parts.push({ name: field, value: String(item), headers: [] });
+          parts.push({ name: field, value: item === null ? 'null' : primitiveString(item, field, 'body'), headers: [] });
         }
       }
       continue;
@@ -1327,23 +1454,33 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
     const headers = partHeaders(encoding, owner, field);
     // `contentType` is ignored when a style field is given
     const declared = encoding.styled ? undefined : partContentType(encoding, owner, field);
+    const headLength = headers.reduce((sum, [name, text]) => sum + name.length + text.length, declared?.length ?? 0);
+    // The document has these texts once, also where many fields share them (a `$ref`)
+    const takeHeads = (count: number): void => form.repeated.take(headLength, count, field, 'body', context);
     if (isBinary(value)) {
+      takeHeads(1);
       parts.push({ name: field, value: fileBlob(value, declared), headers });
     } else if (encoding.styled) {
       const styled = { key: field, style: encoding.style, explode: encoding.explode };
-      for (const [name, text] of serializeQueryPairs(styled, value, () => undefined, 'body', context)) {
-        form.claim?.(field, name);
+      const pairs = serializeQueryPairs(styled, value, () => undefined, form.repeated, 'body', context);
+      takeHeads(pairs.length);
+      let claimed: string | undefined;
+      for (const [name, text] of pairs) {
+        if (name !== claimed) form.claim?.(field, (claimed = name));
         parts.push({ name, value: text, headers });
       }
     } else {
-      for (const item of Array.isArray(value) ? value : [value]) {
+      const items = itemsWith(context);
+      takeHeads(items.length);
+      for (const item of items) {
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, declared), headers });
           continue;
         }
         const contentType =
           encoding.contentTypes !== undefined ? declared : item !== null && typeof item === 'object' ? 'application/json' : undefined;
-        parts.push({ name: field, value: contentText(item, encoding, field, 'body', context), contentType, headers });
+        const text = contentText(item, encoding, field, 'body', form, context);
+        parts.push({ name: field, value: text, contentType, headers });
       }
     }
   }
@@ -1411,7 +1548,7 @@ function parameterMediaType(mapper: ParameterMapper): string | undefined {
   if (contentType === undefined) return undefined;
   if (typeof contentType !== 'string' || mediaTypeEssence(contentType) === '') {
     throw new RequestBuildError(
-      `${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') has an invalid media type ${describeValue(contentType)} in serialization.contentType`,
+      `${mapper.type} parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') has an invalid media type ${describeValue(contentType)} in serialization.contentType`,
       { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
       'INVALID_MEDIA_TYPE',
     );
@@ -1450,15 +1587,64 @@ function resolveWireMethod(method: unknown): string {
 }
 
 /**
- * The mapper entries that put each name on the wire, for the locations where
+ * The mapper entries that put a name on the wire, for the locations where
  * the input can choose names too (an exploded object's property names,
  * deepObject brackets). `body` holds the fields of a flattened body (the
  * entries that are not `wholeBody`).
  */
 interface ReservedNames {
-  query: Map<string, ParameterMapper[]>;
-  cookie: Map<string, ParameterMapper[]>;
-  body: Map<string, ParameterMapper[]>;
+  query: ParameterMapper[];
+  cookie: ParameterMapper[];
+  body: ParameterMapper[];
+}
+
+/** What keeps the security data of a mapper entry from being read, if anything */
+function securityProblem(security: unknown): string | undefined {
+  if (!isPlainObject(security)) return `must have an object as its security; received ${describeValue(security)}`;
+  for (const field of ['scheme', 'type', 'httpScheme', 'apiKeyName']) {
+    const value = security[field];
+    if (typeof value === 'string' || (value === undefined && field !== 'scheme')) continue;
+    return `must have a string as its security.${field}; received ${describeValue(value)}`;
+  }
+  const { alternatives, alternativeScopes, clientCertificates } = security;
+  const isIndexes = (value: unknown): boolean => Array.isArray(value) && value.every((index) => typeof index === 'number');
+  if (alternatives !== undefined && !isIndexes(alternatives)) return 'must have a list of numbers as its security.alternatives';
+  if (alternativeScopes !== undefined && !(Array.isArray(alternativeScopes) && alternativeScopes.every(Array.isArray))) {
+    return 'must have a list of lists as its security.alternativeScopes';
+  }
+  const isCertificate = (value: unknown): boolean =>
+    isPlainObject(value) && typeof value['scheme'] === 'string' && isIndexes(value['alternatives']);
+  if (clientCertificates !== undefined && !(Array.isArray(clientCertificates) && clientCertificates.every(isCertificate))) {
+    return 'must have a list of schemes and their alternatives as its security.clientCertificates';
+  }
+  return undefined;
+}
+
+/** Refuses a mapper that is no list of entries `buildHttpRequest` and `SecurityResolver` can read. Internal. */
+export function assertMapper(mapper: unknown): asserts mapper is ParameterMapper[] {
+  if (!Array.isArray(mapper)) {
+    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
+  }
+  // The entries of a tool have one list of certificates between them
+  const certificates = new Set<unknown>();
+  for (const [index, entry] of (mapper as unknown[]).entries()) {
+    const fail = (problem: string): never => {
+      throw new RequestBuildError(`Mapper entry ${index} ${problem}`, { index }, 'INVALID_TOOL');
+    };
+    if (entry === null || typeof entry !== 'object') return fail(`must be an object; received ${describeValue(entry)}`);
+    const { key, inputKey, security } = entry as Record<string, unknown>;
+    if (typeof key !== 'string' || typeof inputKey !== 'string') {
+      fail(
+        `must have a string key and inputKey; received key ${describeValue(key)} and inputKey ${describeValue(inputKey)}`,
+      );
+    }
+    if (security === undefined) continue;
+    const list = isPlainObject(security) ? security['clientCertificates'] : undefined;
+    const isRead = list !== undefined && certificates.has(list);
+    const problem = securityProblem(isRead ? { ...(security as object), clientCertificates: undefined } : security);
+    if (problem !== undefined) fail(problem);
+    certificates.add(list);
+  }
 }
 
 /**
@@ -1476,54 +1662,33 @@ function checkMapper(mapper: unknown): {
   reserved: ReservedNames;
   credentialNames: Set<string>;
 } {
-  if (!Array.isArray(mapper)) {
-    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
-  }
+  assertMapper(mapper);
   let wholeQuery: ParameterMapper | undefined;
   let otherQuery: ParameterMapper | undefined;
-  const reserved: ReservedNames = { query: new Map(), cookie: new Map(), body: new Map() };
+  const reserved: ReservedNames = { query: [], cookie: [], body: [] };
   const credentialNames = new Set<string>();
-  for (const [index, entry] of (mapper as unknown[]).entries()) {
-    if (entry === null || typeof entry !== 'object') {
-      throw new RequestBuildError(
-        `Mapper entry ${index} must be an object; received ${describeValue(entry)}`,
-        { index },
-        'INVALID_TOOL',
-      );
-    }
-    const typed = entry as ParameterMapper;
+  for (const typed of mapper) {
     const { key, inputKey, type } = typed;
-    if (typeof key !== 'string' || typeof inputKey !== 'string') {
-      throw new RequestBuildError(
-        `Mapper entry ${index} must have a string key and inputKey; received key ${describeValue(key)} and inputKey ${describeValue(inputKey)}`,
-        { index },
-        'INVALID_TOOL',
-      );
-    }
-    if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) {
-      const owners = reserved[type].get(key);
-      if (owners === undefined) reserved[type].set(key, [typed]);
-      else owners.push(typed);
-    }
+    if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) reserved[type].push(typed);
     if (typed.security) credentialNames.add(wireName(typed));
     if (typed.wholeQuery) {
       if (type !== 'query' || typed.security) {
         throw new RequestBuildError(
-          `Mapper entry '${key}' (input key '${inputKey}') is marked wholeQuery, which only a non-security query parameter can be`,
+          `Mapper entry '${shown(key)}' (input key '${shown(inputKey)}') is marked wholeQuery, which only a non-security query parameter can be`,
           { param: key, inputKey, location: type },
           'INVALID_TOOL',
         );
       }
       if (wholeQuery) {
         throw new RequestBuildError(
-          `A tool has at most one whole-query parameter; found '${wholeQuery.key}' and '${key}'`,
+          `A tool has at most one whole-query parameter; found '${shown(wholeQuery.key)}' and '${shown(key)}'`,
           { param: key, inputKey, location: 'query' },
           'INVALID_TOOL',
         );
       }
       if (parameterMediaType(typed) === undefined) {
         throw new RequestBuildError(
-          `Whole-query parameter '${key}' (input key '${inputKey}') needs serialization.contentType: the media type its value is serialized in`,
+          `Whole-query parameter '${shown(key)}' (input key '${shown(inputKey)}') needs serialization.contentType: the media type its value is serialized in`,
           { param: key, inputKey, location: 'query' },
           'INVALID_MEDIA_TYPE',
         );
@@ -1535,7 +1700,7 @@ function checkMapper(mapper: unknown): {
   }
   if (wholeQuery && otherQuery) {
     throw new RequestBuildError(
-      `Whole-query parameter '${wholeQuery.key}' (input key '${wholeQuery.inputKey}') is the entire query string, so it cannot be combined with the query parameter '${otherQuery.key}' (input key '${otherQuery.inputKey}')`,
+      `Whole-query parameter '${shown(wholeQuery.key)}' (input key '${shown(wholeQuery.inputKey)}') is the entire query string, so it cannot be combined with the query parameter '${shown(otherQuery.key)}' (input key '${shown(otherQuery.inputKey)}')`,
       { param: wholeQuery.key, inputKey: wholeQuery.inputKey, location: 'query', conflictsWith: otherQuery.key },
       'INVALID_TOOL',
     );
@@ -1543,18 +1708,23 @@ function checkMapper(mapper: unknown): {
   return { wholeQuery, reserved, credentialNames };
 }
 
-/** Where the value of an entry is sent, and under which name: a header's in any case, as `ParameterResolver` compares them */
+/**
+ * Where the value of an entry is sent, and under which name: a header's in any case, as `ParameterResolver` compares
+ * them. No name longer than {@link MAX_NAME_LENGTH} is sent, so one is told apart by as much of it.
+ */
 function wireName({ type, key }: ParameterMapper): string {
-  return `${type}:${type === 'header' ? key.toLowerCase() : key}`;
+  const name = key.slice(0, MAX_NAME_LENGTH);
+  return `${type}:${type === 'header' ? name.toLowerCase() : name}`;
 }
 
 /**
  * The parts common servers read in a name, one list for each way to read it: `filter[owner]` is `filter` and `owner`, and
  * `api_key[]`, `[api_key]` and `api_key]` are `api_key`. A space and a dot are `_`, a NUL ends the name, and a bracket
- * that is not closed is `_` too (`item[id` is `item_id` to PHP, and `item` and `id` to others).
+ * that is not closed is `_` too (`item[id` is `item_id` to PHP, and `item` and `id` to others). No more is read than a
+ * name can have.
  */
 function readName(name: string): string[][] {
-  const text = name.split('\0', 1)[0];
+  const text = name.slice(0, MAX_NAME_LENGTH).split('\0', 1)[0];
   const open = text.indexOf('[');
   const isClosed = open === -1 || text.includes(']', open);
   return (isClosed ? [text] : [text, `${text.slice(0, open)}_${text.slice(open + 1)}`]).map((reading) =>
@@ -1565,38 +1735,105 @@ function readName(name: string): string[][] {
   );
 }
 
-/** Names that are taken, by their parts ({@link readName}): what holds the name up to here, or else one that goes on */
+/**
+ * Names that are taken, by their parts ({@link readName}): what holds the name up to here, and what holds one that goes
+ * on. The first two of each are kept, so that a table read once can tell each holder of the others.
+ */
 interface TakenNames<T> {
-  holder?: T;
-  within?: T;
+  holders: T[];
+  within: T[];
   next: Map<string, TakenNames<T>>;
 }
 
-/** Add a name `holder` has; the first holder of a name keeps it */
+function noNames<T>(): TakenNames<T> {
+  return { holders: [], within: [], next: new Map() };
+}
+
+/** Add a name `holder` has */
 function takeName<T>(taken: TakenNames<T>, name: string, holder: T): void {
+  const add = (holders: T[]): void => {
+    if (holders.length < 2 && holders[0] !== holder) holders.push(holder);
+  };
   for (const parts of readName(name)) {
     let node = taken;
     for (const part of parts) {
-      node.within ??= holder;
+      add(node.within);
       let next = node.next.get(part);
-      if (next === undefined) node.next.set(part, (next = { next: new Map() }));
+      if (next === undefined) node.next.set(part, (next = noNames()));
       node = next;
     }
-    if (node !== taken) node.holder ??= holder;
+    if (node !== taken) add(node.holders);
   }
 }
 
-/** What holds a name, a name it is a part of (`filter` of `filter[owner]`), or one that is a part of it (`filter[owner][x]`) */
-function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
+/**
+ * What holds a name, a name it is a part of (`filter` of `filter[owner]`), or one that is a part of it
+ * (`filter[owner][x]`): the first holder that is not `owner`
+ */
+function holderOfName<T>(taken: TakenNames<T>, name: string, owner?: T): T | undefined {
+  const isOther = (holder: T): boolean => holder !== owner;
   for (const parts of readName(name)) {
     let node: TakenNames<T> | undefined = parts.length > 0 ? taken : undefined;
+    let holder: T | undefined;
     for (const part of parts) {
       node = node?.next.get(part);
-      if (node?.holder !== undefined) break;
+      holder = node?.holders.find(isOther);
+      if (node === undefined || holder !== undefined) break;
     }
-    if (node !== undefined) return node.holder ?? node.within;
+    holder ??= node?.within.find(isOther);
+    if (holder !== undefined) return holder;
   }
   return undefined;
+}
+
+/** The names in the query of a request nobody gives a value for in the call */
+interface FixedNames {
+  /** Those of the query the document wrote behind the path */
+  path: TakenNames<true>;
+  /** Those of a query in the base URL, in lower case */
+  base: TakenNames<true>;
+}
+
+/** Which text has a fixed name */
+function placeOfName({ path, base }: FixedNames, name: string): string | undefined {
+  if (holderOfName(path, name)) return 'the path of this tool';
+  return holderOfName(base, name.toLowerCase()) && 'the base URL';
+}
+
+/**
+ * Refuse a request that adds a parameter to the query of its base URL under a name that query has, in any case: a server
+ * that reads the last of two would take the document's, and send the call and the key of the host to another target.
+ * `added` is what stands behind the base URL. Its text up to the first `&` is a part of the value the base URL ends with
+ * (`?url=https://api.test`), and some servers read a `;` as an `&`. `sent` are the parameters in it, in order.
+ */
+function assertBaseNamesAreKept({ base }: FixedNames, added: string, sent: ReadonlyArray<FormPair>): void {
+  if (base.next.size === 0) return;
+  const isOfBase = (name: string | undefined): boolean =>
+    name !== undefined && holderOfName(base, name.toLowerCase()) !== undefined;
+  if (!added.split(/[&;]/).slice(1).some((pair) => isOfBase(nameOfPair(pair)))) return;
+  const name = sent.find(([sentName]) => isOfBase(sentName))?.[0];
+  throw new RequestBuildError(
+    `${
+      name === undefined ? 'The path or a value of this tool' : `The query parameter '${shown(name)}' of this tool`
+    } adds a second parameter to the query of the base URL under a name it has`,
+    { location: name === undefined ? 'path' : 'query', ...(name !== undefined && { param: name }) },
+    'RESERVED_NAME',
+  );
+}
+
+/** The names mapper entries have in one location: as they are written, and those of credentials in any case */
+interface NameTable {
+  names: TakenNames<ParameterMapper>;
+  credentials: TakenNames<ParameterMapper>;
+}
+
+function nameTable(entries: readonly ParameterMapper[]): NameTable {
+  const table: NameTable = { names: noNames(), credentials: noNames() };
+  for (const entry of entries) {
+    takeName(table.names, entry.key, entry);
+    if (entry.security) takeName(table.credentials, entry.key.toLowerCase(), entry);
+  }
+  return table;
 }
 
 /**
@@ -1622,10 +1859,16 @@ function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
  * another case (`API_KEY`; some servers read names in any case, and a
  * credential is the one to protect).
  *
+ * `tableOfNames` gives the names of the location, which are read once for a
+ * call, when the first name is checked.
+ *
  * `fixed` holds the names nobody gives a value for in the call, and where they
  * are from: those of the query the document wrote behind the path, which say
  * which operation it is, and those of a query in the host's `baseUrl` (the key
- * and the target of a proxy). The input cannot choose one either.
+ * and the target of a proxy), these in any case, as they are credentials too.
+ * The input cannot choose one either.
+ *
+ * A name the input chooses has at most {@link MAX_NAME_LENGTH} characters.
  *
  * Cookies also hold one value per name, so with `claimed` (shared by the
  * whole request) two inputs naming the same cookie are refused too, instead
@@ -1633,35 +1876,36 @@ function holderOfName<T>(taken: TakenNames<T>, name: string): T | undefined {
  */
 function nameClaimer(
   owner: ParameterMapper,
-  reserved: Map<string, ParameterMapper[]>,
-  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: TakenNames<string> } = {},
+  tableOfNames: () => NameTable,
+  { claimed, fixed }: { claimed?: Map<string, ParameterMapper>; fixed?: FixedNames } = {},
 ): (name: string) => void {
   const kind = owner.type === 'cookie' ? 'cookie' : owner.type === 'body' ? 'form field' : 'query parameter';
-  const source = `The input of ${owner.type} parameter '${owner.key}' (input key '${owner.inputKey}')`;
-  const holders: TakenNames<ParameterMapper> = { next: new Map() };
-  const credentialsInAnyCase: TakenNames<ParameterMapper> = { next: new Map() };
-  for (const holder of [...reserved.values()].flat()) {
-    if (holder === owner) continue;
-    takeName(holders, holder.key, holder);
-    if (holder.security) takeName(credentialsInAnyCase, holder.key.toLowerCase(), holder);
-  }
+  const source = `The input of ${owner.type} parameter '${shown(owner.key)}' (input key '${shown(owner.inputKey)}')`;
   return (name) => {
-    const holder = holderOfName(holders, name) ?? holderOfName(credentialsInAnyCase, name.toLowerCase());
+    if (name.length > MAX_NAME_LENGTH) {
+      throw new RequestBuildError(
+        `${source} gives a ${kind} a name of ${name.length} characters; a name has at most ${MAX_NAME_LENGTH}`,
+        { param: owner.key, inputKey: owner.inputKey, location: owner.type },
+        'UNSUPPORTED_VALUE',
+      );
+    }
+    const { names, credentials } = tableOfNames();
+    const holder = holderOfName(names, name, owner) ?? holderOfName(credentials, name.toLowerCase(), owner);
     if (holder !== undefined) {
       throw new RequestBuildError(
-        `${source} names the ${kind} '${name}', which this tool reserves for ${
+        `${source} names the ${kind} '${shown(name)}', which this tool reserves for ${
           holder.security
-            ? `the credential of security scheme '${holder.security.scheme}'`
-            : `the ${holder.type} parameter '${holder.key}' (input key '${holder.inputKey}')`
+            ? `the credential of security scheme '${shown(holder.security.scheme)}'`
+            : `the ${holder.type} parameter '${shown(holder.key)}' (input key '${shown(holder.inputKey)}')`
         }`,
         { param: owner.key, inputKey: owner.inputKey, location: owner.type, name, reservedBy: holder.inputKey },
         'RESERVED_NAME',
       );
     }
-    const place = fixed && holderOfName(fixed, name);
+    const place = fixed && placeOfName(fixed, name);
     if (place !== undefined) {
       throw new RequestBuildError(
-        `${source} names the ${kind} '${name}', which ${place} has a value for`,
+        `${source} names the ${kind} '${shown(name)}', which ${place} has a value for`,
         { param: owner.key, inputKey: owner.inputKey, location: owner.type, name },
         'RESERVED_NAME',
       );
@@ -1670,7 +1914,7 @@ function nameClaimer(
     const previous = claimed.get(name);
     if (previous !== undefined && previous !== owner) {
       throw new RequestBuildError(
-        `${source} names the ${kind} '${name}', which the input of ${previous.type} parameter '${previous.key}' (input key '${previous.inputKey}') names too`,
+        `${source} names the ${kind} '${shown(name)}', which the input of ${previous.type} parameter '${shown(previous.key)}' (input key '${shown(previous.inputKey)}') names too`,
         { param: owner.key, inputKey: owner.inputKey, location: owner.type, name, reservedBy: previous.inputKey },
         'RESERVED_NAME',
       );
@@ -1679,19 +1923,50 @@ function nameClaimer(
   };
 }
 
-/**
- * Whether a schema says that no object is a value: by its `type`, `const` or `enum`, by one of `allOf`, or by all of
- * `anyOf` or `oneOf` (`anyOf: [{ type: 'string' }, { type: 'null' }]`). One without any of them says nothing about it.
- */
-function refusesObjects(schema: unknown): boolean {
-  if (!isPlainObject(schema)) return schema === false;
+/** The list a schema has under a keyword, empty where it has none */
+function listOf(schema: Record<string, unknown>, keyword: string): unknown[] {
+  const list = schema[keyword];
+  return Array.isArray(list) ? list : [];
+}
+
+/** Whether a schema says by its own `type`, `const` or `enum` that no object is a value */
+function refusesObjectsItself(schema: Record<string, unknown>): boolean {
   const { type } = schema;
   if (Array.isArray(type) ? !type.includes('object') : typeof type === 'string' && type !== 'object') return true;
   if (Object.hasOwn(schema, 'const') && !isPlainObject(schema['const'])) return true;
-  const members = (keyword: string): unknown[] => (Array.isArray(schema[keyword]) ? schema[keyword] : []);
-  if (members('enum').length > 0 && !members('enum').some(isPlainObject)) return true;
-  if (members('allOf').some(refusesObjects)) return true;
-  return ['anyOf', 'oneOf'].some((keyword) => members(keyword).length > 0 && members(keyword).every(refusesObjects));
+  const values = listOf(schema, 'enum');
+  return values.length > 0 && !values.some(isPlainObject);
+}
+
+/**
+ * Whether a schema says that no object is a value: by itself, by one of `allOf`, or by all of `anyOf` or `oneOf`
+ * (`anyOf: [{ type: 'string' }, { type: 'null' }]`). One without any of them says nothing about it, and neither does one
+ * that comes back to itself. `known` has what each schema of the tool says, so that one used in many places is read
+ * once; they are read with a list of their own, so they can nest as deep as they are given.
+ */
+function refusesObjects(root: unknown, known: Map<object, boolean>): boolean {
+  const refuses = (schema: unknown): boolean => (isPlainObject(schema) ? known.get(schema) === true : schema === false);
+  const open = new Set<object>();
+  const reading: unknown[] = [root];
+  while (reading.length > 0) {
+    const schema = reading[reading.length - 1];
+    if (isPlainObject(schema) && open.has(schema)) {
+      // Its members are read
+      const byAll = ['anyOf', 'oneOf'].map((keyword) => listOf(schema, keyword));
+      known.set(schema, listOf(schema, 'allOf').some(refuses) || byAll.some((list) => list.length > 0 && list.every(refuses)));
+      open.delete(schema);
+    } else if (isPlainObject(schema) && !known.has(schema)) {
+      const refusesItself = refusesObjectsItself(schema);
+      known.set(schema, refusesItself);
+      if (!refusesItself) {
+        open.add(schema);
+        for (const keyword of ['allOf', 'anyOf', 'oneOf']) for (const member of listOf(schema, keyword)) reading.push(member);
+        continue;
+      }
+    }
+    reading.pop();
+  }
+  return refuses(root);
 }
 
 /**
@@ -1699,13 +1974,28 @@ function refusesObjects(schema: unknown): boolean {
  * is `_method=DELETE`), which are the caller's to choose only where the document asks for an object. An empty one makes
  * no names: a host that fills in defaults gives one where a description says `type: integer, default: {}` (GitLab's).
  */
-function assertTakesObject(tool: McpOpenAPITool, mapper: ParameterMapper, value: unknown): void {
+function assertTakesObject(
+  tool: McpOpenAPITool,
+  mapper: ParameterMapper,
+  value: unknown,
+  known: Map<object, boolean>,
+): void {
   const inputs: unknown = tool.inputSchema?.properties;
   if (!isPlainObject(value) || Object.keys(value).length === 0) return;
-  if (!isPlainObject(inputs) || !refusesObjects(ownValue(inputs, mapper.inputKey))) return;
+  if (!isPlainObject(inputs) || !refusesObjects(ownValue(inputs, mapper.inputKey), known)) return;
   throw new RequestBuildError(
-    `${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') takes no object; received ${describeValue(value)}`,
+    `${mapper.type} parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') takes no object; received an object`,
     { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
+    'UNSUPPORTED_VALUE',
+  );
+}
+
+/** Refuses a value for a parameter whose own name is longer than {@link MAX_NAME_LENGTH}: no server takes one */
+function assertNameLength({ key, inputKey, type }: ParameterMapper): void {
+  if (key.length <= MAX_NAME_LENGTH) return;
+  throw new RequestBuildError(
+    `The name of ${type} parameter '${shown(key)}' has ${key.length} characters; a name has at most ${MAX_NAME_LENGTH}`,
+    { param: key, inputKey, location: type },
     'UNSUPPORTED_VALUE',
   );
 }
@@ -1715,7 +2005,7 @@ function bodyMediaType(mapper: ParameterMapper): string {
   const declared: unknown = mapper.serialization?.contentType;
   if (declared !== undefined && declared !== null && typeof declared !== 'string') {
     throw new RequestBuildError(
-      `body parameter '${mapper.key}' (input key '${mapper.inputKey}') has an invalid media type ${describeValue(declared)} in serialization.contentType`,
+      `body parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') has an invalid media type ${describeValue(declared)} in serialization.contentType`,
       { param: mapper.key, inputKey: mapper.inputKey, location: 'body' },
       'INVALID_MEDIA_TYPE',
     );
@@ -1736,6 +2026,11 @@ function sentMediaType(declared: string, value: unknown, isBinaryBody: boolean):
   if (typeof value !== 'string') return 'application/json';
   if (/^(\*|text)\/\*$/.test(essence)) return 'text/plain';
   return /^(\*|text|application)\//.test(essence) ? 'application/json' : 'application/octet-stream';
+}
+
+/** Whether a body in this media type is a form: its fields are written one by one */
+function isFormType(mediaType: string): boolean {
+  return classifyMediaType(mediaType) === 'form' || mediaTypeEssence(mediaType) === 'multipart/form-data';
 }
 
 /** A request body as it is sent */
@@ -1794,7 +2089,12 @@ function writeBody(value: unknown, declared: string, form: FormContext, isBinary
   // text/plain, application/xml, ... : caller-provided string content
   return {
     ...written,
-    body: typeof value === 'object' && value !== null ? jsonText(value, 'body', 'body') : String(value),
+    body:
+      typeof value === 'object' && value !== null
+        ? jsonText(value, 'body', 'body')
+        : value === null
+          ? 'null'
+          : primitiveString(value, 'body', 'body'),
   };
 }
 
@@ -1825,25 +2125,43 @@ function writeMultipart(parts: MultipartPart[], declared: string): WrittenBody {
  */
 const STARTS_WITH_PARAMETERS = /^(?:(?:\.|%2e)?(?:;|%3b)|\};)/i;
 
+/** What a path parameter puts in the path */
+interface PathValue {
+  mapper: ParameterMapper;
+  text: string;
+  /** It stands in the path already: a template can name a parameter more than once */
+  isPlaced: boolean;
+}
+
 /**
  * Refuse a resolved path that leaves the origin, holds a dot segment, or loses a segment its template has. `outline` is
- * the template with a mark for each value: `*`, or `};` for one of style matrix, which starts with a `;` of its own.
+ * the template with a mark for each value: `*`, or `};` for one of style matrix, which starts with a `;` of its own. The
+ * message shows the template and names the parameter: the path holds the values of the others too.
  */
-function assertPathNamesTemplateResource(template: string, outline: string, path: string): void {
-  if (!/^\/(?![/\\])/.test(path)) {
+function assertPathNamesTemplateResource(
+  template: string,
+  outline: string,
+  path: string,
+  values: ReadonlyMap<string, PathValue>,
+): void {
+  const quoted = describeValue(template);
+  const fail = (problem: string, segment: number): never => {
+    // The path has the segments of its template: a value holds no `/`
+    const names = expressionsOf(splitKey(template, '/')[segment]);
+    const mapper = values.get(names[0])?.mapper;
     throw new RequestBuildError(
-      `The request path must start with a single '/': ${describeValue(path)}`,
-      { path: describeValue(path) },
+      `${problem}${mapper ? `: path parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}')` : ''}`,
+      { template: quoted, ...(mapper && { param: mapper.key, inputKey: mapper.inputKey, location: 'path' }) },
       'INVALID_PATH',
     );
+  };
+  if (!/^\/(?![/\\])/.test(path)) {
+    fail(`The request path of the template ${quoted} must start with a single '/'`, path.startsWith('/') ? 1 : 0);
   }
   // A URL parser reads a backslash in an http(s) path as `/`; only a template can hold one (a value with one is refused)
   if (path.includes('\\')) {
-    throw new RequestBuildError(
-      `The request path ${describeValue(path)} holds a backslash, which a URL reads as '/'`,
-      { path: describeValue(path) },
-      'INVALID_PATH',
-    );
+    const problem = `The request path of the template ${quoted} holds a backslash, which a URL reads as '/'`;
+    throw new RequestBuildError(problem, { template: quoted }, 'INVALID_PATH');
   }
   // A value holds no `/`, so both have the same segments
   const outlined = outline.split('/');
@@ -1854,11 +2172,7 @@ function assertPathNamesTemplateResource(template: string, outline: string, path
     const emptyAllowed = index === 0 || (index === lastIndex && outlined[index] === '');
     const name = withoutParameters(segment);
     if (isDotSegment(name) || (name === '' && !emptyAllowed)) {
-      throw new RequestBuildError(
-        `The request path ${describeValue(path)} has an empty or dot segment where its template ${describeValue(template)} names a resource`,
-        { path: describeValue(path), template: describeValue(template) },
-        'INVALID_PATH',
-      );
+      fail(`The request path has an empty or dot segment where its template ${quoted} names a resource`, index);
     }
   });
 }
@@ -1890,12 +2204,40 @@ function assertPathNamesTemplateResource(template: string, outline: string, path
  * as `toString` is never a value. `input` may be `undefined` or `null` (no
  * values); any other non-object is a {@link RequestBuildError}.
  *
- * @throws RequestBuildError when no request can be built; its `code` says why
+ * @throws RequestBuildError when no request can be built; its `code` says why. So does a value that throws while it is
+ * read (a getter, a proxy): `INVALID_INPUT`
  */
 export function buildHttpRequest(
   tool: McpOpenAPITool,
   input: Record<string, unknown>,
   options: BuildHttpRequestOptions = {},
+): BuiltHttpRequest {
+  const progress: BuildProgress = {};
+  try {
+    return composeRequest(tool, input, options, progress);
+  } catch (error) {
+    if (error instanceof RequestBuildError) throw error;
+    const { reading } = progress;
+    throw new RequestBuildError(
+      reading === undefined
+        ? `The request cannot be built: ${reasonOf(error)}`
+        : `The value of ${reading.type} parameter '${shown(reading.key)}' (input key '${shown(reading.inputKey)}') cannot be read: ${reasonOf(error)}`,
+      reading && { param: reading.key, inputKey: reading.inputKey, location: reading.type },
+      'INVALID_INPUT',
+    );
+  }
+}
+
+/** How far a request is built: the entry whose value is being read */
+interface BuildProgress {
+  reading?: ParameterMapper;
+}
+
+function composeRequest(
+  tool: McpOpenAPITool,
+  input: Record<string, unknown>,
+  options: BuildHttpRequestOptions,
+  progress: BuildProgress,
 ): BuiltHttpRequest {
   if (tool === null || typeof tool !== 'object' || tool.metadata === null || typeof tool.metadata !== 'object') {
     throw new RequestBuildError('Tool must be an object with a metadata object', {}, 'INVALID_TOOL');
@@ -1913,7 +2255,7 @@ export function buildHttpRequest(
   const template = readPathKey(tool.metadata.path);
   const { wholeQuery: wholeQueryEntry, reserved, credentialNames } = checkMapper(tool.mapper);
   if (input !== undefined && input !== null && typeof input !== 'object') {
-    throw new RequestBuildError(`Tool input must be an object; received ${describeValue(input)}`, {}, 'INVALID_INPUT');
+    throw new RequestBuildError(`Tool input must be an object; received ${kindOf(input)}`, {}, 'INVALID_INPUT');
   }
   const values: object | undefined = input ?? undefined;
   const unchosen = unchosenCredentials(tool.mapper, values);
@@ -1924,21 +2266,32 @@ export function buildHttpRequest(
     const text = readInput(values, mapper.inputKey);
     if (typeof text !== 'string') continue;
     cookieHeaders.push({ key: mapper.key, text });
-    for (const pair of text.split(';')) {
-      const key = pair.split('=', 1)[0].trim();
+    const names = new Set(text.split(';').map((pair) => pair.split('=', 1)[0].trim().slice(0, MAX_NAME_LENGTH)));
+    for (const key of names) {
       credentialNames.add(wireName({ ...mapper, type: 'cookie', key }));
-      reserved.cookie.set(key, [...(reserved.cookie.get(key) ?? []), { ...mapper, key }]);
+      reserved.cookie.push({ ...mapper, key });
     }
   }
+  const credentialCookies = new Set(reserved.cookie.filter(({ security }) => security).map(({ key }) => key.toLowerCase()));
+  const tables: Partial<Record<keyof ReservedNames, NameTable>> = {};
+  const namesIn = (location: keyof ReservedNames) => (): NameTable =>
+    (tables[location] ??= nameTable(reserved[location]));
 
   const allowPathSlashes = options.allowPathSlashes === true;
-  let path = template.path;
-  let outline = template.path;
+  const repeated = new RepeatedText();
+  // What the schemas of the inputs say about an object, each once
+  const objectRefusals = new Map<object, boolean>();
+  // The text each path parameter with a value puts in the path and in the query behind it
+  const pathValues = new Map<string, PathValue>();
   // The query the document wrote behind the path, sent as it stands there
-  let fixedQuery = template.query;
-  const fixed: TakenNames<string> = { next: new Map() };
-  for (const [name] of readPairs(fixedQuery)) takeName(fixed, name, 'the path of this tool');
-  for (const [name] of readPairs(queryOf(base))) takeName(fixed, name, 'the base URL');
+  const writtenPairs = splitKey(template.query, '&');
+  const fixed: FixedNames = { path: noNames(), base: noNames() };
+  for (const pair of writtenPairs) {
+    // An expression in a name is a part the input chooses
+    const name = nameOfPair(fillExpressions(nameTextOf(pair), () => '{}'));
+    if (name !== undefined) takeName(fixed.path, name, true);
+  }
+  for (const [name] of readPairs(queryOf(base))) takeName(fixed.base, name.toLowerCase(), true);
   const queryPairs: FormPair[] = [];
   // Set when the whole-query parameter's media type is form-urlencoded (its
   // pairs are in queryPairs) or any other (its percent-encoded text)
@@ -1964,14 +2317,14 @@ export function buildHttpRequest(
     // value is rejected too, and nothing is dropped or sent somewhere else
     if (!MAPPER_LOCATIONS.has(mapper.type)) {
       throw new RequestBuildError(
-        `Unknown parameter location ${describeValue(mapper.type)} for '${mapper.key}' (input key '${mapper.inputKey}')`,
+        `Unknown parameter location ${describeValue(mapper.type)} for '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}')`,
         { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
         'INVALID_TOOL',
       );
     }
     if (mapper.security && !SECURITY_LOCATIONS.has(mapper.type)) {
       throw new RequestBuildError(
-        `Security parameter '${mapper.key}' (input key '${mapper.inputKey}') cannot be sent in the ${mapper.type}; credentials go in a header, the query string or a cookie`,
+        `Security parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') cannot be sent in the ${mapper.type}; credentials go in a header, the query string or a cookie`,
         { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
         'INVALID_TOOL',
       );
@@ -1980,14 +2333,17 @@ export function buildHttpRequest(
     // entry written by hand is left out the same way. A whole query's name is not sent.
     if (!mapper.security && !mapper.wholeQuery && credentialNames.has(wireName(mapper))) continue;
 
+    progress.reading = mapper;
     const value = readInput(values, mapper.inputKey);
 
     if (mapper.security) {
       // Security entries apply only when a value was provided, of the alternative chosen; they are never
       // treated as required here (frameworks resolve credentials separately).
       if (value === undefined || value === null || unchosen.has(mapper)) continue;
+      assertNameLength(mapper);
       const formatted = formatSecurityValue(mapper, primitiveString(value, mapper.key, mapper.type));
       if (mapper.type === 'header') {
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(mapper.key, formatted);
         headers[mapper.key] = formatted;
       } else if (mapper.type === 'query') {
@@ -2008,7 +2364,7 @@ export function buildHttpRequest(
     if (isAbsent) {
       if (mapper.required) {
         throw new RequestBuildError(
-          `Required ${mapper.type} parameter '${mapper.key}' (input key '${mapper.inputKey}') is missing`,
+          `Required ${mapper.type} parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') is missing`,
           { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
           'MISSING_PARAMETER',
         );
@@ -2016,7 +2372,10 @@ export function buildHttpRequest(
       continue;
     }
 
-    if (mapper.type !== 'body' && parameterMediaType(mapper) === undefined) assertTakesObject(tool, mapper, value);
+    assertNameLength(mapper);
+    if (mapper.type !== 'body' && parameterMediaType(mapper) === undefined) {
+      assertTakesObject(tool, mapper, value, objectRefusals);
+    }
 
     // every location in MAPPER_LOCATIONS has a case: none is dropped here
     switch (mapper.type) {
@@ -2024,13 +2383,14 @@ export function buildHttpRequest(
         const mediaType = parameterMediaType(mapper);
         const replacement =
           mediaType === undefined
-            ? serializePathValue(mapper, value, allowPathSlashes)
-            : encodePathText(serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper)), mapper, allowPathSlashes);
-        // a function replacement: `$&`, `$1`, ... in a value are literal text
-        path = path.replaceAll(`{${mapper.key}}`, () => replacement);
-        // Only style matrix writes a `;`: that of a value is encoded
-        outline = outline.replaceAll(`{${mapper.key}}`, replacement.startsWith(';') ? '};' : '*');
-        fixedQuery = fixedQuery.replaceAll(`{${mapper.key}}`, () => replacement);
+            ? serializePathValue(mapper, value, allowPathSlashes, repeated)
+            : encodePathText(
+                serializeContent(mapper.key, value, mediaType, 'path', parameterForm(mapper, repeated)),
+                mapper,
+                allowPathSlashes,
+              );
+        // The first entry with a value for a name fills its places
+        if (!pathValues.has(mapper.key)) pathValues.set(mapper.key, { mapper, text: replacement, isPlaced: false });
         break;
       }
 
@@ -2046,23 +2406,25 @@ export function buildHttpRequest(
             if (!isPlainObject(value)) {
               const [received, code] = refusedValue(value);
               throw new RequestBuildError(
-                `Whole-query parameter '${mapper.key}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
+                `Whole-query parameter '${shown(mapper.key)}' is sent as ${FORM_URLENCODED}, which needs an object; received ${received}`,
                 { param: mapper.key, inputKey: mapper.inputKey, location: 'query', contentType: wholeType },
                 code,
               );
             }
-            const claim = nameClaimer(mapper, reserved.query, { fixed });
-            for (const pair of formPairs(value, 'query', parameterForm(mapper, claim))) queryPairs.push(pair);
+            const claim = nameClaimer(mapper, namesIn('query'), { fixed });
+            for (const pair of formPairs(value, 'query', parameterForm(mapper, repeated, claim))) queryPairs.push(pair);
             formWholeQuery = true;
           } else {
             // The serialized value IS the query string, percent-encoded
-            wholeQueryText = percentEncode(serializeContent(mapper.key, value, wholeType, 'query'), mapper.key, 'query');
+            const text = serializeContent(mapper.key, value, wholeType, 'query', { repeated });
+            wholeQueryText = percentEncode(text, mapper.key, 'query');
           }
         } else if (mediaType !== undefined) {
-          queryPairs.push([mapper.key, serializeContent(mapper.key, value, mediaType, 'query', parameterForm(mapper))]);
+          const text = serializeContent(mapper.key, value, mediaType, 'query', parameterForm(mapper, repeated));
+          queryPairs.push([mapper.key, text]);
         } else {
-          const claim = nameClaimer(mapper, reserved.query, { fixed });
-          for (const [k, v, joined] of serializeQueryPairs(mapper, value, claim)) {
+          const claim = nameClaimer(mapper, namesIn('query'), { fixed });
+          for (const [k, v, joined] of serializeQueryPairs(mapper, value, claim, repeated)) {
             queryPairs.push([k, v, mapper.allowReserved, joined]);
           }
         }
@@ -2076,8 +2438,9 @@ export function buildHttpRequest(
         const mediaType = parameterMediaType(mapper);
         const headerValue =
           mediaType === undefined
-            ? serializeHeaderValue(mapper, value)
-            : serializeContent(mapper.key, value, mediaType, 'header', parameterForm(mapper));
+            ? serializeHeaderValue(mapper, value, repeated)
+            : serializeContent(mapper.key, value, mediaType, 'header', parameterForm(mapper, repeated));
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(mapper.key, headerValue);
         headers[mapper.key] = headerValue;
         break;
@@ -2091,7 +2454,7 @@ export function buildHttpRequest(
           // The text of a form is percent-encoded as a whole, as in the query:
           // a server that decodes its cookies gets the form back
           assertCookieName(mapper.key);
-          const text = serializeContent(mapper.key, value, mediaType, 'cookie', parameterForm(mapper));
+          const text = serializeContent(mapper.key, value, mediaType, 'cookie', parameterForm(mapper, repeated));
           const isForm = classifyMediaType(mediaType) === 'form';
           const cookieValue = isForm ? percentEncode(text, mapper.key, 'cookie') : text;
           assertCookieValue(mapper.key, cookieValue, true);
@@ -2100,21 +2463,26 @@ export function buildHttpRequest(
           // Every name sent is checked: the parameter's own name, or each
           // property name of an exploded object (the parameter's is unused),
           // which the input chooses, so none may be a reserved one
-          const claim = nameClaimer(mapper, reserved.cookie, { claimed: inputCookieNames });
-          for (const [name, cookieValueList] of serializeCookieStyle(mapper, value, claim)) {
+          const claim = nameClaimer(mapper, namesIn('cookie'), { claimed: inputCookieNames });
+          for (const [name, cookieValueList] of serializeCookieStyle(mapper, value, claim, repeated)) {
             assertCookieName(name);
             for (const cookieValue of cookieValueList) assertCookieValue(name, cookieValue, true);
             cookieValues[name] = cookieValueList;
           }
         } else {
           assertCookieName(mapper.key);
-          cookieValues[mapper.key] = [formCookieValue(mapper.key, value)];
+          cookieValues[mapper.key] = [formCookieValue(mapper.key, value, credentialCookies, repeated)];
         }
         break;
       }
 
       case 'body': {
         const declared = bodyMediaType(mapper);
+        // The text of a JSON body would leave such a property out without a word; a form refuses it itself
+        const hasNoText = typeof value === 'function' || typeof value === 'symbol';
+        if (hasNoText && !mapper.wholeBody && !isFormType(declared)) {
+          jsonText(value, mapper.key, 'body', { inputKey: mapper.inputKey });
+        }
         hasBody = true;
         contentType = contentType ?? declared;
         // `binary` on a flattened param marks a FILE PART inside a multipart
@@ -2133,6 +2501,8 @@ export function buildHttpRequest(
     }
   }
 
+  progress.reading = undefined;
+
   // A required body is sent though the input gave none of its properties: empty
   const requiredBody = hasBody
     ? undefined
@@ -2143,45 +2513,79 @@ export function buildHttpRequest(
     bodyObject = {};
   }
 
-  // `/f?{field}=x`: the input chooses this name, as it does those of an object, so it cannot be a reserved one either.
-  // A path value holds no `&` (it is encoded), so each pair stays in its place.
-  const nameOf = (pair: string): string | undefined => readPairs(pair)[0]?.[0];
-  const writtenPairs = template.query.split('&');
-  const fixedPairs = fixedQuery.split('&');
-  fixedPairs.forEach((pair, index) => {
-    const name = nameOf(pair);
-    if (name === undefined || name === nameOf(writtenPairs[index])) return;
-    const owner = tool.mapper.find(({ type, key }) => type === 'path' && writtenPairs[index].includes(`{${key}}`));
-    nameClaimer(owner!, reserved.query, { fixed })(name);
+  const place = (name: string): string | undefined => {
+    const value = pathValues.get(name);
+    if (value === undefined) return undefined;
+    if (value.isPlaced) repeated.take(value.text.length, 1, value.mapper.key, 'path');
+    value.isPlaced = true;
+    return value.text;
+  };
+  const path = fillExpressions(template.path, place);
+  const outline = fillExpressions(template.path, (name) => {
+    // Only style matrix writes a `;`: that of a value is encoded
+    const text = pathValues.get(name)?.text;
+    return text?.startsWith(';') ? '};' : text === undefined ? undefined : '*';
   });
 
   // A parameter or a credential with a value takes the place of the pair of its name in the fixed query
   const sentNames = new Set<string | undefined>(queryPairs.map(([name]) => name));
-  fixedQuery = fixedPairs.filter((_pair, index) => !sentNames.has(nameOf(writtenPairs[index]))).join('&');
+  const fixedPairs = writtenPairs
+    .map((written) => {
+      const pair = fillExpressions(written, (expression) => {
+        const text = place(expression);
+        return text === undefined ? undefined : inQuery(text);
+      });
+      const name = nameOfPair(pair);
+      if (name !== undefined && name.length > MAX_NAME_LENGTH) {
+        throw new RequestBuildError(
+          `The query in the path of this tool has a name of ${name.length} characters; a name has at most ${MAX_NAME_LENGTH}`,
+          { location: 'path' },
+          'UNSUPPORTED_VALUE',
+        );
+      }
+      // `/f?{field}=x`: the input chooses this name, as it does those of an object, so it cannot be a reserved one either
+      const chosenBy = expressionsOf(nameTextOf(written)).find((expression) => pathValues.has(expression));
+      if (name !== undefined && chosenBy !== undefined) {
+        nameClaimer(pathValues.get(chosenBy)!.mapper, namesIn('query'), { fixed })(name);
+      }
+      return { written, pair, isReplaced: chosenBy === undefined && sentNames.has(name) };
+    })
+    .filter(({ isReplaced }) => !isReplaced);
+  const fixedQuery = fixedPairs.map(({ pair }) => pair).join('&');
 
-  const unfilled = [path, fixedQuery].filter((part) => part.includes('{')).join('?');
-  if (unfilled !== '') {
+  if (path.includes('{') || fixedQuery.includes('{')) {
+    // As the document writes them, for they hold the values of the other parameters
+    const unfilled = [
+      ...(path.includes('{') ? [template.path] : []),
+      ...(fixedQuery.includes('{') ? [fixedPairs.map(({ written }) => written).join('&')] : []),
+    ].join('?');
+    const names = expressionsOf(unfilled);
+    const missing = names.filter((name) => !pathValues.has(name));
+    const list = missing.length === names.length ? '' : `: ${shown(missing.map((name) => `'{${name}}'`).join(', '))}`;
     throw new RequestBuildError(
-      `Unresolved path parameters remain in '${unfilled}'`,
-      { path: unfilled },
+      `Unresolved path parameters remain in '${shown(unfilled)}'${list}`,
+      { path: printable(shown(unfilled)) },
       'UNRESOLVED_PATH_PARAMETER',
     );
   }
-  assertPathNamesTemplateResource(template.path, outline, path);
+  assertPathNamesTemplateResource(template.path, outline, path, pathValues);
 
   if (bodyObject !== undefined) rawBody = bodyObject;
   // A form body's fields: each one's mapper entry (a flattened body) or the
   // whole body's. A name a field's input chooses may not be another field's.
   const fieldClaimers = new Map<ParameterMapper, (name: string) => void>();
   const bodyForm: FormContext = {
+    repeated,
     ownerFor: (field) => (bodyObject !== undefined ? bodyFields.get(field)! : wholeBodyOwner!),
     claim: (field, name) => {
       // the field's own name, or a whole body (no other field to collide with)
       if (name === field || bodyObject === undefined) return;
       const owner = bodyFields.get(field)!;
-      assertTakesObject(tool, owner, bodyObject[field]);
       let claim = fieldClaimers.get(owner);
-      if (claim === undefined) fieldClaimers.set(owner, (claim = nameClaimer(owner, reserved.body)));
+      if (claim === undefined) {
+        assertTakesObject(tool, owner, bodyObject[field], objectRefusals);
+        fieldClaimers.set(owner, (claim = nameClaimer(owner, namesIn('body'))));
+      }
       claim(name);
     },
   };
@@ -2194,14 +2598,14 @@ export function buildHttpRequest(
     // rejects any other query entry next to a whole-query one)
     if (queryPairs.length > 0) {
       throw new RequestBuildError(
-        `Security parameter '${queryPairs[0][0]}' cannot be added to the query string: whole-query parameter '${wholeQueryEntry!.key}' is serialized as ${wholeQueryEntry!.serialization!.contentType}, which has no name=value pairs to add a credential to; send the credential in a header or a cookie instead`,
+        `Security parameter '${shown(queryPairs[0][0])}' cannot be added to the query string: whole-query parameter '${shown(wholeQueryEntry!.key)}' is serialized as ${shown(wholeQueryEntry!.serialization!.contentType!)}, which has no name=value pairs to add a credential to; send the credential in a header or a cookie instead`,
         { param: queryPairs[0][0], location: 'query', wholeQuery: wholeQueryEntry!.key },
         'WHOLE_QUERY_CONFLICT',
       );
     }
     if (fixedQuery !== '') {
       throw new RequestBuildError(
-        `The query in the path of this tool cannot be combined with whole-query parameter '${wholeQueryEntry!.key}', which is serialized as ${wholeQueryEntry!.serialization!.contentType}, one value without name=value pairs`,
+        `The query in the path of this tool cannot be combined with whole-query parameter '${shown(wholeQueryEntry!.key)}', which is serialized as ${shown(wholeQueryEntry!.serialization!.contentType!)}, one value without name=value pairs`,
         { location: 'query', wholeQuery: wholeQueryEntry!.key },
         'WHOLE_QUERY_CONFLICT',
       );
@@ -2228,6 +2632,9 @@ export function buildHttpRequest(
           .join('&');
     queryString = [fixedQuery, queryString].filter((part) => part !== '').join('&');
   }
+
+  const pathAndQuery = `${path}${queryString ? `?${queryString}` : ''}`;
+  assertBaseNamesAreKept(fixed, pathAndQuery, queryPairs);
 
   // Fold cookies into a single Cookie header — values verbatim, so the
   // header always matches the `cookies` record
@@ -2256,6 +2663,7 @@ export function buildHttpRequest(
   if (hasBody && rawBody !== undefined) {
     // A key of the document's `content` map: it is sent as a header value
     assertHeaderSafe(contentTypeKey, contentType!);
+    progress.reading = wholeBodyOwner;
     const written = writeBody(rawBody, contentType!, bodyForm, binaryBody);
     body = written.body;
     contentType = written.mediaType;
@@ -2270,7 +2678,7 @@ export function buildHttpRequest(
   }
 
   return {
-    url: `${base}${path}${queryString ? `?${queryString}` : ''}`,
+    url: `${base}${pathAndQuery}`,
     method,
     headers: toPlainRecord(headers),
     query: toPlainRecord(query),

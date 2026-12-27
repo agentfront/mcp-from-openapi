@@ -29,6 +29,7 @@ import {
 import { GenerationError } from './errors';
 import { classifyBodyMediaType, classifyMediaType, isXmlMediaType, mediaTypeEssence } from './media-type';
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
+import { isIgnoredHeaderParameter } from './header-names';
 import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { undescribed } from './reference-sites';
@@ -754,9 +755,14 @@ export class ParameterResolver {
         naming.push({ index, scopes: scopes ?? [] });
       }
     });
-    const clientCertificates = [...namings]
-      .filter(([scheme]) => certificateSchemes.has(scheme))
-      .map(([scheme, naming]) => ({ scheme, alternatives: naming.map(({ index }) => index) }));
+    if (!choice) {
+      for (const { scheme, type } of securityRequirements) if (type === 'mutualTLS') certificateSchemes.add(scheme);
+    }
+    // One requirement needs all of its schemes: it is the alternative 0
+    const clientCertificates = [...certificateSchemes].map((scheme) => ({
+      scheme,
+      alternatives: choice ? namings.get(scheme)!.map(({ index }) => index) : [0],
+    }));
     for (const secReq of securityRequirements) {
       const { scheme, type, name: apiKeyName, in: apiKeyIn, scopes } = secReq;
       // A scheme named in several alternative requirements is one credential
@@ -772,9 +778,9 @@ export class ParameterResolver {
         ...(choice && {
           alternatives: naming.map((named) => named.index),
           ...(scopesDiffer && { alternativeScopes: naming.map((named) => named.scopes) }),
-          ...(clientCertificates.length > 0 && { clientCertificates }),
-          ...(optional && { optional }),
         }),
+        ...(clientCertificates.length > 0 && { clientCertificates }),
+        ...(choice && optional && { optional }),
       };
 
       // Determine parameter details based on security type
@@ -857,40 +863,6 @@ export interface IgnoredParameter {
   in: string;
   /** Why it is not an input */
   reason: string;
-}
-
-/**
- * Header parameters a tool never takes: those OpenAPI says to ignore (`Accept`, `Content-Type`, `Authorization`)
- * and those that frame, route or forward a request, which the HTTP client, a credential or a proxy sets
- */
-const IGNORED_HEADER_PARAMETERS: ReadonlySet<string> = new Set([
-  'accept',
-  'content-type',
-  'authorization',
-  'cookie',
-  'host',
-  'content-length',
-  'transfer-encoding',
-  'connection',
-  'keep-alive',
-  'upgrade',
-  'te',
-  'trailer',
-  'expect',
-  'proxy-authorization',
-  'proxy-authenticate',
-  'proxy-connection',
-  'forwarded',
-  'x-original-url',
-  'x-rewrite-url',
-  'x-http-method-override',
-  'x-http-method',
-  'x-method-override',
-]);
-
-function isIgnoredHeaderParameter(name: string): boolean {
-  const lowerCaseName = name.toLowerCase();
-  return IGNORED_HEADER_PARAMETERS.has(lowerCaseName) || lowerCaseName.startsWith('x-forwarded-');
 }
 
 /** The annotations `buildParameterSchema` writes, never taken from the document */

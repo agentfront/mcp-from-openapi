@@ -162,6 +162,7 @@ import {
 } from './base-uri';
 import { ExampleReferences } from './example-references';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
+import { isCredentialHeader } from './header-names';
 import { parseYamlText } from './yaml-document';
 import { MergedReferences, documentOf } from './merged-references';
 import { MAX_COPIED_VALUES, ReferenceLimitError } from './reference-limits';
@@ -242,6 +243,13 @@ type FoundSecurityScheme =
 function sendableScheme(name: string, scheme: Record<string, unknown>): FoundSecurityScheme {
   const found = securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
   if (found !== undefined) return { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  const header = scheme['type'] === 'apiKey' && scheme['in'] === 'header' ? (scheme['name'] as string) : undefined;
+  if (header !== undefined && !isCredentialHeader(header)) {
+    return {
+      problem: `is sent in the header ${describeValue(header)}, which the HTTP client or a proxy sets`,
+      code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME,
+    };
+  }
   // A falsy `scheme` is read as absent, which is `bearer`. Any other value would only be a guess at how to sign in
   const httpScheme = ownProperty(scheme, 'scheme');
   if (scheme['type'] !== 'http' || !httpScheme || typeof httpScheme === 'string') return { name, scheme };
@@ -3856,8 +3864,8 @@ export class OpenAPIToolGenerator {
     const servers = [operation.servers, pathItemServers, document.servers]
       .find((list): list is unknown[] => Array.isArray(list) && list.some(isSpecObject))
       ?.filter(isSpecObject);
-    // A request may have a query in the host's URL, and none in a document's
-    const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
+    // A request may have a query, or a user name and a password, in the host's URL, and none in a document's
+    const mark = /^(?:[^#]*\?|[^/]*\/{2,}[^/?#]*@)/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {
       metadata.servers = servers.map((server) => {
         // OpenAPI 3.2 `name`, when the document gives a string

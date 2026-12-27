@@ -1484,7 +1484,7 @@ describe('parameters defined with content (OpenAPI "Fixed Fields for use with co
       );
 
       expect(error.message).toBe(
-        `query parameter 'p' is sent as application/x-www-form-urlencoded, which needs an object; received "a=1"`,
+        `query parameter 'p' is sent as application/x-www-form-urlencoded, which needs an object; received a string`,
       );
     });
 
@@ -1676,14 +1676,14 @@ describe('whole-query parameters (OpenAPI 3.2 in: querystring)', () => {
     });
 
     it.each([
-      ['a string', 'a=1&b=2', '"a=1&b=2"'],
-      ['an array', [['a', '1']], 'an array'],
-      ['a number', 3, '3'],
-    ])('refuses %s: a form needs an object', (_label, q, shown) => {
+      ['a string', 'a=1&b=2'],
+      ['an array', [['a', '1']]],
+      ['a number', 3],
+    ])('refuses %s: a form needs an object', (kind, q) => {
       const error = buildFailure(() => buildHttpRequest(wholeQueryTool('application/x-www-form-urlencoded'), { q }));
 
       expect(error.message).toBe(
-        `Whole-query parameter 'q' is sent as application/x-www-form-urlencoded, which needs an object; received ${shown}`,
+        `Whole-query parameter 'q' is sent as application/x-www-form-urlencoded, which needs an object; received ${kind}`,
       );
       expect(error.context).toEqual({
         param: 'q',
@@ -2767,7 +2767,7 @@ describe('one media-type classification for content parameters and whole queries
     it.each(FORM_TYPES)('form-encodes an object for %j and refuses a string', (contentType) => {
       expect(sentText(where, contentType, FORM_VALUE)).toBe('a=1&b=x+y');
       expect(refusal(where, contentType, 'a=1')).toContain(
-        'is sent as application/x-www-form-urlencoded, which needs an object; received "a=1"',
+        'is sent as application/x-www-form-urlencoded, which needs an object; received a string',
       );
     });
 
@@ -3133,7 +3133,7 @@ describe('form fields follow their Encoding Object', () => {
     it('refuses a form string for a field that is not an object', () => {
       const error = buildFailure(() => build([field('f', URLENCODED, { contentType: URLENCODED })], { f: 'a=1' }));
 
-      expect(error.message).toBe(`body parameter 'f' is sent as ${URLENCODED}, which needs an object; received "a=1"`);
+      expect(error.message).toBe(`body parameter 'f' is sent as ${URLENCODED}, which needs an object; received a string`);
       expect(error.context).toEqual({ param: 'f', inputKey: 'f', location: 'body', contentType: URLENCODED });
     });
   });

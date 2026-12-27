@@ -55,7 +55,7 @@ If every requirement of an operation is dropped, no way to authenticate is known
 
 A requirement that names a defined scheme but cannot be read is not dropped: the operation makes **no tool**, whatever other requirements it has, `{}` included. Its scopes are something else than a list or a text (`{ login: { read: true } }`; `true`, `null`, `0`, `false`, `""` and `{}` name no scope and are read as none; an entry of a list that is no text is [read by the names it holds](./openapi-versions.md#fields-of-another-type-than-the-specification-gives-them)), or the `scheme` of the `http` scheme it names is neither text nor one of `null`, `0` and `false`, which are read as absent, so `bearer`. `generateTools()` records `INVALID_SECURITY_REQUIREMENT` with the place, and `generateTool()` throws a `GenerationError`. A tool without that requirement would not say that the operation takes another credential, and a host could send one of its own in the wrong place.
 
-A scheme the library cannot send drops the requirements that name it the same way, with an `UNSUPPORTED_SECURITY_SCHEME` diagnostic: a `type` that is none of `apiKey`, `http`, `oauth2`, `openIdConnect`, `mutualTLS` (compared exactly: `HTTP` is not `http`), or an `apiKey` scheme whose `in` is none of `query`, `header`, `cookie` or that has no `name`. Its key is never sent in a place the scheme does not name. `validate()` reports such a scheme as an `INVALID_SECURITY_SCHEME` error, with the values of the declared version (Swagger 2.0: `basic`, `apiKey`, `oauth2`, an `apiKey` in `header` or `query`; `mutualTLS` from OpenAPI 3.1). A `mutualTLS` scheme keeps its tool: the HTTP client presents the certificate (`clientCertificate`), so the tool has no input for it, and an `info` diagnostic says so.
+A scheme the library cannot send drops the requirements that name it the same way, with an `UNSUPPORTED_SECURITY_SCHEME` diagnostic: a `type` that is none of `apiKey`, `http`, `oauth2`, `openIdConnect`, `mutualTLS` (compared exactly: `HTTP` is not `http`), or an `apiKey` scheme whose `in` is none of `query`, `header`, `cookie` or that has no `name`. Its key is never sent in a place the scheme does not name. The same holds for an `apiKey` scheme in a header that the HTTP client or a proxy sets: `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`, `X-Forwarded-*`, `X-HTTP-Method-Override` and the others the generator leaves out as parameters, in any case. `Authorization`, `Cookie`, `Accept` and `Proxy-Authorization` can carry a key. `validate()` reports such a scheme as an `INVALID_SECURITY_SCHEME` error, with the values of the declared version (Swagger 2.0: `basic`, `apiKey`, `oauth2`, an `apiKey` in `header` or `query`; `mutualTLS` from OpenAPI 3.1). A `mutualTLS` scheme keeps its tool: the HTTP client presents the certificate (`clientCertificate`), so the tool has no input for it, and an `info` diagnostic says so.
 
 A scheme map that is present but not a map (`securitySchemes: null`, an array; Swagger 2.0: `securityDefinitions`) defines no scheme: `validate()` reports it (`INVALID_SECURITY_SCHEME`) and every requirement naming a scheme is unsatisfiable, in every version. Only a document with no scheme map at all keeps generating with empty security.
 
@@ -66,7 +66,7 @@ Requirements listed as alternatives (`security: [{ a: [] }, { b: [] }]`) mean `a
 - `metadata.securityAlternatives` lists each requirement object that can be satisfied, in document order (`[]` for `{}`, no authentication); `metadata.security` still lists all their schemes. It is absent for a single requirement object (schemes required together).
 - Each credential mapper entry has `required: false`, `security.alternatives` (the indexes of the alternatives that need it) and `security.optional: true` when one alternative is empty. With `includeSecurityInInput`, the inputs of a choice are not required.
 - A scheme stays one entry when several alternatives name it. When they ask it for different scopes (`[{ oauth: ['admin'] }, { oauth: ['read'] }]`), `security.alternativeScopes` lists the scopes of each alternative in `security.alternatives`, in the same order; `security.scopes` holds those of the first.
-- `security.clientCertificates` names each `mutualTLS` scheme of the choice, which has no mapper entry, with the alternatives that need it.
+- `security.clientCertificates` names each `mutualTLS` scheme, which has no mapper entry, with the alternatives that need it. It is there without a choice too, when the one requirement object names a `mutualTLS` scheme next to a credential (`alternatives: [0]`).
 - `SecurityResolver.resolve` applies only the first alternative whose credentials the context holds, and none when it holds none completely, so a host that holds both `a` and `b` sends one. It asks `customResolver` for each alternative's own scopes, and takes an alternative that needs a client certificate only when the context has a `clientCertificate`. `signRequest` signs only the signature entries of that alternative: pass it what `resolve` returned (`signatureInfo.schemes`) and it signs those without asking the context again. `checkMissingSecurity` reports nothing while one alternative can be applied or one is empty, and otherwise the schemes it could not fill, a `mutualTLS` one included when the context has no `clientCertificate`.
 - `buildHttpRequest` sends the credentials of one alternative when the input gives several (`includeSecurityInInput`): the first it gives completely that needs no client certificate. It cannot know whether there is a certificate, so it keeps the credentials of an alternative that needs one. When the input gives no alternative completely, it sends what it gives.
 
@@ -192,6 +192,8 @@ const context = createSecurityContext({
 // resolved.clientCertificate is set for your HTTP client to use
 ```
 
+`checkMissingSecurity` reports a `mutualTLS` scheme as missing when the context has no `clientCertificate`. An operation that needs nothing but a certificate has no mapper entry to say so: pass the tool's metadata as the third argument ([Checking Missing Auth](#checking-missing-auth)).
+
 ### Custom Headers
 
 For proprietary auth schemes:
@@ -264,6 +266,18 @@ An `http` scheme whose name contains `aws4`, `hmac`, `signature`, `hawk`, or `cu
 
 `apiKeys` and `customHeaders` are read by own keys only (a scheme named `constructor` finds nothing), and `resolve()` throws a `RequestBuildError` for a header or cookie value that cannot be sent, as `buildHttpRequest` does (a token holding a line break). Spread `resolved.headers` after your other headers, so none of them replaces a credential.
 
+What the context gives is checked before it is used, and refused with a `RequestBuildError` that names the scheme and not the value:
+
+- **A credential** is a string (a number or a boolean is sent as its text). An object, a list or a function is refused, also from `customResolver`. An empty one is no credential.
+- **Digest credentials** need a `username`; without one they are missing.
+- **`cookies`** are sent as you write them, with quotes, spaces and commas. A name that is no cookie name is refused, and a value with a `;`, a control character or a character above U+00FF.
+- **A signature** is checked like any header value. `signRequest` needs a `signatureGenerator` only for a tool with a signature-based scheme.
+- **The mapper** has the shape the generator gives it. One that was changed on the way (`security: null`) is an `INVALID_TOOL` error.
+
+### One context for each API
+
+Names of schemes and of keys come from the document. A context with the keys of several APIs lets a document ask for the key of another one by its name (`apiKeys`, `customHeaders`), and any document gets the one `jwt` or `oauth2Token`. Make a context for each document, with the credentials of its API only.
+
 ---
 
 ## Checking Missing Auth
@@ -277,6 +291,12 @@ if (missing.length > 0) {
   console.error('Missing security schemes:', missing);
   // e.g., ["BearerAuth", "ApiKeyAuth"]
 }
+```
+
+Pass `tool.metadata` as the third argument to have the client certificates counted that no mapper entry tells of (an operation secured by `mutualTLS` alone):
+
+```typescript
+const missing = await resolver.checkMissingSecurity(tool.mapper, context, tool.metadata);
 ```
 
 ---
