@@ -110,15 +110,11 @@ export function operationLabel(method: string, path: string): string {
 
 /**
  * The historical path of a path item in validation findings: `/paths/` and
- * the key as written, unescaped, cut past `LEGACY_PATH_KEY_MAX_LENGTH`.
+ * the key as a message shows it (`messageText`), which is as written, its
+ * slashes too, unless it is too long or holds a character no one sees.
  */
 function legacyPathBase(path: string): string {
-  return `/paths/${legacyKey(path)}`;
-}
-
-/** A document key in a historical path: as written, unescaped, cut past `LEGACY_PATH_KEY_MAX_LENGTH`. */
-function legacyKey(key: string): string {
-  return key.length > LEGACY_PATH_KEY_MAX_LENGTH ? `${key.slice(0, LEGACY_PATH_KEY_MAX_LENGTH)}...` : key;
+  return `/paths/${messageText(path)}`;
 }
 
 /** A key of bounded length for a set of document strings (see `diagnosticKey`). */
@@ -905,7 +901,7 @@ export class Validator {
     const { method, operation } = entry;
     const legacyBase = legacyPathBase(path);
     const basePath =
-      entry.source === 'fixed' ? `${legacyBase}/${method}` : `${legacyBase}/additionalOperations/${legacyKey(method)}`;
+      entry.source === 'fixed' ? `${legacyBase}/${method}` : `${legacyBase}/additionalOperations/${messageText(method)}`;
     const pointer = operationPointer(path, entry);
     const label = operationLabel(method, path);
     this.validateFieldTypes(operation, OPERATION_FIELD_TYPES, pointer, context);
@@ -1102,7 +1098,7 @@ export class Validator {
 
   /**
    * Validate parameters. `basePath` is the historical path of the list (path
-   * key unescaped), `pointer` its JSON Pointer.
+   * key with its slashes), `pointer` its JSON Pointer.
    */
   private validateParameters(
     parameters: unknown[],

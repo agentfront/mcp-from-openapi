@@ -1508,7 +1508,7 @@ export class OpenAPIToolGenerator {
    * `path` comes in two forms, like `ValidationErrorDetail.path`: a
    * forwarded validator warning whose code predates OpenAPI 3.2 support
    * (`NO_OPERATION_ID`, `NO_OPERATIONS`) keeps its historical form, the path
-   * key unescaped (`/paths//pets/get/operationId`); every other diagnostic
+   * key with its slashes (`/paths//pets/get/operationId`); every other diagnostic
    * carries an RFC 6901 JSON Pointer (`/paths/~1pets/get`), whose segments
    * are escaped for display and capped, so a capped one does not resolve.
    *

@@ -1627,7 +1627,7 @@ describe('version-aware validation (issue #55)', () => {
         code: 'DIAGNOSTICS_TRUNCATED',
         message: `Only the first ${MAX_DIAGNOSTICS} errors are listed; the document has more`,
       });
-      // historical form, unescaped, with the path key cut
+      // historical form, the slashes of the path key as written, and the key cut
       expect(result.errors![0]).toEqual({
         code: 'MISSING_PARAMETER_NAME',
         path: `/paths/${path.slice(0, LEGACY_PATH_KEY_MAX_LENGTH)}.../get/parameters/0/name`,
@@ -1641,6 +1641,18 @@ describe('version-aware validation (issue #55)', () => {
       expect(warning.message).toBe(`Operation missing operationId: GET /${'p'.repeat(LEGACY_PATH_KEY_MAX_LENGTH - 1)}...`);
       const escaped = await validate(doc('3.0.3', { '/a\u001b[31m\n': { get: { responses: ok } } }));
       expect(escaped.warnings![0].message).toBe('Operation missing operationId: GET /a\\u001b[31m\\u000a');
+    });
+
+    it('writes the characters no one sees as escapes in the historical paths, and any other as it is', async () => {
+      const paths = async (key: string) => {
+        const { errors } = await validate(doc('3.0.3', { [key]: { get: { operationId: 'a' } } }));
+        return errors?.map(({ code, path }) => [code, path]);
+      };
+      const escaped = '/a\\u001b[31m\\u000d\\u000a\\u202e\\u200b\\ud800';
+      expect(await paths('/a\u001b[31m\r\n\u202e\u200b\ud800')).toEqual([['NO_RESPONSES', `/paths/${escaped}/get/responses`]]);
+      const ordinary = '/caf\u00e9/~1/%2F "\\ \u4ef6/\ud83d\ude00/{id}';
+      // A backslash is refused in a path, and shown as it is
+      expect((await paths(ordinary))?.[0]).toEqual(['INVALID_PATH_FORMAT', `/paths/${ordinary}`]);
     });
 
     it('lists the template names no parameter defines up to the cap, over any number of operations', async () => {
