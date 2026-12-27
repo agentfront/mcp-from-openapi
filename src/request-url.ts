@@ -159,12 +159,13 @@ export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): 
 
 /** Why a request cannot be sent to the host of an http(s) URL, or would go to another host than a reader sees in it */
 function authorityProblem(url: string, ofHost: boolean): string | undefined {
-  const authority = url.slice(url.indexOf('//') + 2).split(/[/?#]/, 1)[0];
+  // A URL parser skips every slash before the host
+  const authority = url.replace(/^https?:\/+/i, '').split(/[/?#]/, 1)[0];
   if (authority.includes('\\')) return "has a backslash in its host, which one reader takes as a '/' and another as a part of it";
   if (!ofHost && authority.includes('@')) return 'must not have a user name or a password: pass an explicit baseUrl';
   try {
-    // Parsed for its error only
-    void new URL(url);
+    // Parsed for its error only, with the slash a path begins with: a space the URL ends with would be left out
+    void new URL(`${url}/`);
     return undefined;
   } catch {
     return 'is not a valid URL';

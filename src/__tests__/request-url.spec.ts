@@ -618,7 +618,7 @@ describe('the base URL', () => {
     const urlOf = (baseUrl: string) => () => buildHttpRequest(toolAt('/a'), {}, { baseUrl }).url;
 
     expect(urlOf('https://h\t.test\r\n/v1\n')()).toBe('https://h.test/v1/a');
-    for (const baseUrl of ['https://h.test:99999', 'https://[::1', 'https://h test', 'https://h%00.test']) {
+    for (const baseUrl of ['https://h.test:99999', 'https://[::1', 'https://h test', 'https://h%00.test', 'https://h.test ']) {
       expect(refusal(urlOf(baseUrl))).toMatchObject({
         code: 'INVALID_BASE_URL',
         message: `Base URL '${baseUrl}' is not a valid URL`,
@@ -638,6 +638,8 @@ describe('the base URL', () => {
       message: "Base URL 'https://***@h.test/v1' must not have a user name or a password: pass an explicit baseUrl",
     });
     expect(buildHttpRequest(tool, {}, { baseUrl: url }).url).toBe(`${url}/a`);
+    tool.metadata.servers = [{ url: 'https:///us:pw@h.test/v1' }];
+    expect(refusal(() => buildHttpRequest(tool, {})).code).toBe('INVALID_BASE_URL');
 
     const document = {
       openapi: '3.1.0',

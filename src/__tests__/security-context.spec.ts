@@ -70,6 +70,7 @@ describe('the cookies of the context', () => {
       code: 'INVALID_COOKIE_VALUE',
       message: "Cookie 'sid' of the context has a value with characters that break the Cookie header",
     });
+    await expect(resolver.resolve([], { cookies: { sid: {} as never } })).rejects.toMatchObject({ code: 'INVALID_COOKIE_VALUE' });
     await expect(resolver.resolve([], { cookies: { 'a b': '1' } })).rejects.toMatchObject({
       code: 'INVALID_COOKIE_NAME',
       message: "Invalid cookie name 'a b' in the context",

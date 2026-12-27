@@ -233,7 +233,7 @@ function assertHostCookie(name: string, value: unknown): void {
     throw new RequestBuildError(`Invalid cookie name '${shown(name)}' in the context`, { cookie: name }, 'INVALID_COOKIE_NAME');
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\x00-\x1f\x7f;]|[^\x00-\xff]/.test(String(value))) {
+  if ((value ?? '') !== '' && (!isPrimitive(value) || /[\x00-\x1f\x7f;]|[^\x00-\xff]/.test(String(value)))) {
     throw new RequestBuildError(
       `Cookie '${shown(name)}' of the context has a value with characters that break the Cookie header`,
       { cookie: name },
