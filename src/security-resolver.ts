@@ -1,4 +1,4 @@
-import type { ParameterMapper, SecurityParameterInfo } from './types';
+import type { ParameterMapper, SecurityParameterInfo, SecurityRequirement, ToolMetadata } from './types';
 import {
   assertCookieName,
   assertCookieValue,
@@ -553,19 +553,30 @@ export class SecurityResolver {
    *
    * @param mappers - Parameter mappers from the tool definition
    * @param context - Security context with auth values
+   * @param metadata - The metadata of the tool. A tool that needs a client certificate and nothing else has no
+   * credential entry in its mapper: only its metadata says so
    * @returns Array of missing security scheme names
    */
   async checkMissingSecurity(
     mappers: ParameterMapper[],
-    context: SecurityContext
+    context: SecurityContext,
+    metadata: Pick<ToolMetadata, 'security' | 'securityAlternatives'> = {},
   ): Promise<string[]> {
     const { entries, applied, filled } = await this.credentials(mappers, context);
     // A choice is satisfied by one alternative, or by none when one is empty
     const choice = entries.some((entry) => entry.security!.alternatives !== undefined);
     if (choice && (applied !== undefined || entries.some((entry) => entry.security!.optional))) return [];
+    const hasCertificate = Boolean(context.clientCertificate);
+    const needsNoMore = (alternative: SecurityRequirement[]): boolean =>
+      alternative.every(({ type }) => hasCertificate && type === 'mutualTLS');
+    if (metadata.securityAlternatives?.some(needsNoMore)) return [];
     const unfilled = entries.filter((entry) => !filled(entry)).map((entry) => entry.security!.scheme);
-    const certificates = context.clientCertificate ? [] : clientCertificatesOf(entries).map((certificate) => certificate.scheme);
-    return [...new Set([...unfilled, ...certificates])];
+    if (hasCertificate) return [...new Set(unfilled)];
+    const certificates = [
+      ...clientCertificatesOf(entries),
+      ...(metadata.security ?? []).filter(({ type }) => type === 'mutualTLS'),
+    ];
+    return [...new Set([...unfilled, ...certificates.map(({ scheme }) => scheme)])];
   }
 
   /**

@@ -751,9 +751,14 @@ export class ParameterResolver {
         naming.push({ index, scopes: scopes ?? [] });
       }
     });
-    const clientCertificates = [...namings]
-      .filter(([scheme]) => certificateSchemes.has(scheme))
-      .map(([scheme, naming]) => ({ scheme, alternatives: naming.map(({ index }) => index) }));
+    if (!choice) {
+      for (const { scheme, type } of securityRequirements) if (type === 'mutualTLS') certificateSchemes.add(scheme);
+    }
+    // One requirement needs all of its schemes: it is the alternative 0
+    const clientCertificates = [...certificateSchemes].map((scheme) => ({
+      scheme,
+      alternatives: choice ? namings.get(scheme)!.map(({ index }) => index) : [0],
+    }));
     for (const secReq of securityRequirements) {
       const { scheme, type, name: apiKeyName, in: apiKeyIn, scopes } = secReq;
       // A scheme named in several alternative requirements is one credential
@@ -769,9 +774,9 @@ export class ParameterResolver {
         ...(choice && {
           alternatives: naming.map((named) => named.index),
           ...(scopesDiffer && { alternativeScopes: naming.map((named) => named.scopes) }),
-          ...(clientCertificates.length > 0 && { clientCertificates }),
-          ...(optional && { optional }),
         }),
+        ...(clientCertificates.length > 0 && { clientCertificates }),
+        ...(choice && optional && { optional }),
       };
 
       // Determine parameter details based on security type

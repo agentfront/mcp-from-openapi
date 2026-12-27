@@ -409,7 +409,7 @@ export function entriesByAlternative(entries: readonly ParameterMapper[]): Map<n
   return alternatives;
 }
 
-/** The `mutualTLS` schemes of a choice (`security.clientCertificates`), with the alternatives that need each. Internal. */
+/** The `mutualTLS` schemes of a tool (`security.clientCertificates`), with the alternatives that need each. Internal. */
 export function clientCertificatesOf(entries: readonly ParameterMapper[]): Array<{ scheme: string; alternatives: number[] }> {
   // The generator gives every entry the same list
   const lists = new Set(entries.map((entry) => entry.security?.clientCertificates));

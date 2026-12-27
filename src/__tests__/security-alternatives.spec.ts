@@ -340,3 +340,36 @@ describe('a security scheme map that is present but not a map defines no scheme'
     await expect(generator.generateTools()).resolves.toHaveLength(1);
   });
 });
+
+describe('a client certificate an operation needs without a choice', () => {
+  const resolver = new SecurityResolver();
+  const clientCertificate = { cert: 'c', key: 'k' };
+
+  it('is named by the credential entries of the tool', async () => {
+    const tool = await toolFor([{ certificate: [], partnerKey: [], userToken: [] }]);
+
+    expect(tool.mapper.map((entry) => entry.security?.clientCertificates)).toEqual([
+      [{ scheme: 'certificate', alternatives: [0] }],
+      [{ scheme: 'certificate', alternatives: [0] }],
+    ]);
+    const context = { apiKey: 'k', jwt: 't' };
+    expect(await resolver.checkMissingSecurity(tool.mapper, context)).toEqual(['certificate']);
+    expect(await resolver.checkMissingSecurity(tool.mapper, { ...context, clientCertificate })).toEqual([]);
+    // The other credentials are sent all the same: whether the client has a certificate is not known here
+    expect(buildHttpRequest(tool, { partnerKey: 'k', userToken: 't' }).headers).toEqual({
+      'X-Partner-Key': 'k',
+      Authorization: 'Bearer t',
+    });
+  });
+
+  it('is missing with the metadata of a tool that needs nothing else', async () => {
+    const tool = await toolFor([{ certificate: [] }]);
+
+    expect(tool.mapper).toEqual([]);
+    expect(await resolver.checkMissingSecurity(tool.mapper, {}, tool.metadata)).toEqual(['certificate']);
+    expect(await resolver.checkMissingSecurity(tool.mapper, { clientCertificate }, tool.metadata)).toEqual([]);
+    expect(await resolver.checkMissingSecurity(tool.mapper, {}, {})).toEqual([]);
+    const optional = await toolFor([{ certificate: [] }, {}]);
+    expect(await resolver.checkMissingSecurity(optional.mapper, {}, optional.metadata)).toEqual([]);
+  });
+});

@@ -1341,8 +1341,8 @@ export interface SecurityParameterInfo {
   alternativeScopes?: string[][];
 
   /**
-   * With a choice, each `mutualTLS` scheme the alternatives name, with the alternatives that need it (it has no
-   * mapper entry: the HTTP client presents the certificate)
+   * Each `mutualTLS` scheme the operation needs too, with the alternatives that need it (`[0]` without a choice). It
+   * has no mapper entry: the HTTP client presents the certificate. The same list in every credential entry of a tool
    */
   clientCertificates?: Array<{ scheme: string; alternatives: number[] }>;
 
