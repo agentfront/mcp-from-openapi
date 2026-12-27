@@ -203,6 +203,15 @@ describe('parseYamlText', () => {
       expect(() => parseYamlText(text(200))).toThrow('expand to more than');
     });
 
+    it('counts where it is a part of keys, which become their text', () => {
+      const text = (levels: number) => {
+        const maps = Array.from({ length: levels }, (_, i) => `x${i + 1}: &x${i + 1} {*x${i} : 1, *x${i} : 2}\n`);
+        return `x0: &x0 {a: 1}\n${maps.join('')}y: *x${levels}\n`;
+      };
+      expect(parseYamlText(text(1))).toHaveProperty('y', { '*x0': 2 });
+      for (const levels of [30, 1_100]) expect(() => parseYamlText(text(levels))).toThrow('expand to more than');
+    });
+
     it('is the one its name had last', () => {
       const text = `x: &x ${'t'.repeat(1_000_000)}\ny: &x a\nz: ${uses('*x', 1_000)}\n`;
       expect(parseYamlText(text)).toHaveProperty('z', Array(1_000).fill('a'));

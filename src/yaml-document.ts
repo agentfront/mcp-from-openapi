@@ -161,7 +161,7 @@ interface Mistake {
 /** What a document holds that takes more work than its characters tell, and the first mistake in it */
 interface Findings {
   mistake?: Mistake;
-  /** The characters the aliases repeat */
+  /** The characters the aliases repeat, counted to one more than they may */
   characters: number;
   /** The values the merge keys (`<<: *a`) repeat */
   values: number;
@@ -227,7 +227,8 @@ function readDocument({ contents }: Document.Parsed, text: string): Findings {
         unnamed.delete(target);
         nameTarget(node, target);
       }
-      found.characters += characters.get(target) ?? 0;
+      // An alias of a map of aliases can repeat more than a number can tell, and would then count as nothing
+      found.characters = Math.min(found.characters + (characters.get(target) ?? 0), MAX_REPEATED_CHARACTERS + 1);
       return 1;
     }
     if (node.anchor) {
