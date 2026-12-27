@@ -642,9 +642,11 @@ describe('story: the score needs little more memory than the tools it reads', ()
   const fields = { a: { type: 'string' }, b: { type: 'string' } };
 
   // A note joined to a long text takes no room, until something reads the whole and so writes it out: here for 0.5 GB
+  // The tools have more text than the default budget of a schema allows
+  const maxSchemaNodes = 1e9;
   it.each<[string, GenerateOptions, object]>([
-    ['leaves out properties', { maxProperties: 1 }, uses('Some')],
-    ['cuts off what is too deep', { maxSchemaDepth: 10 }, levels(6, uses('Some'))],
+    ['leaves out properties', { maxSchemaNodes, maxProperties: 1 }, uses('Some')],
+    ['cuts off what is too deep', { maxSchemaNodes, maxSchemaDepth: 10 }, levels(6, uses('Some'))],
   ])('when a note says 90,000 times that the tool %s', (_, options, schema) => {
     const operation = { parameters: [{ name: 'q', in: 'query', schema }], responses: { '200': answer } };
     const document = {

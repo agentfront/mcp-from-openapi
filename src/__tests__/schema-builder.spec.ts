@@ -908,13 +908,15 @@ describe('SchemaBuilder.truncateDepth and the text of a schema', () => {
         context: { maxNodes: 25_000, maxText: 10_000_000 },
       }),
     );
-    for (const maxNodes of [30_000, Infinity, undefined]) expect(SchemaBuilder.truncateDepth(often, 5, { maxNodes })).toEqual(often);
+    for (const maxNodes of [31_000, Infinity, undefined]) expect(SchemaBuilder.truncateDepth(often, 5, { maxNodes })).toEqual(often);
   });
 
   it('counts names, and texts in the value of a keyword', () => {
     for (const schema of [
       { properties: { [text]: {}, [`${text}a`]: {}, [`${text}b`]: {} } },
+      { [`x-${text}`]: 1, [`x-${text}a`]: 1, [`x-${text}b`]: 1 },
       { enum: [text, text, text] },
+      { items: [[text, text, text]] },
       { default: { [text]: [text], a: text } },
     ]) {
       expect(() => SchemaBuilder.truncateDepth(schema as any, 5, { maxNodes: 100 })).toThrow(/characters of text/);

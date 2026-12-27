@@ -822,7 +822,7 @@ describe('schemas that are shared, contain themselves, or are nested deeply', ()
 });
 
 describe('the text of a schema for a client target', () => {
-  const text = 'x'.repeat(400_000);
+  const text = 'x'.repeat(399_000);
 
   it('describes variants by their type once the note repeats a million characters', () => {
     const variants = [{ type: 'object', description: text }, { description: text }, { type: 'object', title: text }, { title: text }, { type: 'string' }];
@@ -841,6 +841,17 @@ describe('the text of a schema for a client target', () => {
       /^Inlining the local \$refs of a schema gives it more than 10000000 characters of text, /,
     );
     expect((inlineLocalRefs(schema(26), { maxNodes: Infinity }) as any).anyOf).toHaveLength(26);
+  });
+
+  it('counts the names of keywords, in the definition and beside the $ref', () => {
+    const named = { [`x-${text}`]: 1 };
+    for (const [note, use] of [
+      [named, {}],
+      [{}, named],
+    ]) {
+      const schema = { $defs: { note }, anyOf: Array.from({ length: 26 }, () => ({ ...use, $ref: '#/$defs/note' })) } as any;
+      expect(() => inlineLocalRefs(schema, { maxNodes: 100 })).toThrow(/characters of text/);
+    }
   });
 
   it('has a budget of a million nodes when none is given', () => {

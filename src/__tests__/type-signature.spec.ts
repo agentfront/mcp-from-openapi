@@ -216,10 +216,22 @@ describe('emitToolTypeScript text', () => {
     );
   });
 
-  it('leaves out a default JSON has no form for, or that there is no room for', () => {
+  it('leaves out a default JSON has no form for', () => {
     const own: any = {};
     own.own = own;
-    for (const value of [own, undefined, NaN, 'x'.repeat(10_000_000)]) expect(declared({ type: 'string', default: value })).toBe('interface TInput {\n  a?: string;\n}');
+    for (const value of [own, undefined, NaN]) expect(declared({ type: 'string', default: value })).toBe('interface TInput {\n  a?: string;\n}');
+  });
+
+  it('leaves out a comment, a default or a literal there is no room for, and what comes after it is unknown', () => {
+    const tooLong = 'x'.repeat(10_000_000);
+    const lines = '\n'.repeat(2_000_000);
+    const escaped = '\u200b'.repeat(2_000_000);
+    for (const property of [{ description: tooLong }, { description: lines }, { description: escaped }, { default: tooLong }, { const: tooLong }, { enum: ['a', escaped] }]) {
+      expect(declared({ type: 'string', ...property })).toBe('interface TInput {\n  a?: unknown;\n}');
+    }
+    for (const description of [`${tooLong}x`, `${lines}${lines}`, escaped]) {
+      expect(emitToolTypeScript('t', description, {}).declaration).toBe(emitToolTypeScript('t', undefined, {}).declaration);
+    }
   });
 
   it('has room for 10 million characters, then types are unknown and without comments', () => {
@@ -230,7 +242,7 @@ describe('emitToolTypeScript text', () => {
     const type = '{ a?: string; b?: string; c?: string; d?: { e?: string } }';
     expect(signature).toBe(`(input?: ${type}) => Promise<${type}>`);
     const comment = `  /** ${long.description} */\n`;
-    const body = `{\n${comment}  a?: string;\n${comment}  b?: unknown;\n  c?: unknown;\n  d?: unknown;\n}`;
+    const body = `{\n${comment}  a?: string;\n  b?: unknown;\n  c?: unknown;\n  d?: unknown;\n}`;
     expect(declaration === `interface TInput ${body}\n\ninterface TOutput ${body}\n\ndeclare function t(input?: TInput): Promise<TOutput>;`).toBe(true);
   });
 

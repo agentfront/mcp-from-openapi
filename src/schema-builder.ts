@@ -699,7 +699,9 @@ export class SchemaBuilder {
     }
     // A tuple-of-tuples `items` element is an array, not a schema: a value
     if (Array.isArray(node)) {
-      return copyJsonValue(node, budget, { label: 'An array in place of a schema' }) as JsonSchema;
+      const list = copyJsonValue(node, budget, { label: 'An array in place of a schema' });
+      chargeTextOf(budget, list);
+      return list as JsonSchema;
     }
 
     chargeBudget(budget);
@@ -742,6 +744,7 @@ export class SchemaBuilder {
     const childDepth = depth + 1;
     for (const key of Object.keys(copyRecord)) {
       const value = copyRecord[key];
+      chargeText(budget, key.length);
       const extension = isExtensionKey(key);
       // A specification extension the document wrote as a `$ref` is given back
       // as written (src/reference-sites.ts); `toJsonSchema` already did so for

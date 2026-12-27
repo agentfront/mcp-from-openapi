@@ -212,7 +212,11 @@ export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSche
     };
     /** Copies the values of `keys` in `copy`, which is made of a schema of the document */
     const copyValues = (copy: SchemaRecord): SchemaRecord => {
-      for (const key of Object.keys(copy)) if (copy[key] !== undefined) copy[key] = copyValue(copy[key], key);
+      for (const key of Object.keys(copy)) {
+        if (copy[key] === undefined) continue;
+        chargeText(budget, key.length);
+        copy[key] = copyValue(copy[key], key);
+      }
       return copy;
     };
 
@@ -264,6 +268,7 @@ export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSche
       const value = copy[key];
       const kind = KEY_KINDS.get(key);
       if (value === undefined) continue;
+      chargeText(budget, key.length);
       if (kind === 'schema' && isSchemaObject(value)) {
         queue({ [key]: value }, copy, followed, depth + 1);
       } else if (kind === 'map' && isSchemaObject(value)) {
