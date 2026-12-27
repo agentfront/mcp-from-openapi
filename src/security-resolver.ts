@@ -2,6 +2,7 @@ import type { ParameterMapper, SecurityParameterInfo } from './types';
 import {
   assertCookieName,
   assertCookieValue,
+  assertHeaderOfTool,
   assertHeaderSafe,
   clientCertificatesOf,
   entriesByAlternative,
@@ -320,6 +321,7 @@ export class SecurityResolver {
 
       // A value that cannot be sent there is refused, as buildHttpRequest refuses it
       if (mapper.type === 'header') {
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(headerName, authValue);
         resolved.headers[headerName] = authValue;
       } else if (mapper.type === 'query') {

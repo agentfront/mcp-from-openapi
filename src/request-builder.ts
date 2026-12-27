@@ -13,6 +13,7 @@ import {
   splitKey,
 } from './request-url';
 import { describeValue, isDotSegment, isHttpToken, isRefusedMethod, setOwnProperty, wireMethod } from 'openapi-spec';
+import { isConnectionHeader, isCredentialHeader } from './header-names';
 import {
   FORM_URLENCODED,
   classifyMediaType,
@@ -743,6 +744,20 @@ export function assertHeaderSafe(name: string, value: string, context: Record<st
       'INVALID_HEADER_VALUE',
     );
   }
+}
+
+/**
+ * Refuses an entry sent in a header a tool has no say in: one the HTTP client writes (`Host`, `Content-Length`), and for
+ * a credential also one that names another host, path or method (`X-HTTP-Method-Override`). The generator makes no such
+ * entry; a tool can be made or changed elsewhere.
+ */
+export function assertHeaderOfTool({ key, inputKey, security }: ParameterMapper): void {
+  if (security ? isCredentialHeader(key) : !isConnectionHeader(key)) return;
+  throw new RequestBuildError(
+    `Header '${shown(key)}' cannot be sent for ${security ? 'a credential' : 'a parameter'} of a tool (input key '${shown(inputKey)}'): the HTTP client or a proxy sets it`,
+    { header: key, inputKey },
+    'INVALID_HEADER_NAME',
+  );
 }
 
 export function assertCookieName(name: string): void {
@@ -2181,6 +2196,7 @@ export function buildHttpRequest(
       assertNameLength(mapper);
       const formatted = formatSecurityValue(mapper, primitiveString(value, mapper.key, mapper.type));
       if (mapper.type === 'header') {
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(mapper.key, formatted);
         headers[mapper.key] = formatted;
       } else if (mapper.type === 'query') {
@@ -2275,6 +2291,7 @@ export function buildHttpRequest(
           mediaType === undefined
             ? serializeHeaderValue(mapper, value)
             : serializeContent(mapper.key, value, mediaType, 'header', parameterForm(mapper, repeated));
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(mapper.key, headerValue);
         headers[mapper.key] = headerValue;
         break;
