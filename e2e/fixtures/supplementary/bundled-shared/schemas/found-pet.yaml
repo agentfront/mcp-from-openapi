@@ -1,0 +1,5 @@
+allOf:
+  - { $ref: pet-base.yaml }
+  - type: object
+    properties:
+      score: { type: number, maximum: 1 }

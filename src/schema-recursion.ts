@@ -9,7 +9,7 @@
  * @module
  */
 import { isReferenceObject } from './types';
-import type { Place } from './schema-resources';
+import type { Place } from './places';
 
 /** A schema, and the schemas it holds or refers to: of a reference, first the one it refers to */
 export interface SchemaNode {

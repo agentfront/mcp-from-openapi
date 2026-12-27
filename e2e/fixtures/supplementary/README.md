@@ -127,6 +127,10 @@ Every root declares four tools, in this order: `getOwner` (`GET /owners/{ownerId
 
 A small API over six files (`openapi.yaml`, `paths/`, `schemas/`) and, as `swagger-cli.json`, the one document that `swagger-cli bundle openapi.yaml` makes of them. That file is not hand-written: it is what `@apidevtools/swagger-cli` 4.0.4 wrote (with `json-schema-ref-parser` 11.7.2), unchanged. `e2e/multi-file.e2e.ts` holds that the bundle gives the tools of the files with the default options, although its pointers percent-encode the braces of a path (`#/paths/~1orders~1%7BorderId%7D/get/...`) and the `parameters` of `getReceipt` are a `$ref` to a list. After a change of the files, write the bundle again with that version.
 
+## A bundled API whose files share a schema (`bundled-shared/`)
+
+A small API over seven files (`openapi.yaml`, `schemas/`) and, as `json-schema-ref-parser-9.1.2.json`, what `$RefParser.bundle('openapi.yaml')` of `@apidevtools/json-schema-ref-parser` 9.1.2 makes of them, indented and otherwise unchanged. `schemas/pet.yaml` and `schemas/found-pet.yaml` share `schemas/pet-base.yaml`, so the bundle refers to the latter as `#/paths/~1pets/get/responses/200/content/application~1json/schema/items/allOf/0`. The `schema` on its way is `{ "$ref": "#/components/schemas/FoundPets" }`: the pointer goes through another `$ref` (issue #172). Versions 10 and later write another pointer for these files, but not for every API: 16.1.4 writes such pointers for DigitalOcean's.
+
 ## The equivalence API (`equivalence/`)
 
 One small API, the Lending Library, written five times with the same meaning. The library reads a Swagger 2.0 document by converting it to OpenAPI 3.0 when it loads it, so these five files are the proof: a correct conversion of `swagger-2.0.yaml` and of `swagger-2.0-split/` gives the tools of `openapi-3.0.yaml`, and the 3.0 form gives those of `openapi-3.1.yaml` and `openapi-3.2.yaml`. Hand-written, not vendored, and not in `oas/sources.json`. The operation ids, parameter names, summaries and descriptions are the same in all five.

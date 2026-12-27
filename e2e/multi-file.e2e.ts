@@ -1390,4 +1390,21 @@ describe('story: the files of an API bundled into one document', () => {
     expect(bundle).toContain('"parameters": {\n          "$ref": "#/paths/~1orders~1%7BorderId%7D/get/parameters"');
     expect(bundle).toContain('schema/properties/paid"');
   });
+
+  // `bundled-shared/`: two schemas share a third one, and older bundlers then write a pointer that goes through a `$ref`
+  it('gives the tools of the files when a pointer goes through another `$ref` (issue #172)', async () => {
+    const folder = fixturePath('supplementary/bundled-shared');
+    const shared = JSON.parse(readFileSync(join(folder, 'json-schema-ref-parser-9.1.2.json'), 'utf8'));
+    const [first] = shared.components.schemas.PetAnswer.properties.pet.allOf;
+    expect(first).toEqual({ $ref: '#/paths/~1pets/get/responses/200/content/application~1json/schema/items/allOf/0' });
+    expect(shared.paths['/pets'].get.responses[200].content['application/json'].schema).toEqual({
+      $ref: '#/components/schemas/FoundPets',
+    });
+
+    const tools = await toolsOf(await OpenAPIToolGenerator.fromJSON(shared));
+    expect(tools).toEqual(await toolsOf(await OpenAPIToolGenerator.fromFile(join(folder, 'openapi.yaml'), FILES)));
+    expect(tools.map(({ name }) => name)).toEqual(['findPets', 'getPet']);
+    const base = at(tools[1], 'outputSchema', 'properties', 'pet', 'allOf', '0');
+    expect(base).toMatchObject({ required: ['id', 'name'], properties: { name: { type: 'string', maxLength: 40 } } });
+  });
 });

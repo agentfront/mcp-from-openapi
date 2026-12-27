@@ -1,0 +1,5 @@
+type: object
+required: [id, name]
+properties:
+  id: { $ref: id.yaml }
+  name: { type: string, maxLength: 40 }

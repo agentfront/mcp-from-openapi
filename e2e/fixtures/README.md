@@ -195,7 +195,11 @@ Three roots and 14 files they share (the files are version-neutral). Every root 
 
 ### A bundled API (`supplementary/bundled/`)
 
-A small API over six files and the one document `swagger-cli bundle` 4.0.4 makes of them (`swagger-cli.json`, unchanged): the only file under `supplementary/` that a program wrote. The story `e2e/multi-file.e2e.ts` holds that both give the same tools.
+A small API over six files and the one document `swagger-cli bundle` 4.0.4 makes of them (`swagger-cli.json`, unchanged): written by a program, as is the one of `bundled-shared/`. The story `e2e/multi-file.e2e.ts` holds that both give the same tools.
+
+### An API with a shared schema, bundled (`supplementary/bundled-shared/`)
+
+A small API over seven files, two of which share a third, and the one document that `json-schema-ref-parser` 9.1.2 makes of them (`json-schema-ref-parser-9.1.2.json`): one of its pointers goes through another `$ref` (issue #172). The same story holds that both give the same tools.
 
 ### The equivalence API (`supplementary/equivalence/`)
 
