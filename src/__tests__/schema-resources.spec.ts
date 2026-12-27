@@ -1,13 +1,15 @@
 /** Where a `#` reference leads by an `$anchor` or `$id` (issue #133); the tools made of it are in schema-references.spec.ts */
 import { referenceFollower } from '../base-uri';
-import { pointerOf, schemaTargets } from '../schema-resources';
+import { pointerOf } from '../places';
+import { throughReferences } from '../pointer-targets';
+import { schemaTargets } from '../schema-resources';
 
 const schemasOf = (schemas: Record<string, unknown>) => ({ openapi: '3.1.0', components: { schemas } });
 
 /** The place each reference of `document` leads to that is read by a name, by the text of the reference */
-const targetsOf = (document: object) =>
+const targetsOf = (document: object, through?: (value: unknown) => object | undefined) =>
   Object.fromEntries(
-    [...schemaTargets(document, referenceFollower())].map(([reference, place]) => [
+    [...schemaTargets(document, referenceFollower(), through)].map(([reference, place]) => [
       (reference as { $ref: string }).$ref,
       pointerOf(place),
     ]),
@@ -40,6 +42,30 @@ describe('schemaTargets', () => {
       '#/$defs/note': `${there}/$defs/note`,
       '#size': `${there}/$defs/s`,
       '#': there,
+    });
+  });
+
+  it('has a pointer go on in what another reference leads to, by a name or from the document (issue #172)', () => {
+    const gift = {
+      $id: 'gift',
+      $defs: { Alias: { $ref: '#/$defs/Note' }, Note: { properties: { id: {} } }, Far: { $ref: '#/components/schemas/Pet' } },
+      items: [
+        { $ref: '#/$defs/Alias/properties/id' },
+        { $ref: '#/$defs/Far/properties/id' },
+        { $ref: '#/$defs/Named/properties/id' },
+        { $ref: '#/$defs/Other/properties/id' },
+      ],
+    };
+    Object.assign(gift.$defs, { Named: { $ref: '#pet' }, Other: { $ref: 'other.json' }, Pet: { $anchor: 'pet', $ref: '#/$defs/Note' } });
+    const document = schemasOf({ Gift: gift, Pet: { properties: { id: {} } } });
+    const [direct, there] = [{ '#/$defs/Note': '/$defs/Note', '#pet': '/$defs/Pet' }, '/components/schemas/Gift'];
+    const expected = Object.fromEntries(Object.entries(direct).map(([ref, at]) => [ref, `${there}${at}`]));
+    expect(targetsOf(document)).toEqual(expected);
+    expect(targetsOf(document, throughReferences())).toEqual({
+      ...expected,
+      '#/$defs/Alias/properties/id': `${there}/$defs/Note/properties/id`,
+      '#/$defs/Far/properties/id': '/components/schemas/Pet/properties/id',
+      '#/$defs/Named/properties/id': `${there}/$defs/Note/properties/id`,
     });
   });
 

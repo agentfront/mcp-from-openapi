@@ -1,0 +1,119 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Clinic",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://clinic.example.com"
+    }
+  ],
+  "paths": {
+    "/pets/{petId}": {
+      "get": {
+        "operationId": "getPet",
+        "summary": "Get a pet",
+        "parameters": [
+          {
+            "name": "petId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Identifier of a pet"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PetAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/pets": {
+      "get": {
+        "operationId": "findPets",
+        "summary": "Find pets",
+        "responses": {
+          "200": {
+            "description": "The pets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundPets"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PetAnswer": {
+        "type": "object",
+        "properties": {
+          "pet": {
+            "allOf": [
+              {
+                "$ref": "#/paths/~1pets/get/responses/200/content/application~1json/schema/items/allOf/0"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "owner": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "FoundPets": {
+        "type": "array",
+        "items": {
+          "allOf": [
+            {
+              "type": "object",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/paths/~1pets~1%7BpetId%7D/get/parameters/0/schema"
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 40
+                }
+              }
+            },
+            {
+              "type": "object",
+              "properties": {
+                "score": {
+                  "type": "number",
+                  "maximum": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

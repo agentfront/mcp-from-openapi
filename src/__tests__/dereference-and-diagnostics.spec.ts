@@ -81,7 +81,7 @@ describe('the internal dereferencer puts the target itself in place of a $ref', 
       ['beside', { $ref: '#/x-parts/target', kept: { also: { $ref: '#/x-parts/target' } } }],
       ['target', { value: 1 }],
       ['toKept', { $ref: '#/x-parts/beside/kept' }],
-      // Through another `$ref`: nothing is there as written
+      // Nothing is there as written: it goes on in what the other `$ref` leads to
       ['through', { $ref: '#/x-parts/beside/value' }],
     ];
     for (const entries of [written, [...written].reverse()]) {
@@ -89,7 +89,7 @@ describe('the internal dereferencer puts the target itself in place of a $ref', 
       expect(parts.beside).toBe(parts.target);
       expect(parts.toKept).toEqual({ also: { value: 1 } });
       expect(parts.toKept.also).toBe(parts.target);
-      expect(parts.through).toEqual({});
+      expect(parts.through).toBe(1);
     }
   });
 

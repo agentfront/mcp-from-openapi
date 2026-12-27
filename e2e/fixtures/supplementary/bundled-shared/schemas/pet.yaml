@@ -1,0 +1,5 @@
+allOf:
+  - { $ref: pet-base.yaml }
+  - type: object
+    properties:
+      owner: { type: string, maxLength: 80 }

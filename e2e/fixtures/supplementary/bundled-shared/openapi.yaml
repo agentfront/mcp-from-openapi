@@ -1,0 +1,30 @@
+openapi: 3.0.3
+info: { title: Clinic, version: 1.0.0 }
+servers: [{ url: https://clinic.example.com }]
+paths:
+  /pets/{petId}:
+    get:
+      operationId: getPet
+      summary: Get a pet
+      parameters:
+        - { name: petId, in: path, required: true, schema: { $ref: schemas/id.yaml } }
+      responses:
+        '200':
+          description: The pet
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PetAnswer' }
+  /pets:
+    get:
+      operationId: findPets
+      summary: Find pets
+      responses:
+        '200':
+          description: The pets
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FoundPets' }
+components:
+  schemas:
+    PetAnswer: { $ref: schemas/pet-answer.yaml }
+    FoundPets: { $ref: schemas/found-pets.yaml }
