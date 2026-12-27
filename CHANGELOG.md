@@ -1,5 +1,9 @@
 ## [2.12.2] - 2026-12-27
 
+### Fixed
+- Count reading the keys beside a $ref towards the limit on references.
+- A pointer that goes through another $ref is followed.
+
 ### Changed
 - A document whose pointers go through more than 1,000,000 other `$ref`s together is refused: loading throws a `ParseError` whose `context.rule` is `too-complex`. It holds for a document that refers to no other.
 
