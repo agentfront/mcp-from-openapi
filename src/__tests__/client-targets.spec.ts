@@ -752,6 +752,38 @@ describe('inlineLocalRefs stays bounded (issue #50)', () => {
   });
 });
 
+describe('the text of a schema for a client target', () => {
+  const text = 'x'.repeat(400_000);
+
+  it('describes variants by their type once the note repeats a million characters', () => {
+    const variants = [{ type: 'object', description: text }, { description: text }, { type: 'object', title: text }, { title: text }, { type: 'string' }];
+    const { description } = collapseRootCompositions({ oneOf: variants } as any) as any;
+    expect(description).toBe(`Accepts one of 5 variants: ${text}; ${text}; type object; variant 4; type string.`);
+
+    const { items } = collapseNestedUnions({ items: { description: 'One.', oneOf: [{ type: 'null' }, ...variants] } } as any) as any;
+    expect(items.description).toContain(`${text}; ${text}; type object; variant 4; type string`);
+  });
+
+  it('counts the texts it inlines, for each $ref to them', () => {
+    const $defs = { note: { description: text } };
+    const schema = (count: number) => ({ $defs, anyOf: Array.from({ length: count }, () => ({ $ref: '#/$defs/note' })) }) as any;
+    expect((inlineLocalRefs(schema(25), { maxNodes: 100 }) as any).anyOf).toHaveLength(25);
+    expect(() => inlineLocalRefs(schema(26), { maxNodes: 100 })).toThrow(
+      /^Inlining the local \$refs of a schema gives it more than 10000000 characters of text, /,
+    );
+    expect((inlineLocalRefs(schema(26), { maxNodes: Infinity }) as any).anyOf).toHaveLength(26);
+  });
+
+  it('has a budget of a million nodes when none is given', () => {
+    const $defs = { list: { enum: Array.from({ length: 1000 }, (_, index) => index) } };
+    const schema = { $defs, prefixItems: Array.from({ length: 1000 }, () => ({ $ref: '#/$defs/list' })) } as any;
+    for (const maxNodes of [undefined, NaN]) {
+      expect(() => applyClientTarget(schema, 'claude', { maxNodes })).toThrow(/node budget of 1000000 /);
+    }
+    expect((applyClientTarget(schema, 'claude', { maxNodes: Infinity }) as any).prefixItems).toHaveLength(1000);
+  });
+});
+
 describe('schemas no value satisfies ({ not: {} }, a false in the document)', () => {
   const NEVER = { not: {} };
 

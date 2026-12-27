@@ -1,9 +1,10 @@
 import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, MAX_VALUE_DEPTH, type CopyBudget } from './json-copy';
+import { chargeBudget, copyJsonValue, mapSlots, MAX_VALUE_DEPTH } from './json-copy';
 import { MCP_HEADER_KEYWORD } from './mcp-header';
 import { isSuccessStatus } from './response-builder';
+import { chargeText, chargeTextOf, schemaBudget, type SchemaBudget } from './schema-builder';
 import { setOwnProperty } from 'openapi-spec';
 
 /**
@@ -29,8 +30,9 @@ export interface ClientTargetOptions {
    * Node budget for inlining local `$ref`s: every JSON value of the inlined
    * schema counts. A definition is inlined once per `$ref` to it, so
    * definitions that reference each other twice expand exponentially; past
-   * the budget a `SchemaError` is thrown. Unbounded when omitted —
-   * `OpenAPIToolGenerator` passes `maxSchemaNodes`.
+   * the budget a `SchemaError` is thrown. It allows 400 characters of text for
+   * each node too, and 10 million in any case. 1,000,000 when omitted,
+   * `Infinity` for no limit; `OpenAPIToolGenerator` passes `maxSchemaNodes`.
    */
   maxNodes?: number;
 }
@@ -125,34 +127,26 @@ export function inlineLocalRefs(schema: JsonSchema, options: ClientTargetOptions
 }
 
 /** The budget of one `inlineLocalRefs`. Internal: with `inlineWithin`, its caller knows what it copied */
-export function inliningBudget(limit: number | undefined): CopyBudget {
-  const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
-  return {
-    maxNodes,
-    nodes: 0,
-    exceeded: () => {
-      throw new SchemaError(
-        `Inlining the local $refs of a schema exceeds the node budget of ${maxNodes} (maxSchemaNodes): a ` +
-          `definition is inlined once per $ref to it, so definitions that reference each other expand into more ` +
-          `nodes than allowed.`,
-        { maxNodes },
-      );
-    },
-  };
+export function inliningBudget(limit: number | undefined): SchemaBudget {
+  return schemaBudget(limit, {
+    nodes: (maxNodes) =>
+      `Inlining the local $refs of a schema exceeds the node budget of ${maxNodes} (maxSchemaNodes): a ` +
+      `definition is inlined once per $ref to it, so definitions that reference each other expand into more ` +
+      `nodes than allowed.`,
+    text: 'Inlining the local $refs of a schema',
+  });
 }
 
 /** `inlineLocalRefs` within `budget`. Internal */
-export function inlineWithin(schema: JsonSchema, budget: CopyBudget): JsonSchema {
+export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSchema {
   /* c8 ignore next -- guard for degenerate root schemas */
   if (!isSchemaObject(schema)) return schema;
 
   // A value not walked as a schema: copied, so occurrences share nothing, and counted
   const copyValue = (value: unknown, key: string): unknown => {
-    if (value === null || typeof value !== 'object') {
-      chargeBudget(budget);
-      return value;
-    }
-    return copyJsonValue(value, budget, { label: `The \`${key}\` value of a schema` });
+    const copy = copyJsonValue(value, budget, { label: `The \`${key}\` value of a schema` });
+    chargeTextOf(budget, copy);
+    return copy;
   };
   // `replaced`: keys an enclosing `$ref`'s siblings overwrite — left as
   // `undefined` placeholders (which keep their position), neither copied nor
@@ -249,6 +243,7 @@ export function inlineWithin(schema: JsonSchema, budget: CopyBudget): JsonSchema
         chargeBudget(budget);
         const mapped: SchemaRecord = {};
         for (const [name, sub] of Object.entries(value)) {
+          chargeText(budget, name.length);
           setOwnProperty(mapped, name, inline(sub as JsonSchema, seenPointers, depth + 1));
         }
         copy[key] = mapped;
@@ -351,18 +346,30 @@ function keptVariant(members: unknown[]): number {
   return Math.max(0, success === -1 ? accepting.indexOf(true) : success);
 }
 
-function describeVariants(members: unknown[]): string {
+/**
+ * The characters the notes about variants may repeat, in all of one schema. Those of real APIs repeat a few hundred: it
+ * is for a long description that thousands of variants share
+ */
+const MAX_NOTE_TEXT = 1_000_000;
+
+/** What the notes of one schema may still repeat */
+interface NoteText {
+  left: number;
+}
+
+/** What each variant is: its title, description or type, the first that the notes still have room for */
+function describeVariants(members: unknown[], notes: NoteText): string {
   return members
     .map((member, index) => {
       /* c8 ignore next -- boolean union members are degenerate and rare */
       if (!isSchemaObject(member)) return `variant ${index + 1}`;
-      const record = member as SchemaRecord;
-      return (
-        (typeof record['title'] === 'string' && record['title']) ||
-        (typeof record['description'] === 'string' && record['description']) ||
-        (typeof record['type'] === 'string' && `type ${record['type']}`) ||
-        `variant ${index + 1}`
+      const { title, description, type } = member;
+      const text = [title, description, typeof type === 'string' && type !== '' && `type ${type}`].find(
+        (value): value is string => typeof value === 'string' && value !== '' && value.length <= notes.left,
       );
+      if (text === undefined) return `variant ${index + 1}`;
+      notes.left -= text.length;
+      return text;
     })
     .join('; ');
 }
@@ -400,7 +407,7 @@ export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
         ...rest,
         description: `${
           typeof rest['description'] === 'string' ? `${rest['description']} ` : ''
-        }Accepts one of ${members.length} variants: ${describeVariants(members)}.`,
+        }Accepts one of ${members.length} variants: ${describeVariants(members, { left: MAX_NOTE_TEXT })}.`,
         'x-variants': members,
       } as JsonSchema;
     }
@@ -417,6 +424,7 @@ export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
  * and document the other omitted alternatives; `allOf` merges.
  */
 export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
+  const notes: NoteText = { left: MAX_NOTE_TEXT };
   return walkSchema(schema, (node) => {
     // Fixpoint: unwrapping one union can expose another (a nullable wrapper
     // whose member is itself a union, a kept variant carrying its own anyOf).
@@ -466,6 +474,7 @@ export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
             omitted.length > 0
               ? `${omitted.length} alternative schema variant(s) omitted for client compatibility: ${describeVariants(
                   omitted,
+                  notes,
                 )}.`
               : undefined;
           const merged = { ...first, ...rest };

@@ -1060,6 +1060,19 @@ describe('toJsonSchema remembers what is too large, for conversions that share a
   });
 });
 
+describe('toJsonSchema when the schemas in reach are more than the budget', () => {
+  it('stops at the budget, also when a schema met again could not be looked up', () => {
+    const root: any = { properties: {} };
+    // Holds what holds it, so whether it can be used again is a question about all the schemas in reach
+    const again = { items: root };
+    const wide = (levels: number): object =>
+      levels === 0 ? { type: 'string' } : { properties: { a: wide(levels - 1), b: wide(levels - 1), c: wide(levels - 1) } };
+    root.properties = { a: again, b: again, c: wide(5) };
+    expect(() => toJsonSchema(root, { maxNodes: 100 })).toThrow(/node budget of 100 /);
+    expect(toJsonSchema(root, { maxNodes: 2000 })).toMatchObject({ properties: { a: { items: {} }, b: { items: {} } } });
+  });
+});
+
 describe('toJsonSchema and the node budget of maps', () => {
   const names = (count: number) => Array.from({ length: count }, (_, index) => `k${index}`);
   const mapOf = <T>(count: number, value: T) => Object.fromEntries(names(count).map((name) => [name, value]));

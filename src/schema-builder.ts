@@ -1,6 +1,6 @@
 import type { JSONSchema } from 'zod/v4/core';
 import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, type CopyBudget } from './json-copy';
+import { chargeBudget, copyJsonValue, mapSlots, measure, type CopyBudget } from './json-copy';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
@@ -16,7 +16,9 @@ export interface TruncateDepthOptions {
    * schema objects, each of their keywords' values, and everything inside
    * those (`default`, `examples`, `enum`, `required`, `x-*`, ...), a hole in
    * an array counting as the `null` it serializes as; a `SchemaError` is
-   * thrown as soon as it would contain more. Unbounded when omitted.
+   * thrown as soon as it would contain more. It allows 400 characters of text
+   * for each node too, and 10 million in any case. 1,000,000 when omitted,
+   * `Infinity` for no limit.
    */
   maxNodes?: number;
 }
@@ -162,24 +164,76 @@ export const TRUNCATION_NOTE = '[Truncated: nested schema exceeds maxSchemaDepth
 /** Keywords whose subschema a value must not match (`not`) or only selects a branch (`if`) */
 const NEGATED_OR_CONDITIONAL_KEYWORDS: ReadonlySet<string> = new Set(['not', 'if']);
 
-/** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
-export function truncationBudget(limit: number | undefined): CopyBudget {
-  const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
+/**
+ * The characters of text a schema may hold for each node it may have: a long description that a thousand properties share
+ * is a thousand nodes, and is written a thousand times. Microsoft Graph's tools have about 124.
+ */
+const TEXT_PER_NODE = 400;
+
+/** The text a schema may hold whatever its node budget: a small one says how many values it has, not how long they are */
+const MIN_SCHEMA_TEXT = DEFAULT_MAX_SCHEMA_NODES * TEXT_PER_NODE;
+
+/** The node budget of a function called on its own, without `maxNodes`: about a second of work */
+const DEFAULT_MAX_NODES = 1_000_000;
+
+/** A node budget that counts the text of the schema being made too: names, and values that are texts */
+export interface SchemaBudget extends CopyBudget {
+  readonly maxText: number;
+  text: number;
+  /** Throw: the schema holds more than `maxText` characters */
+  readonly tooLong: () => never;
+}
+
+/** The budget for making one schema of at most `limit` nodes (`Infinity`: no limit), with the messages past its limits */
+export function schemaBudget(
+  limit: number | undefined,
+  message: { nodes: (maxNodes: number) => string; text: string },
+): SchemaBudget {
+  const given = typeof limit !== 'number' || Number.isNaN(limit) ? DEFAULT_MAX_NODES : limit;
+  const maxNodes = Math.max(1, Math.floor(given));
+  const maxText = Math.max(MIN_SCHEMA_TEXT, maxNodes * TEXT_PER_NODE);
   return {
     maxNodes,
     nodes: 0,
+    maxText,
+    text: 0,
     exceeded: () => {
+      throw new SchemaError(message.nodes(maxNodes), { maxNodes });
+    },
+    tooLong: () => {
       throw new SchemaError(
-        `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
-          `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
-        { maxNodes },
+        `${message.text} gives it more than ${maxText} characters of text, the most a node budget of ${maxNodes} ` +
+          `(maxSchemaNodes) allows: many of its schemas share a long text, and each holds it. Shorten the text, lower ` +
+          `maxSchemaDepth or raise maxSchemaNodes.`,
+        { maxNodes, maxText },
       );
     },
   };
 }
 
+/** Charge `length` characters against `budget` */
+export function chargeText(budget: SchemaBudget, length: number): void {
+  if ((budget.text += length) > budget.maxText) budget.tooLong();
+}
+
+/** Charge the text of a copied keyword value against `budget`: its nodes are charged, so it is no longer than those allow */
+export function chargeTextOf(budget: SchemaBudget, value: unknown): void {
+  if (typeof value === 'string') chargeText(budget, value.length);
+  else if (isObject(value)) chargeText(budget, measure([value]).text);
+}
+
+/** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
+export function truncationBudget(limit: number | undefined): SchemaBudget {
+  return schemaBudget(limit, {
+    nodes: (maxNodes) =>
+      `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
+      `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
+    text: 'Depth truncation of a schema',
+  });
+}
+
 /** `SchemaBuilder.truncateDepth` within `budget`. Internal */
-export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: CopyBudget): JsonSchema {
+export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: SchemaBudget): JsonSchema {
   const known: TruncationNotes = { loosened: new WeakSet(), held: new WeakMap() };
   return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, known);
 }
@@ -534,9 +588,9 @@ export class SchemaBuilder {
    * itself, even when the input reuses one subschema — or one value, such as a
    * `default` that a `$ref` resolved — in several places. `options.maxNodes`
    * caps the size of that tree — a `SchemaError` is thrown as soon as it would
-   * contain more nodes (unbounded when omitted). A value nested more than 1000
-   * levels deep, or circular, cannot be a JSON value: it throws, or (a cycle)
-   * loses the reference back.
+   * contain more nodes (1,000,000 when omitted) or text. A value nested more
+   * than 1000 levels deep, or circular, cannot be a JSON value: it throws, or
+   * (a cycle) loses the reference back.
    */
   static truncateDepth(schema: JsonSchema, maxDepth: number, options: TruncateDepthOptions = {}): JsonSchema {
     return truncateWithin(schema, maxDepth, truncationBudget(options.maxNodes));
@@ -586,7 +640,7 @@ export class SchemaBuilder {
     node: JsonSchema,
     depth: number,
     maxDepth: number,
-    budget: CopyBudget,
+    budget: SchemaBudget,
     known: TruncationNotes,
   ): JsonSchema {
     if (!node || typeof node !== 'object') {
@@ -651,13 +705,18 @@ export class SchemaBuilder {
       }
       if (!isObject(value)) {
         chargeBudget(budget);
+        chargeTextOf(budget, value);
         continue;
       }
       const kind = depth < maxDepth ? kinds.get(key) : undefined;
       if (kind === 'map' && !Array.isArray(value)) {
         chargeBudget(budget);
         const mapped: Record<string, JsonSchema> = {};
-        for (const [name, sub] of Object.entries(value as Record<string, JsonSchema>)) {
+        const entries = Object.entries(value as Record<string, JsonSchema>);
+        // One with more entries than fit has been listed: that work counts too
+        if (budget.nodes + entries.length > budget.maxNodes) chargeBudget(budget, entries.length);
+        for (const [name, sub] of entries) {
+          chargeText(budget, name.length);
           setOwnProperty(mapped, name, this.truncateDepthRecursive(sub, childDepth, maxDepth, budget, known));
         }
         copyRecord[key] = mapped;
@@ -677,6 +736,7 @@ export class SchemaBuilder {
           label: `The \`${key}\` value of a schema`,
           asWritten: extension,
         });
+        chargeTextOf(budget, copyRecord[key]);
       }
     }
     const isLoosened = (value: unknown): boolean => known.loosened.has(value as object);

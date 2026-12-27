@@ -190,6 +190,30 @@ describe('emitToolTypeScript type printing', () => {
   });
 });
 
+describe('emitToolTypeScript text', () => {
+  const declared = (property: object, options?: any): string =>
+    emitToolTypeScript('t', undefined, { type: 'object', properties: { a: property } } as JsonSchema, undefined, options)
+      .declaration.split('\n\ntype TOutput')[0];
+
+  it('leaves out a default JSON has no form for, or that there is no room for', () => {
+    const own: any = {};
+    own.own = own;
+    for (const value of [own, undefined, NaN, 'x'.repeat(10_000_000)]) expect(declared({ type: 'string', default: value })).toBe('interface TInput {\n  a?: string;\n}');
+  });
+
+  it('has room for 10 million characters, then types are unknown and without comments', () => {
+    const long = { type: 'string', description: 'x'.repeat(6_000_000) };
+    const properties = { a: long, b: long, c: long, d: { type: 'object', properties: { e: long } } };
+    const { signature, declaration } = emitToolTypeScript('t', undefined, { type: 'object', properties } as any, { type: 'object', properties } as any);
+    // The signature has no comments
+    const type = '{ a?: string; b?: string; c?: string; d?: { e?: string } }';
+    expect(signature).toBe(`(input?: ${type}) => Promise<${type}>`);
+    const comment = `  /** ${long.description} */\n`;
+    const body = `{\n${comment}  a?: string;\n${comment}  b?: unknown;\n  c?: unknown;\n  d?: unknown;\n}`;
+    expect(declaration === `interface TInput ${body}\n\ninterface TOutput ${body}\n\ndeclare function t(input?: TInput): Promise<TOutput>;`).toBe(true);
+  });
+});
+
 describe('emitToolTypeScript assembly', () => {
   it('builds the signature parameter form from the input schema', () => {
     expect(sig({ type: 'object', properties: {} })).toBe('() => Promise<unknown>');

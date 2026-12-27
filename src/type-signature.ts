@@ -8,6 +8,7 @@
  * type — consumers that wrap results (e.g. `{status, ok, data, error}`) must
  * wrap the type themselves.
  */
+import { jsonLength } from './json-length';
 import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 
@@ -35,6 +36,16 @@ export interface TypeSignatureOptions {
 }
 
 const DEFAULT_MAX_DEPTH = 8;
+
+/**
+ * The characters one schema may take as a type, once in the signature and once in the declaration. Past it types are
+ * `unknown` and without comments. The largest tool we know has 5 million as JSON, and a type is mostly shorter
+ */
+const MAX_TYPE_TEXT = 10_000_000;
+
+/** What a type takes besides its names, literals and comments: `unknown`, or its brackets and what separates it */
+const TYPE_TEXT = 8;
+
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 type SchemaRecord = Record<string, unknown>;
@@ -45,6 +56,19 @@ interface PrintContext {
   /** Ancestor schemas on the current path — true cycles collapse to `unknown`,
    * diamond-shared nodes still print fully. */
   stack: Set<object>;
+  /** The characters the type may still take */
+  left: number;
+}
+
+/** The context for one schema */
+function contextFor(mode: PrintContext['mode'], maxDepth: number): PrintContext {
+  return { mode, maxDepth, stack: new Set(), left: MAX_TYPE_TEXT };
+}
+
+/** `text`, counted against what the type may take */
+function counted(text: string, ctx: PrintContext): string {
+  ctx.left -= text.length;
+  return text;
 }
 
 /**
@@ -114,24 +138,35 @@ function escapeJsdoc(text: string): string {
   return text.replace(/\*\//g, '*\\/');
 }
 
+/** `text` as the lines of a comment */
+function commentLines(text: string): string[] {
+  return escapeJsdoc(text).split('\n');
+}
+
+/** `value` as JSON, or `undefined` when it has no such form or one longer than `maxLength` */
+function shortJson(value: unknown, maxLength: number): string | undefined {
+  try {
+    return jsonLength(value, (text) => text.length + 2) > maxLength ? undefined : JSON.stringify(value);
+  } catch {
+    // It holds itself, or is nested too deeply to write
+    return undefined;
+  }
+}
+
 /** JSDoc lines for a property in pretty mode (description, @format, @default,
- * @deprecated) — empty array when there is nothing to say. */
-function jsdocLines(prop: unknown): string[] {
-  if (!isSchemaRecord(prop)) {
+ * @deprecated) — empty array when there is nothing to say, or no room left. */
+function jsdocLines(prop: unknown, ctx: PrintContext): string[] {
+  if (!isSchemaRecord(prop) || ctx.left <= 0) {
     return [];
   }
-  const lines: string[] = [];
   const description = prop['description'];
-  if (typeof description === 'string' && description !== '') {
-    // One by one: a call takes no more than about 120,000 arguments
-    for (const line of escapeJsdoc(description).split('\n')) lines.push(line);
-  }
+  const lines = typeof description === 'string' && description !== '' ? commentLines(description) : [];
   const format = prop['format'];
   if (typeof format === 'string' && format !== '') {
     lines.push(`@format ${escapeJsdoc(format)}`);
   }
   if ('default' in prop && !(typeof prop['default'] === 'number' && !Number.isFinite(prop['default']))) {
-    const rendered = JSON.stringify(prop['default']);
+    const rendered = shortJson(prop['default'], ctx.left);
     if (rendered !== undefined) {
       lines.push(`@default ${escapeJsdoc(rendered)}`);
     }
@@ -174,7 +209,8 @@ function typeExpr(schema: unknown, ctx: PrintContext, depth: number, indent: str
   if (ctx.stack.has(schema)) {
     return 'unknown';
   }
-  if (depth >= ctx.maxDepth) {
+  ctx.left -= TYPE_TEXT;
+  if (depth >= ctx.maxDepth || ctx.left <= 0) {
     return 'unknown';
   }
   if (schema['$ref'] !== undefined) {
@@ -196,7 +232,7 @@ function typeExprInner(r: SchemaRecord, ctx: PrintContext, depth: number, indent
   if ('const' in r) {
     const rendered = literalOf(r['const']);
     if (rendered !== 'unknown') {
-      return rendered;
+      return counted(rendered, ctx);
     }
     // non-primitive const: fall through to structural rules
   }
@@ -205,7 +241,7 @@ function typeExprInner(r: SchemaRecord, ctx: PrintContext, depth: number, indent
     if (enumMembers.length === 0) {
       return 'unknown';
     }
-    return dedupe(enumMembers.map(literalOf)).join(' | ');
+    return counted(dedupe(enumMembers.map(literalOf)).join(' | '), ctx);
   }
 
   // Nullable wrapper produced by toJsonSchema: anyOf [X, {type:'null'}]
@@ -314,7 +350,8 @@ function objectExpr(r: SchemaRecord, ctx: PrintContext, depth: number, indent: s
   const suffix = extra !== undefined ? ` & Record<string, ${extra}>` : '';
   if (ctx.mode === 'compact') {
     const members = entries.map(
-      ([key, prop]) => `${quoteKey(key)}${required.has(key) ? '' : '?'}: ${typeExpr(prop, ctx, depth + 1, indent)}`,
+      ([key, prop]) =>
+        `${counted(quoteKey(key), ctx)}${required.has(key) ? '' : '?'}: ${typeExpr(prop, ctx, depth + 1, indent)}`,
     );
     return `{ ${members.join('; ')} }${suffix}`;
   }
@@ -322,11 +359,11 @@ function objectExpr(r: SchemaRecord, ctx: PrintContext, depth: number, indent: s
   const inner = indent + '  ';
   let body = '{\n';
   for (const [key, prop] of entries) {
-    const doc = jsdocLines(prop);
+    const doc = jsdocLines(prop, ctx);
     if (doc.length > 0) {
-      body += renderJsdoc(doc, inner);
+      body += counted(renderJsdoc(doc, inner), ctx);
     }
-    body += `${inner}${quoteKey(key)}${required.has(key) ? '' : '?'}: ${typeExpr(prop, ctx, depth + 1, inner)};\n`;
+    body += `${counted(inner + quoteKey(key), ctx)}${required.has(key) ? '' : '?'}: ${typeExpr(prop, ctx, depth + 1, inner)};\n`;
   }
   body += `${indent}}`;
   return `${body}${suffix}`;
@@ -363,8 +400,8 @@ function isPlainObjectBody(schema: unknown): boolean {
 }
 
 /** Emit a named root type: `interface` for plain object bodies, alias otherwise. */
-function namedRoot(name: string, schema: unknown, ctx: PrintContext): string {
-  const expr = typeExpr(schema, ctx, 0, '');
+function namedRoot(name: string, schema: unknown, maxDepth: number): string {
+  const expr = typeExpr(schema, contextFor('pretty', maxDepth), 0, '');
   return isPlainObjectBody(schema) ? `interface ${name} ${expr}` : `type ${name} = ${expr};`;
 }
 
@@ -400,7 +437,8 @@ function paramList(inputSchema: unknown, typeText: string): string {
 }
 
 /** Root output anyOf variants (one per response) annotated from x-status-code / x-content-type. */
-function outputVariantsDeclaration(name: string, variants: unknown[], ctx: PrintContext): string {
+function outputVariantsDeclaration(name: string, variants: unknown[], maxDepth: number): string {
+  const ctx = contextFor('pretty', maxDepth);
   const lines = variants.map((member) => {
     let comment = '';
     if (isSchemaRecord(member)) {
@@ -409,7 +447,7 @@ function outputVariantsDeclaration(name: string, variants: unknown[], ctx: Print
         const contentType = member['x-content-type'];
         // Content types like `*/*` would terminate the comment unescaped
         const ct = typeof contentType === 'string' ? ` (${escapeJsdoc(contentType)})` : '';
-        comment = `/** status ${escapeJsdoc(String(status))}${ct} */ `;
+        comment = counted(`/** status ${escapeJsdoc(String(status))}${ct} */ `, ctx);
       }
     }
     return `  | ${comment}${typeExpr(member, ctx, 1, '  ')}`;
@@ -432,11 +470,19 @@ export function emitToolTypeScript(
     typeof options.maxDepth === 'number' && Number.isFinite(options.maxDepth)
       ? Math.max(1, Math.floor(options.maxDepth))
       : DEFAULT_MAX_DEPTH;
-  const compact: PrintContext = { mode: 'compact', maxDepth, stack: new Set() };
-  const pretty: PrintContext = { mode: 'pretty', maxDepth, stack: new Set() };
+  return printTool(toolName, description, inputSchema, outputSchema, maxDepth);
+}
 
-  const inputCompact = typeExpr(inputSchema, compact, 0, '');
-  const outputCompact = outputSchema === undefined ? 'unknown' : typeExpr(outputSchema, compact, 0, '');
+function printTool(
+  toolName: string,
+  description: string | undefined,
+  inputSchema: JsonSchema,
+  outputSchema: JsonSchema | undefined,
+  maxDepth: number,
+): ToolTypeScriptInfo {
+  const compactType = (schema: JsonSchema): string => typeExpr(schema, contextFor('compact', maxDepth), 0, '');
+  const inputCompact = compactType(inputSchema);
+  const outputCompact = outputSchema === undefined ? 'unknown' : compactType(outputSchema);
   const signature = `${paramList(inputSchema, inputCompact)} => Promise<${outputCompact}>`;
 
   const base = toPascalIdentifier(toolName);
@@ -445,10 +491,10 @@ export function emitToolTypeScript(
   const blocks: string[] = [];
 
   if (typeof description === 'string' && description !== '') {
-    blocks.push(renderJsdoc(escapeJsdoc(description).split('\n'), '').trimEnd());
+    blocks.push(renderJsdoc(commentLines(description), '').trimEnd());
   }
 
-  blocks.push(namedRoot(inputName, inputSchema, pretty));
+  blocks.push(namedRoot(inputName, inputSchema, maxDepth));
 
   // An output that accepts nothing is `never`, whatever variants it lists
   const outputUnion =
@@ -458,9 +504,9 @@ export function emitToolTypeScript(
   if (outputSchema === undefined) {
     blocks.push(`type ${outputName} = unknown;`);
   } else if (outputUnion && outputUnion.some((m) => isSchemaRecord(m) && m['x-status-code'] !== undefined)) {
-    blocks.push(outputVariantsDeclaration(outputName, outputUnion, pretty));
+    blocks.push(outputVariantsDeclaration(outputName, outputUnion, maxDepth));
   } else {
-    blocks.push(namedRoot(outputName, outputSchema, pretty));
+    blocks.push(namedRoot(outputName, outputSchema, maxDepth));
   }
 
   let fnName = lowerFirst(base);

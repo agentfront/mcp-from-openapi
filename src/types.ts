@@ -2036,8 +2036,9 @@ export interface GenerateOptions {
    * expand into an enormous tree. The budget bounds each of the tool's
    * schemas — every JSON value in it counts — and the conversion work for one
    * parameter, request body, or response (each schema visited, plus each
-   * keyword of each schema converted). A schema over it at `maxSchemaDepth`
-   * is built again at the deepest depth that fits, with a
+   * keyword of each schema converted). Each of the tool's schemas may also
+   * hold 400 characters of text for each node, and 10 million in any case. A
+   * schema over it at `maxSchemaDepth` is built again at the deepest depth that fits, with a
    * `SCHEMA_DEPTH_REDUCED` warning. Generating the tool fails with a
    * `SchemaError` when not even depth 1 fits, or when the spec values the
    * tool copies (title, metadata, mapper objects, extension meta) or a client

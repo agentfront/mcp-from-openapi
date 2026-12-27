@@ -2,6 +2,7 @@
  * Tests for SchemaBuilder class
  */
 
+import { OpenAPIToolGenerator } from '../generator';
 import { SchemaBuilder, TRUNCATION_NOTE } from '../schema-builder';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -790,6 +791,46 @@ describe('SchemaBuilder.truncateDepth depth-bound validation', () => {
 
     expect(result.contentSchema.properties).toBeUndefined();
     expect(result.contentSchema.description).toContain('Truncated');
+  });
+});
+
+describe('SchemaBuilder.truncateDepth and the text of a schema', () => {
+  const text = 'x'.repeat(4_000_000);
+
+  it('counts a text for each schema that has it, up to 10 million characters or 400 for each node', () => {
+    const shared = { description: text };
+    const twice = { anyOf: [shared, shared] } as any;
+    const often = { anyOf: [shared, shared, shared] } as any;
+    expect(SchemaBuilder.truncateDepth(twice, 5, { maxNodes: 100 })).toEqual(twice);
+    expect(() => SchemaBuilder.truncateDepth(often, 5, { maxNodes: 25_000 })).toThrow(
+      expect.objectContaining({
+        name: 'SchemaError',
+        message: expect.stringMatching(/^Depth truncation of a schema gives it more than 10000000 characters of text, /),
+        context: { maxNodes: 25_000, maxText: 10_000_000 },
+      }),
+    );
+    for (const maxNodes of [30_000, Infinity, undefined]) expect(SchemaBuilder.truncateDepth(often, 5, { maxNodes })).toEqual(often);
+  });
+
+  it('counts names, and texts in the value of a keyword', () => {
+    for (const schema of [
+      { properties: { [text]: {}, [`${text}a`]: {}, [`${text}b`]: {} } },
+      { enum: [text, text, text] },
+      { default: { [text]: [text], a: text } },
+    ]) {
+      expect(() => SchemaBuilder.truncateDepth(schema as any, 5, { maxNodes: 100 })).toThrow(/characters of text/);
+    }
+  });
+
+  it('gives a generated schema a smaller depth when the texts below are too long', async () => {
+    const Note = { type: 'object', description: text, properties: { a: { type: 'string' } } };
+    const lists = { type: 'array', items: { anyOf: [1, 2, 3].map(() => ({ $ref: '#/components/schemas/Note' })) } };
+    const responses = { 200: { description: 'ok', content: { 'application/json': { schema: lists } } } };
+    const document = { openapi: '3.1.0', info: { title: 'Notes', version: '1' }, paths: { '/notes': { get: { responses } } }, components: { schemas: { Note } } };
+    const generator = await OpenAPIToolGenerator.fromJSON(document);
+    const [tool] = await generator.generateTools();
+    expect(tool.outputSchema).toMatchObject({ type: 'array', items: { description: TRUNCATION_NOTE } });
+    expect(generator.getDiagnostics()).toContainEqual(expect.objectContaining({ code: 'SCHEMA_DEPTH_REDUCED' }));
   });
 });
 
