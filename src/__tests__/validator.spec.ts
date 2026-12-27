@@ -1593,6 +1593,19 @@ describe('version-aware validation (issue #55)', () => {
       expect(escaped.warnings![0].message).toBe('Operation missing operationId: GET /a\\u001b[31m\\u000a');
     });
 
+    it('lists the template names no parameter defines up to the cap, over any number of operations', async () => {
+      const names = Array.from({ length: 600 }, (_, i) => `n${i}`);
+      const additionalOperations = Object.fromEntries(names.map((name) => [name.toUpperCase(), { operationId: name, responses: ok }]));
+      const path = `/${names.map((name) => `{${name}}`).join('')}`;
+      const result = await validate(doc('3.2.0', { [path]: { additionalOperations } }));
+
+      expect(result.errors).toHaveLength(MAX_DIAGNOSTICS + 1);
+      expect(result.errors!.at(-1)!.code).toBe('DIAGNOSTICS_TRUNCATED');
+      const missing = result.errors!.slice(0, MAX_DIAGNOSTICS);
+      expect(new Set(missing.map(({ code }) => code))).toEqual(new Set(['MISSING_PATH_PARAMETER']));
+      expect(missing.map(({ message }) => /'(n\d+)'/.exec(message)![1])).toEqual([...names, ...names.slice(0, 400)]);
+    });
+
     it('reads a list and a path key of any length', async () => {
       const servers = Array.from({ length: 200_000 }, () => ({ url: '/?' }));
       const listed = await validate({ ...doc('3.0.3', { '/a': { get: { operationId: 'a', responses: ok } } }), servers });

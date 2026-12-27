@@ -136,6 +136,11 @@ class FindingList {
 
   constructor(private readonly noun: 'errors' | 'warnings') {}
 
+  /** Whether the list has its final entry: another finding changes nothing, so it need not be made */
+  get complete(): boolean {
+    return this.truncated;
+  }
+
   push(finding: ValidationErrorDetail): void {
     if (this.items.length < MAX_DIAGNOSTICS) {
       this.items.push(finding);
@@ -946,6 +951,8 @@ export class Validator {
     // dereferenced validation pass in initialize().
     if (pathLevel.unresolvable || operationLevel.unresolvable) return;
     for (const [key, name] of templateNames) {
+      // A path can have thousands of names, and thousands of operations
+      if (errors.complete) return;
       if (!operationLevel.pathNames.has(key)) {
         errors.push({
           message: `Path parameter '${messageText(name)}' not defined in parameters: ${label}`,
