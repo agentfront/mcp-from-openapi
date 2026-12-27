@@ -27,6 +27,8 @@ const ADDRESS_CHARACTERS = 50;
 const PATH_CHARACTERS = 1_000;
 /** The same for a pointer, for every two of its parts */
 const POINTER_CHARACTERS = 500;
+/** Keys it reads in a step to know whether there are others beside a `$ref`: all of them, each time it looks at that */
+const KEYS = 5;
 /** Copies that count as one step, each made of the one before */
 const COPIES = 5;
 
@@ -209,8 +211,12 @@ export class ReferenceLimits {
   private reading: Container | undefined;
   /** Every object with other keys beside its `$ref`, and that `$ref` */
   private readonly holders = new Map<Container, unknown>();
+  /** The steps to read the keys of each, of those where that takes any */
+  private readonly keySteps = new Map<Container, number>();
   private readonly observed = observedReference(this.holders, (holder) => {
     this.reading = holder;
+    // Whether it follows the `$ref` or not
+    this.spend(this.keySteps.get(holder) ?? 0);
   });
   /** The longest path of what has an address to resolve, and the most characters of `$id`s in one */
   private longest = 0;
@@ -488,8 +494,10 @@ export class ReferenceLimits {
   /** Makes an object with other keys beside its `$ref` tell when that is read: `$RefParser` has no hook that does */
   private observe(node: Container): void {
     const reference = node['$ref'];
-    if (typeof reference !== 'string' || Object.keys(node).length === 1) return;
+    const keys = Object.keys(node).length;
+    if (typeof reference !== 'string' || keys === 1) return;
     this.holders.set(node, reference);
+    if (keys >= KEYS) this.keySteps.set(node, keys / KEYS);
     Object.defineProperty(node, '$ref', this.observed);
   }
 
