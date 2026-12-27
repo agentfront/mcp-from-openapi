@@ -563,9 +563,8 @@ function usableSelf(
  * document, or `undefined` when it is not a pointer (a plain name, such as an
  * `$anchor`).
  *
- * Percent-decoding is lenient exactly like `$RefParser`'s (a `%` that does
- * not start a valid escape stays as it is), so both dereferencers read a
- * rewritten reference the same way.
+ * Percent-decoding is lenient: a `%` that does not start a valid escape stays
+ * as it is.
  */
 export function fragmentPointerTokens(fragment: string): string[] | undefined {
   let pointer: string;
@@ -594,7 +593,7 @@ export interface SelfReference {
   readonly ref: string;
   /** The URL it resolves to, fragment included */
   readonly resolved: string;
-  /** Its fragment as the URL parser normalized it, without `#` (`$RefParser` decodes the same text) */
+  /** Its fragment as the URL parser normalized it, without `#` */
   readonly fragment: string;
   /** The JSON Pointer the fragment holds, as reference tokens (`[]`: the whole document) */
   readonly tokens: readonly string[];
@@ -605,7 +604,7 @@ export interface SelfReference {
    * one). Only an absolute reference is found there: it names the document
    * whatever that `$id` says. A dereferencer applying `$id` scopes reads a
    * `#` reference there against the `$id`, so such a reference can be made
-   * local only for a dereferencer that does not (see `refParserScopesIds`).
+   * local only for a dereferencer that does not (see `scopesIds`).
    */
   readonly scoped: boolean;
 }
@@ -718,16 +717,14 @@ export function findSelfReferences(root: unknown, base: DocumentBase): SelfRefer
 }
 
 /**
- * Whether `$RefParser` (the dereferencer of documents that reference other
- * documents) reads `document` with nested `$id` scopes, where a `#` reference
- * inside a Schema Object with its own `$id` is resolved against that `$id`,
- * not against the document. It does for a root that declares `openapi: 3.1.x`,
- * a JSON Schema dialect in `$schema` (draft-04 to 2020-12, or the OpenAPI 3.1
- * one), or an identifier of its own (`$id`; `id` under draft-04), and for no
- * other document. Mirrors `usesDynamicIdScope` of
- * `@apidevtools/json-schema-ref-parser` 16.
+ * Whether `document`, in an API over several documents, is read with nested
+ * `$id` scopes: a `#` reference inside a Schema Object with its own `$id` is
+ * resolved against that `$id`, not against the document. So is one whose root
+ * declares `openapi: 3.1.x`, a JSON Schema dialect in `$schema` (draft-04 to
+ * 2020-12, or the OpenAPI 3.1 one), or an identifier of its own (`$id`; `id`
+ * under draft-04), and no other.
  */
-export function refParserScopesIds(document: unknown): boolean {
+export function scopesIds(document: unknown): boolean {
   const schema = ownProperty(document, '$schema');
   const dialect = typeof schema === 'string' ? schema : '';
   const id = ownProperty(document, dialect.includes('draft-04/') ? 'id' : '$id');

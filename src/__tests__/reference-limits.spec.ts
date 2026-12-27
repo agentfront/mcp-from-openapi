@@ -3,14 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ParseError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
-import {
-  MAX_COPIED_VALUES,
-  MAX_MERGED_VALUES,
-  ReferenceLimits,
-  countAnyMerge,
-  countMerge,
-  weightOf,
-} from '../reference-limits';
+import { MAX_COPIED_VALUES } from '../reference-limits';
 import type { LoadOptions } from '../types';
 
 type Values = Record<string, unknown>;
@@ -29,7 +22,7 @@ const documentOf = (schemas: Values, use: string, openapi = '3.0.3') => ({
   },
   components: { schemas: { t: { type: 'string' }, ...schemas } },
 });
-/** A `$ref` to another document, which `secureDefaults` leaves unread: `$RefParser` replaces the others */
+/** A `$ref` to another document, which `secureDefaults` leaves unread */
 const elsewhere = { elsewhere: { $ref: 'https://example.com/other.json' } };
 const load = (document: object, options: LoadOptions = {}) =>
   OpenAPIToolGenerator.fromJSON(document, { secureDefaults: true, validate: false, ...options });
@@ -40,26 +33,13 @@ const refusal = (reason: string) => ({
   message: expect.stringMatching(new RegExp(`Its references are too complex: ${reason}`)),
   context: { rule: 'too-complex' },
 });
-const STEPS = 'following them takes more than [0-9.]+ steps';
-const MERGED = `merging the keys beside a \\$ref copies more than ${MAX_MERGED_VALUES} values`;
-const COPIED = `they copy more than ${MAX_COPIED_VALUES} values`;
+const MERGED = `merging the keys beside a \\$ref copies more than ${MAX_COPIED_VALUES} values`;
 
 /** `n` characters, but no more than an address may have */
 const long = (n: number): string => 'k'.repeat(Math.min(n, 10_000));
 
-/** Documents that pass a limit when `n` is large */
+/** Documents whose references take far more work than their size tells, unless each is followed once */
 const shapes: Record<string, (n: number) => Values> = {
-  'a pointer through keys that hold slashes': (n) => {
-    const key = list(n, () => 'a').join('/');
-    const nested = list(200, () => key).reduce<Values>((inner) => ({ [key]: inner }), { type: 'string' });
-    return { nested, k0: to(`nested/${list(200, () => key).join('/')}`) };
-  },
-  'many objects beside one $ref, each over an object of many keys': (n) => ({
-    wide: map(4 * n, () => 0, 'p'),
-    target: { q: map(n, () => to('wide')) },
-    x: to('target', { q: map(n, () => ({ z: 1 })) }),
-    k0: { type: 'object' },
-  }),
   // The path of a value is written once for the object above it
   'a long key above many objects': (n) => ({
     k0: { type: 'object' },
@@ -79,7 +59,6 @@ const shapes: Record<string, (n: number) => Values> = {
     wide: { type: 'object', properties: {}, ...map(100, () => 0, 'x-') },
     k0: to('c0'),
   }),
-  // `$RefParser` reads all of them for every reference to one
   'many keys beside a $ref, and references to them': (n) => ({
     k0: { a: list(n / 4, (i) => to(`wide/p${i}`)) },
     itself: to('itself'),
@@ -109,96 +88,74 @@ const ids: Record<string, (n: number) => Values> = {
   }),
 };
 
-describe('the limits of what $RefParser does for the references of a document', () => {
-  describe.each<[string, (n: number) => Values, string, number, number, string]>([
-    ...(
-      [
-        ['a pointer through keys that hold slashes', 1, 10, STEPS],
-        ['many objects beside one $ref, each over an object of many keys', 20, 2000, MERGED],
-        ['a long key above many objects', 1000, 200_000, STEPS],
-        ['a long key above many references', 1000, 200_000, STEPS],
-        ['references below a long key whose pointers pass many others', 1000, 200_000, STEPS],
-        ['a chain of references with a key beside each', 1000, 100_000, STEPS],
-        ['many keys beside a $ref, and references to them', 20, 8000, STEPS],
-        ['long keys, one below each reference, above many objects', 1000, 100_000, STEPS],
-      ] as const
-    ).map(([name, ...rest]) => [name, shapes[name], '3.0.3', ...rest] as const),
-    ...(
-      [
-        ['a long $id above many others', 1000, 200_000, STEPS],
-        ['many pointers through a long $id', 1000, 200_000, STEPS],
-        ['many references below a long id of JSON Schema draft-04', 1000, 200_000, STEPS],
-      ] as const
-    ).map(([name, ...rest]) => [name, ids[name], '3.1.0', ...rest] as const),
-  ])('%s', (_name, schemas, openapi, few, many, reason) => {
-    const generate = async (n: number, more: Values) =>
-      (await load(documentOf({ ...schemas(n), ...more }, 'k0', openapi))).generateTools();
-
-    it('are replaced when they are few', async () => {
-      expect(await generate(few, elsewhere)).toHaveLength(1);
-    });
-
-    it('are refused when they are many', async () => {
-      await expect(generate(many, elsewhere)).rejects.toMatchObject(refusal(reason));
-    });
-
-    it('have no such limit when no $ref leaves the document', async () => {
-      const tools = await generate(many, {});
-      expect(tools).toHaveLength(1);
+describe('the limits for the references of a document', () => {
+  describe('in time that grows with the document', () => {
+    it.each<[string, (n: number) => Values, string, number]>([
+      ...Object.entries(shapes).map(([name, make]) => [name, make, '3.0.3', 20_000] as const),
+      ...Object.entries(ids).map(([name, make]) => [name, make, '3.1.0', 20_000] as const),
+    ])('are replaced: %s', async (_name, schemas, openapi, n) => {
+      const started = process.cpuUsage();
+      for (const more of [{}, elsewhere]) {
+        const generator = await load(documentOf({ ...schemas(n), ...more }, 'k0', openapi));
+        expect(await generator.generateTools()).toHaveLength(1);
+      }
+      const { user } = process.cpuUsage(started);
+      // Many times what it takes, and far less than following each reference anew would
+      expect(user / 1e6).toBeLessThan(20);
     });
   });
 
-  it('bounds the values copied apart from the steps, which grow with the document', async () => {
-    const large = { large: list(150_000, () => 0) };
-    const merges = shapes['many objects beside one $ref, each over an object of many keys'](520);
-    const generator = await load(documentOf({ ...merges, ...large, ...elsewhere }, 'k0'));
-    await expect(generator.generateTools()).rejects.toMatchObject(refusal(COPIED));
+  /** `levels` objects in one another, each below a key with slashes that the pointer does not escape */
+  const slashes = (keys: number, levels: number): Values => {
+    const key = list(keys, () => 'a').join('/');
+    const nested = list(levels, () => key).reduce<Values>((inner) => ({ [key]: inner }), { type: 'string' });
+    return documentOf({ nested, k0: to(`nested/${list(levels, () => key).join('/')}`), ...elsewhere }, 'k0');
+  };
+
+  it('finds keys whose slashes a pointer does not escape, unless too many are tried', async () => {
+    expect(await (await load(slashes(3, 40))).generateTools()).toMatchObject([{ outputSchema: { type: 'string' } }]);
+    await expect((await load(slashes(100, 40))).generateTools()).rejects.toMatchObject(
+      refusal('their pointers have too many keys that no document has'),
+    );
   });
 
-  describe('counts what a merge copies before it is made', () => {
+  it('refuses addresses that are too long together, which take as much time as their characters', async () => {
+    const document = documentOf(ids['a long $id above many others'](200_000), 'k0', '3.1.0');
+    await expect((await load({ ...document, 'x-elsewhere': elsewhere })).generateTools()).rejects.toMatchObject(
+      refusal('the addresses of its references and `\\$id`s are too long together'),
+    );
+  });
+
+  describe('counts what merging copies', () => {
     const generate = async (schemas: Values, use = 'k0') =>
       (await load(documentOf({ ...schemas, ...elsewhere }, use))).generateTools();
 
-    it('and not what it could copy', async () => {
-      const schemas = { wide: map(3000, () => 0, 'p'), objects: to('t', { q: map(999, () => ({ z: 1 })) }) };
-      expect(await generate(schemas, 't')).toHaveLength(1);
+    it('for many objects beside one $ref, each over an object of many keys', async () => {
+      const schemas = (n: number) => ({
+        wide: map(4 * n, () => 0, 'p'),
+        target: { q: map(n, () => to('wide')) },
+        x: to('target', { q: map(n, () => ({ z: 1 })) }),
+      });
+      expect(await generate(schemas(20), 't')).toHaveLength(1);
+      await expect(generate(schemas(2_000), 't')).rejects.toMatchObject(refusal(MERGED));
+      // Nothing is merged when no $ref leaves the document
+      expect(await (await load(documentOf(schemas(2_000), 't'))).generateTools()).toHaveLength(1);
     });
 
     it('for all that pointers lead through', async () => {
-      const long = { enum: list(60_000, (i) => i) };
+      const long = () => ({ enum: list(60_000, (i) => i) });
       const animal = {
         type: 'object',
         properties: { ...map(60, () => ({ type: 'string' }), 'p'), long: { enum: [0] } },
       };
-      // Each copies the long list, and leaves it on the way
-      const schemas = (pointers: number) => ({
+      // One copies the long list, and all pointers lead through that
+      const cats = (count: number) => ({
         animal,
-        cat: to('animal', { properties: { long } }),
-        k0: { allOf: list(pointers, (i) => to(`cat/properties/p${i}`)) },
+        ...map(count, () => to('animal', { properties: { long: long() } }), 'cat'),
+        k0: { allOf: list(40, (i) => to(`cat0/properties/p${i}`)) },
       });
-      expect(await generate(schemas(10))).toHaveLength(1);
-      await expect(generate(schemas(40))).rejects.toMatchObject(refusal(MERGED));
-    });
-
-    it('for a copy that was made on the way of the pointer, by the most it can hold', async () => {
-      const animal = {
-        type: 'object',
-        properties: { owner: { type: 'object', properties: { name: { type: 'integer' } } } },
-      };
-      const schemas = (rooms: number) => ({
-        person: {
-          type: 'object',
-          properties: { name: { type: 'string' }, home: { properties: map(rooms, () => ({})) } },
-        },
-        animal,
-        cat: to('animal', { properties: { owner: to('person') } }),
-        // `$RefParser` replaces the references of `person` first
-        k0: { type: 'object', properties: { person: to('person'), name: to('cat/properties/owner/properties/name') } },
-      });
-      expect(await generate(schemas(100))).toMatchObject([
-        { outputSchema: { properties: { person: { type: 'object' }, name: { type: 'integer' } } } },
-      ]);
-      await expect(generate(schemas(2000))).rejects.toMatchObject(refusal(MERGED));
+      expect(await generate(cats(1))).toHaveLength(1);
+      await expect(generate(cats(17))).rejects.toMatchObject(refusal(MERGED));
     });
 
     it('for a pointer that leads through two merges of a schema that holds itself', async () => {
@@ -213,55 +170,8 @@ describe('the limits of what $RefParser does for the references of a document', 
     });
   });
 
-  it('counts a merge as `$RefParser` makes it, whatever is in the two values', async () => {
-    // The class with the merge is not exported
-    const ref = '../../node_modules/@apidevtools/json-schema-ref-parser/dist/lib/ref.js';
-    const { default: $Ref } = (await import(ref)) as {
-      default: { dereference(holder: object, target: object, options: object): unknown };
-    };
-    let seed = 1;
-    const random = (below: number): number => {
-      seed = (seed * 48_271) % 2_147_483_647;
-      return seed % below;
-    };
-    const copiedBy = (holder: object, target: object): number => {
-      const define = jest.spyOn(Object, 'defineProperty');
-      try {
-        $Ref.dereference(holder, target, {});
-        return define.mock.calls.length;
-      } finally {
-        define.mockRestore();
-      }
-    };
-    let most = 0;
-    for (let round = 0; round < 4_000; round++) {
-      // Each value can hold those before it, more than once
-      const values = list(2 + random(12), () => [{}, {}, {}, {}, [], Buffer.alloc(random(5))][random(6)]) as Values[];
-      values.forEach((value, index) => {
-        if (Buffer.isBuffer(value)) return;
-        for (let i = random(5); i > 0; i--) {
-          const held = random(3) === 0 || index === 0 ? i : values[random(index)];
-          if (Array.isArray(value)) value.push(held);
-          else value['abcd'[random(4)]] = held;
-        }
-      });
-      const target = values[values.length - 1];
-      const holder: Values = { $ref: '#/a', a: values[random(values.length)], b: values[random(values.length)] };
-      const copied = copiedBy(holder, target);
-      const counted = countMerge(holder, target, Infinity);
-      expect(counted).toBeGreaterThanOrEqual(copied);
-      // It counts the `$ref` itself, and keys of `target` that others take the place of
-      expect(counted).toBeLessThanOrEqual(copied + 3);
-      const weight = Math.max(...[holder, ...values].map(weightOf));
-      expect(countAnyMerge(target, weight, Infinity)).toBeGreaterThanOrEqual(copied);
-      most = Math.max(most, copied);
-    }
-    expect(most).toBeGreaterThan(50);
-  });
-
   it('leaves every $ref that stays a plain value', async () => {
     const schemas = {
-      // `$RefParser` writes where it found it into the first one
       circle: to('circle', { title: 'Circle' }),
       again: to('circle'),
       remote: { $ref: 'https://example.com/other.json', properties: { a: to('t') } },
@@ -279,53 +189,6 @@ describe('the limits of what $RefParser does for the references of a document', 
       value: expect.stringMatching(/^#\/components\/schemas\//),
       ...plain,
     });
-  });
-
-  it.each<[string, (spaces: string) => Values]>([
-    ['a $ref', (spaces) => ({ x: to(`a${spaces}b`), [`a${spaces}b`]: {} })],
-    ['a key above a $ref', (spaces) => ({ [`a${spaces}b`]: { items: { items: to('t') } } })],
-    ['an $id', (spaces) => ({ x: { $id: `https://example.com/a${spaces}b` } })],
-  ])('refuses 100 spaces in a row in %s', async (_name, schemas) => {
-    const generate = async (spaces: number) =>
-      (await load(documentOf({ ...schemas(' '.repeat(spaces)), ...elsewhere }, 't'))).generateTools();
-    expect(await generate(99)).toHaveLength(1);
-    await expect(generate(100)).rejects.toMatchObject(
-      refusal('a \\$ref or \\$id, or a key above it, holds 100 spaces in a row'),
-    );
-  });
-
-  it.each(['$ref', '$id'])('refuses a host of more than 253 characters in a %s', (key) => {
-    const read = (length: number, readsOthers?: boolean) => () =>
-      new ReferenceLimits(readsOthers).read({ a: { [key]: `https://${'h'.repeat(length)}:65535/${'p'.repeat(300)}` } });
-    expect(read(253)).not.toThrow();
-    expect(read(254)).toThrow('a $ref or $id names a host of more than 253 characters');
-    // Nothing is read from it
-    expect(read(254, false)).not.toThrow();
-  });
-
-  it.each<[string, number, (length: number) => Values]>([
-    ['a $ref', 1, (length) => ({ $ref: `#/${'k'.repeat(length)}` })],
-    ['an $id', 1, (length) => ({ $id: 'k'.repeat(length) })],
-    ['a key above a $ref', 1, (length) => ({ ['k'.repeat(length)]: { $ref: '#' } })],
-    ['a key in other letters, which are escapes', 6, (length) => ({ ['\u00e9'.repeat(length)]: { $ref: '#' } })],
-    ['a key of halves of characters', 9, (length) => ({ ['\ud800'.repeat(length)]: { $ref: '#' } })],
-  ])('refuses an address of more than 14,000 characters, by %s', (_name, characters, documentWith) => {
-    const read = (length: number) => () => new ReferenceLimits().read(documentWith(length / characters));
-    expect(read(13_986)).not.toThrow();
-    expect(read(14_004)).toThrow('a $ref or $id has an address of more than 14000 characters');
-  });
-
-  it('counts an address that a YAML alias moves below a long key', () => {
-    const shared = { a: { b: { $ref: `#/${'k'.repeat(6_000)}` } }, c: {} };
-    const read = (length: number) => () => new ReferenceLimits().read({ shared, ['k'.repeat(length)]: { shared } });
-    expect(read(7_900)).not.toThrow();
-    expect(read(8_000)).toThrow('a $ref or $id has an address of more than 14000 characters');
-  });
-
-  it('refuses a document of more than 500 levels', () => {
-    const nested = (levels: number) => list(levels, () => 0).reduce<Values>((inner) => ({ a: inner }), {});
-    expect(() => new ReferenceLimits().read(nested(500))).not.toThrow();
-    expect(() => new ReferenceLimits().read(nested(501))).toThrow('a document is more than 500 levels deep');
   });
 
   describe('the lists, maps and texts that references repeat', () => {
@@ -457,8 +320,7 @@ describe('the limits of what $RefParser does for the references of a document', 
   });
 
   it('are the outcome of validate(), like any reference that cannot be read', async () => {
-    const schemas = shapes['a pointer through keys that hold slashes'](10);
-    const generator = await load(documentOf({ ...schemas, ...elsewhere }, 'k0'));
+    const generator = await load(slashes(100, 40));
     expect(await generator.validate()).toMatchObject({
       valid: false,
       errors: [{ code: 'UNREADABLE_REFERENCE', message: expect.stringContaining('Its references are too complex') }],
@@ -491,12 +353,7 @@ describe('the limits of what $RefParser does for the references of a document', 
       const x = '\nx: { type: string }';
       expect(await generate(aliases(10) + x)).toHaveLength(1);
       await expect(generate(aliases(40) + x)).rejects.toMatchObject(
-        refusal('YAML aliases expand to more than 500000 values'),
-      );
-      const key = 'k'.repeat(1000);
-      expect(await generate(`${aliases(10)}\nlong: { ${key}: *l5 }${x}`)).toHaveLength(1);
-      await expect(generate(`${aliases(14)}\nlong: { ? ${key.repeat(20)} : *l14 }${x}`)).rejects.toMatchObject(
-        refusal(STEPS),
+        refusal('The aliases of the YAML document expand to more than 10000000 characters$'),
       );
     });
 
@@ -507,9 +364,6 @@ describe('the limits of what $RefParser does for the references of a document', 
     it('reads a whole document, values that are no objects, and files that are no documents', async () => {
       const whole = 'type: string\ntitle: { $ref: "#/name" }\nnot: { $ref: "#/none" }\nname: X\nnone:\n';
       expect(await generate(whole, '')).toMatchObject([{ outputSchema: { type: 'string', title: 'X' } }]);
-      const image = { parse: (): unknown => Buffer.from([1]) };
-      const { image: parser } = new ReferenceLimits().parsers({ image }, () => undefined);
-      await expect(parser.parse()).resolves.toEqual(Buffer.from([1]));
     });
 
     it('counts the bytes of a file that is no document, which a merge copies one by one', async () => {
@@ -524,23 +378,10 @@ describe('the limits of what $RefParser does for the references of a document', 
       };
       try {
         expect(await load(1000)).toHaveLength(1);
-        await expect(load(MAX_MERGED_VALUES)).rejects.toMatchObject(refusal(MERGED));
+        await expect(load(MAX_COPIED_VALUES)).rejects.toMatchObject(refusal(MERGED));
       } finally {
         await fs.rm(directory, { recursive: true });
       }
-    });
-
-    it('does not read a refused document with the next parser', async () => {
-      const second = jest.fn();
-      const visit = jest.fn();
-      const limits = new ReferenceLimits();
-      const document = { [' '.repeat(100)]: { $ref: '#' } };
-      const first = { parse: (): unknown => document };
-      const parsers = limits.parsers({ first, second: { parse: second as () => unknown } }, visit);
-      await expect(parsers.first.parse()).rejects.toThrow('100 spaces in a row');
-      await expect(parsers.second.parse()).rejects.toThrow('100 spaces in a row');
-      expect(second).not.toHaveBeenCalled();
-      expect(visit.mock.calls).toEqual([[document]]);
     });
 
     describe('with merge keys', () => {
@@ -574,14 +415,12 @@ describe('the limits of what $RefParser does for the references of a document', 
         expect(other).toMatchObject({ enum: (outputSchema as { enum: unknown[] }).enum });
       });
 
-      it('sets no limit for a comment about one, or a text', async () => {
-        const text = `a: &a 1\nl: [${list(2_001, () => '*a').join(', ')}]\nx: { type: string }\n`;
+      it('sets no limit for the number of aliases, nor for a comment about one, or a text', async () => {
+        const text = `a: &a 1\nl: [${list(20_001, () => '*a').join(', ')}]\nx: { type: string }\n`;
         expect(
           await generate(`# <<: *a\n  # <<: *a\nb: 1 # <<: *a\nc: shift << :a\nd: "<<: *a"\n${text}`),
         ).toHaveLength(1);
-        await expect(generate(`m: { <<: {} }\n${text}`)).rejects.toMatchObject(
-          refusal('The YAML document uses more than 2000 aliases$'),
-        );
+        expect(await generate(`m: { <<: {} }\n${text}`)).toHaveLength(1);
       });
 
       it('names the place of one that merges nothing', async () => {
@@ -592,43 +431,17 @@ describe('the limits of what $RefParser does for the references of a document', 
       });
 
       it('counts what they repeat in all documents together', async () => {
-        // 200 times 1,001 values in one, and as many in another: more than each may have, but no more than one of them
+        // Each use of `m` repeats 1,001 values
         const wide = (uses: number) => `m: &m { ${keys(500)} }\nl: [${list(uses, () => '{ <<: *m }').join(', ')}]\n`;
         const text = (uses: number) => `${wide(uses)}x: { type: string }\n`;
-        expect(await generate(text(400))).toHaveLength(1);
         // The same is refused in an API of one document, so nothing says that it is not
         await expect(generate(text(600))).rejects.toMatchObject(
           refusal('The merge keys of the YAML document repeat more than 500000 values$'),
         );
         await expect(
-          generate(text(300) + 'y: { $ref: "more.yaml" }\n', '#/x', { 'more.yaml': wide(300) }),
+          generate(text(252) + 'y: { $ref: "more.yaml" }\n', '#/x', { 'more.yaml': wide(252) }),
         ).rejects.toMatchObject(refusal('the merge keys of the YAML documents repeat more than 500000 values$'));
-      });
-
-      it('reads at most 2,000,000 characters of such a document, and 10,000,000 of all that may be one', async () => {
-        const text = (characters: number, more = '', key = 'm: { <<: {} }') =>
-          `# ${'x'.repeat(characters)}\n${key}\nx: { type: string }\n${more}`;
-        await expect(generate(text(2_000_000))).rejects.toMatchObject(
-          refusal('a YAML document with merge keys has more than 2000000 characters'),
-        );
-        const files = (count: number) => Object.fromEntries(list(count, (i) => [`f${i}.yaml`, text(1_900_000)]));
-        const uses = (count: number) =>
-          text(1_900_000, `y: [${list(count, (i) => `{ $ref: "f${i}.yaml" }`).join(', ')}]\n`);
-        expect(await generate(uses(4), '#/x', files(4))).toHaveLength(1);
-        const tooMany = refusal('the YAML documents with "<<" have more than 10000000 characters');
-        await expect(generate(uses(5), '#/x', files(5))).rejects.toMatchObject(tooMany);
-        // One that has none is searched for them, whatever its length
-        const comment = (characters: number) => generate(text(characters, '', '# <<: *a'));
-        expect(await comment(9_900_000)).toHaveLength(1);
-        await expect(comment(10_000_000)).rejects.toMatchObject(tooMany);
-      });
+      }, 30_000);
     });
-  });
-
-  it('knows the one version of $RefParser it wraps', async () => {
-    const { dependencies } = JSON.parse(await fs.readFile(path.join(__dirname, '../../package.json'), 'utf8')) as {
-      dependencies: Record<string, string>;
-    };
-    expect(dependencies['@apidevtools/json-schema-ref-parser']).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });

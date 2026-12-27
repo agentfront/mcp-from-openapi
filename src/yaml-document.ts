@@ -24,9 +24,6 @@ import {
 } from 'yaml';
 import { MAX_REPEATED_VALUES, assertBoundedExpansion } from './json-copy';
 
-/** Aliases a YAML document may use: resolving one reads all others, so many cost quadratic time */
-export const MAX_YAML_ALIASES = 2_000;
-
 /** Characters the aliases of a YAML document may repeat: those of real API descriptions repeat a few thousand */
 export const MAX_REPEATED_CHARACTERS = 10_000_000;
 
@@ -164,7 +161,6 @@ interface Mistake {
 /** What a document holds that takes more work than its characters tell, and the first mistake in it */
 interface Findings {
   mistake?: Mistake;
-  aliases: number;
   /** The characters the aliases repeat */
   characters: number;
   /** The values the merge keys (`<<: *a`) repeat */
@@ -188,16 +184,25 @@ function textKey({ range }: Node, text: string): Scalar {
   return key;
 }
 
+/** Tells `alias` what it means: to find that, `yaml` goes through all anchors and aliases before it, each time */
+function nameTarget(alias: Alias, target: Anchored): void {
+  const { resolve } = alias;
+  // Its own way still converts a target that is not converted yet, such as the map in `<<: &a {}`
+  alias.resolve = (document, context) =>
+    resolve.call(alias, document, context && { ...context, aliasResolveCache: [target] });
+}
+
 /**
  * Reads a document once, in the order of its text, and prepares it for the conversion:
  *
  * - A list, a map or a date as a key becomes its text. OpenAPI has no such key, but a template that is not filled in
  *   yet, `version: {{ version }}`, has one.
  * - An anchor that no alias names is left out.
+ * - An alias is told what it means.
  * - The symbol that `yaml` makes of a merge key becomes its text, which is what an alias of it stands for.
  */
 function readDocument({ contents }: Document.Parsed, text: string): Findings {
-  const found: Findings = { aliases: 0, characters: 0, values: 0 };
+  const found: Findings = { characters: 0, values: 0 };
   /** The last node of each name so far: the one an alias means */
   const anchors = new Map<string, Anchored>();
   const unnamed = new Set<Anchored>();
@@ -217,11 +222,13 @@ function readDocument({ contents }: Document.Parsed, text: string): Findings {
     if (isScalar(node) && typeof node.value === 'symbol') node.value = node.source;
     if (isAlias(node)) {
       const target = anchors.get(node.source);
-      if (target !== undefined) unnamed.delete(target);
       targets.set(node, target);
+      if (target !== undefined) {
+        unnamed.delete(target);
+        nameTarget(node, target);
+      }
       found.characters += characters.get(target) ?? 0;
-      // Finding what it means is work too
-      return 1 + ++found.aliases / 50;
+      return 1;
     }
     if (node.anchor) {
       anchors.set(node.anchor, node);
@@ -269,22 +276,10 @@ function readDocument({ contents }: Document.Parsed, text: string): Findings {
   return found;
 }
 
-/** Whether a YAML text has the signs of a merge key (`<<: *name`), which a comment or another text can have too */
-export function mayHaveMergeKey(text: string): boolean {
-  return /<<\s*[:#]/.test(text);
-}
-
-/** Whether a YAML text has a merge key, and not only its signs. This can take a good part of the time to read it. */
-export function hasMergeKey(text: string): boolean {
-  if (!mayHaveMergeKey(text)) return false;
-  for (const lexeme of new Lexer().lex(text)) if (lexeme === '<<') return true;
-  return false;
-}
-
 /**
- * `yaml.parse`, refusing what makes a small document cost much: many aliases, aliases or merge keys that repeat much,
- * an alias graph that expands without bound, and what `assertReadableText` and `tokensOf` refuse. A repeated key is
- * found here, in one pass over the document, and only the error that is thrown is given its line and column.
+ * `yaml.parse`, refusing what makes a small document cost much: aliases or merge keys that repeat much, an alias graph
+ * that expands without bound, and what `assertReadableText` and `tokensOf` refuse. A repeated key is found here, in one
+ * pass over the document, and only the error that is thrown is given its line and column.
  *
  * What its merge keys repeat is added to `merged`, for a caller that reads several documents: the limit here is for one.
  */
@@ -292,7 +287,7 @@ export function parseYamlText(text: string, merged = { values: 0 }, schema: Yaml
   assertReadableText(text);
   const lineCounter = new LineCounter();
   const document = composeDocument(text, lineCounter, schema);
-  const { mistake, aliases, characters, values } = readDocument(document, text);
+  const { mistake, characters, values } = readDocument(document, text);
   let [error] = document.errors;
   if (mistake !== undefined && !(error?.pos[0] < mistake.at)) {
     error = new YAMLParseError([mistake.at, mistake.at + 1], mistake.code, mistake.message);
@@ -304,7 +299,6 @@ export function parseYamlText(text: string, merged = { values: 0 }, schema: Yaml
     error.message += ` at line ${line}, column ${col}`;
     throw error;
   }
-  if (aliases > MAX_YAML_ALIASES) throw new Error(`The YAML document uses more than ${MAX_YAML_ALIASES} aliases`);
   if (values > MAX_REPEATED_VALUES) {
     throw new Error(`The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`);
   }

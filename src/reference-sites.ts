@@ -4,8 +4,8 @@ import type { ReferenceFollower } from './base-uri';
  * Where dereferencing put a value in place of a `$ref`, and the `$ref` text it
  * replaced.
  *
- * Both dereferencers record here (`dereferenceInternal` and `$RefParser`'s
- * `onDereference`), for the document copy they produce, so a value the
+ * Both dereferencers record here (`dereferenceInternal` and
+ * `MergedReferences`), for the document copy they produce, so a value the
  * document wrote with a `$ref` can be given back as a `$ref`. That matters for
  * specification extensions: a `$ref` inside an `x-` value is not a Reference
  * Object in any OpenAPI version, yet a dereferencer resolves it anyway, and a
@@ -20,10 +20,10 @@ import type { ReferenceFollower } from './base-uri';
  *   there: the exact text, while that key still holds that value (a value a
  *   caller puts there later is not the reference);
  * - by value, for an object put in place of a `$ref`: what finds it again in a
- *   copy of its container, which `$RefParser` makes for a `$ref` with
+ *   copy of its container, which `MergedReferences` makes for a `$ref` with
  *   siblings and the Swagger 2.0 conversion for a schema it rewrites. The
  *   first text recorded for the value is kept. For `dereferenceInternal` that
- *   object is a copy, which stands at such places only. `$RefParser` puts the
+ *   object is a copy, which stands at such places only. `MergedReferences` puts the
  *   object itself there, so with several documents one written in an extension
  *   and referenced from elsewhere comes back as such a reference.
  *

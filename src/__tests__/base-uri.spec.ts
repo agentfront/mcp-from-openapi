@@ -20,7 +20,7 @@ import {
   readSelfField,
   redactUserInfo,
   shownUrl,
-  refParserScopesIds,
+  scopesIds,
   userInfoOf,
   resolveDocumentBase,
   resolveSecuritySchemeUri,
@@ -736,7 +736,7 @@ describe('findSelfReferences', () => {
   });
 });
 
-describe('refParserScopesIds', () => {
+describe('scopesIds', () => {
   it.each<[string, Record<string, unknown>, boolean]>([
     ['OpenAPI 3.1', { openapi: '3.1.0' }, true],
     ['OpenAPI 3.1 without a patch', { openapi: '3.1' }, true],
@@ -752,7 +752,7 @@ describe('refParserScopesIds', () => {
     ['another $schema', { openapi: '3.0.3', $schema: 'https://example.com/mine' }, false],
     ['not an object', 'x' as unknown as Record<string, unknown>, false],
   ])('%s: %p', (_label, document, expected) => {
-    expect(refParserScopesIds(document)).toBe(expected);
+    expect(scopesIds(document)).toBe(expected);
   });
 });
 

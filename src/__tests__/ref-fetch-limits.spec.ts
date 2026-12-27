@@ -178,7 +178,7 @@ describe('external $ref fetching is bounded', () => {
       },
     );
 
-    it('shows no user information and no working directory', async () => {
+    it('shows no user information', async () => {
       handler = (_req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end('{ "a": ] }');
@@ -189,18 +189,23 @@ describe('external $ref fetching is bounded', () => {
       const unparsed = await failure(await OpenAPIToolGenerator.fromJSON(document, options));
       expect(unparsed.message).toContain('/other.json?...');
       expect(unparsed.everything).not.toContain('S3CRET');
+    });
 
+    it('names where a chain of references of any length ends, and no working directory', async () => {
       const chain = Object.fromEntries(
         Array.from({ length: 600 }, (_, index) => [`s${index}`, { $ref: `#/components/schemas/s${index + 1}` }]),
       );
-      const deep = { ...documentReferencing(['#/components/schemas/s0', url]), components: { schemas: chain } };
+      const url = `${baseUrl.replace('//', '//user:S3CRET@')}/other.json`;
+      const document = { ...documentReferencing(['#/components/schemas/s0', url]), components: { schemas: chain } };
       const { message, everything } = await failure(
-        await OpenAPIToolGenerator.fromJSON(deep, { secureDefaults: true }),
+        await OpenAPIToolGenerator.fromJSON(document, { secureDefaults: true }),
       );
-      expect(message).toContain(
-        'Maximum dereference depth (500) exceeded at <working directory>/#/components/schemas/',
+      expect(message).toBe(
+        'Failed to dereference OpenAPI document: Missing $ref pointer "#/components/schemas/s600". ' +
+          'Token "s600" does not exist.',
       );
       expect(everything).not.toContain(process.cwd());
+      expect(everything).not.toContain('S3CRET');
     });
   });
 });

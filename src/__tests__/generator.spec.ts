@@ -8,9 +8,11 @@ import { DIAGNOSTIC_CODES, MAX_DIAGNOSTICS } from '../types';
 import type { GenerateOptions, LoadOptions, McpOpenAPITool, OpenAPIDocument } from '../types';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
 import { makePinnedLookup } from '../ssrf';
+import { ReferencedDocuments } from '../referenced-documents';
 import { MAX_CONVERSION_ENTRIES, describeValue } from 'openapi-spec';
 import { buildHttpRequest } from '../request-builder';
 import dns from 'node:dns';
+import net from 'node:net';
 
 describe('OpenAPIToolGenerator', () => {
   const simpleOpenAPI: OpenAPIDocument = {
@@ -2008,31 +2010,24 @@ describe('ResponseBuilder', () => {
 });
 
 describe('SSRF Prevention - $ref resolution security', () => {
-  let derefSpy: jest.SpyInstance;
+  /** What a refused `$ref` tells, or `reached` when it may be read: every name has a public address, and no socket connects */
+  const REACHED = 'fetch-failed';
+  let connect: jest.SpyInstance;
 
   beforeEach(() => {
-    // Mock the resolver: these tests inspect the SSRF options passed to
-    // `$RefParser.dereference` (the `canRead`/resolve config) — they must not
-    // perform a real external fetch. Returning the doc unchanged captures the
-    // options without resolving. (Error-handling tests override per-call with
-    // `mockRejectedValueOnce`.)
-    derefSpy = jest
-      .spyOn(
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        require('@apidevtools/json-schema-ref-parser').default.prototype,
-        'dereference',
-      )
-      .mockImplementation(async (doc: unknown) => doc);
+    jest.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    connect = jest.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (this: net.Socket) {
+      const failure = new Error('no network in this test');
+      process.nextTick(() => this.destroy(failure));
+      return this;
+    });
   });
 
   afterEach(() => {
-    derefSpy.mockRestore();
+    jest.restoreAllMocks();
   });
 
-  // SSRF protection applies only to EXTERNAL `$ref`s — so this fixture carries
-  // one, which routes dereference through `$RefParser` (internal-only docs use
-  // the dependency-free dereferencer and never touch `$RefParser`).
-  const minimalSpec: OpenAPIDocument = {
+  const specReferencing = (url: string): OpenAPIDocument => ({
     openapi: '3.0.0',
     info: { title: 'Test', version: '1.0.0' },
     paths: {
@@ -2044,203 +2039,137 @@ describe('SSRF Prevention - $ref resolution security', () => {
         },
       },
     },
-    components: {
-      schemas: {
-        External: { $ref: 'https://api.example.com/schemas/external.json' },
-      },
-    },
+    components: { schemas: { External: { $ref: url } } },
+  });
+
+  /** The rule that keeps a `$ref` to `url` from being read, `REACHED` once a connection is tried */
+  const ruleFor = async (url: string, refResolution?: LoadOptions['refResolution']): Promise<unknown> => {
+    connect.mockClear();
+    const generator = await OpenAPIToolGenerator.fromJSON(specReferencing(url), { refResolution });
+    const error = await generator.generateTools().then(
+      () => undefined,
+      (failure: ParseError) => failure,
+    );
+    const rule = error?.context?.['rule'];
+    expect(connect).toHaveBeenCalledTimes(rule === REACHED ? 1 : 0);
+    return rule;
   };
 
-  it('should block file:// protocol by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const callArgs = derefSpy.mock.calls[0];
-    const options = callArgs[1];
-    expect(options?.resolve?.file).toBe(false);
+  it('refuses a local file by default, also as a path', async () => {
+    expect(await ruleFor('file:///etc/passwd')).toBe('protocol');
+    expect(await ruleFor('/etc/passwd')).toBe('protocol');
+    expect(await ruleFor('schemas/user.json')).toBe('protocol');
   });
 
-  it('should pass canRead filter for http resolver by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const callArgs = derefSpy.mock.calls[0];
-    const options = callArgs[1];
-    expect(options?.resolve?.http?.canRead).toBeInstanceOf(Function);
+  it('reads from public hosts by default, over https and http', async () => {
+    expect(await ruleFor('https://api.example.com/schemas/user.json')).toBe(REACHED);
+    expect(await ruleFor('http://api.example.com/schemas/user.json')).toBe(REACHED);
   });
 
-  it('should allow external HTTPS refs to public hosts by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'https://api.example.com/schemas/user.json' })).toBe(true);
+  it.each([
+    ['the cloud metadata endpoint', 'http://169.254.169.254/latest/meta-data/iam/security-credentials/'],
+    ['localhost', 'http://localhost/admin'],
+    ['the loopback address', 'http://127.0.0.1/admin'],
+    ['a private address (10/8)', 'http://10.0.0.1/internal'],
+    ['a private address (172.16/12)', 'http://172.16.0.1/internal'],
+    ['a private address (192.168/16)', 'http://192.168.1.1/internal'],
+    ['the metadata name of Google Cloud', 'http://metadata.google.internal/computeMetadata/v1/'],
+    // The URL parser writes the dotted form as the hex one
+    ['the metadata endpoint as an IPv4-mapped IPv6 address', 'http://[::ffff:169.254.169.254]/latest/meta-data/'],
+    ['the same in hex', 'http://[::ffff:a9fe:a9fe]/latest/meta-data/'],
+    ['a private address as an IPv4-mapped IPv6 one', 'http://[::ffff:10.0.0.1]/internal'],
+  ])('refuses %s by default', async (_label, url) => {
+    expect(await ruleFor(url)).toBe('internal-address');
   });
 
-  it('should allow external HTTP refs to public hosts by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://api.example.com/schemas/user.json' })).toBe(true);
+  it('reads from a public address that is mapped to IPv6', async () => {
+    expect(await ruleFor('http://[::ffff:8.8.8.8]/schema.json')).toBe(REACHED);
   });
 
-  it('should block cloud metadata endpoint (169.254.169.254) by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://169.254.169.254/latest/meta-data/iam/security-credentials/' })).toBe(false);
+  it('refuses a name that resolves to an internal address', async () => {
+    jest.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '127.0.0.1', family: 4 }] as never);
+    expect(await ruleFor('http://127.0.0.1.nip.io/schema.json')).toBe('resolved-address');
   });
 
-  it('should block localhost by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://localhost/admin' })).toBe(false);
-    expect(canRead({ url: 'http://127.0.0.1/admin' })).toBe(false);
+  it('reads only from allowedHosts when configured', async () => {
+    const refResolution = { allowedHosts: ['schemas.example.com'] };
+    expect(await ruleFor('https://schemas.example.com/user.json', refResolution)).toBe(REACHED);
+    expect(await ruleFor('https://evil.com/schema.json', refResolution)).toBe('host-not-allowed');
   });
 
-  it('should block private IP ranges by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://10.0.0.1/internal' })).toBe(false);
-    expect(canRead({ url: 'http://172.16.0.1/internal' })).toBe(false);
-    expect(canRead({ url: 'http://192.168.1.1/internal' })).toBe(false);
+  it('refuses blockedHosts', async () => {
+    const refResolution = { blockedHosts: ['evil.com', 'malicious.io'] };
+    expect(await ruleFor('https://evil.com/schema.json', refResolution)).toBe('host-blocked');
+    expect(await ruleFor('https://malicious.io/schema.json', refResolution)).toBe('host-blocked');
+    expect(await ruleFor('https://good.com/schema.json', refResolution)).toBe(REACHED);
   });
 
-  it('should block Google cloud metadata hostname by default', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://metadata.google.internal/computeMetadata/v1/' })).toBe(false);
+  it('matches allowedHosts and blockedHosts whatever their case and trailing root dots', async () => {
+    const allowed = { allowedHosts: ['Schemas.Example.com.'] };
+    expect(await ruleFor('https://schemas.example.com/user.json', allowed)).toBe(REACHED);
+    expect(await ruleFor('https://schemas.example.com./user.json', allowed)).toBe(REACHED);
+    expect(await ruleFor('https://schemas.example.org/user.json', allowed)).toBe('host-not-allowed');
+    const blocked = { blockedHosts: ['Evil.com'] };
+    for (const host of ['evil.com', 'evil.com.', 'EVIL.COM..']) {
+      expect(await ruleFor(`https://${host}/schema.json`, blocked)).toBe('host-blocked');
+    }
   });
 
-  it('should disable redirect-following on the http resolver (SSRF redirect-bypass guard)', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    // redirects:0 prevents the resolver from following a 3xx to a blocked target
-    // without re-running canRead.
-    expect(derefSpy.mock.calls[0][1]?.resolve?.http?.redirects).toBe(0);
+  it('refuses a protocol that is not in allowedProtocols, and one that cannot be fetched when it is', async () => {
+    const refResolution = { allowedProtocols: ['https', 'ftp'] };
+    expect(await ruleFor('https://example.com/schema.json', refResolution)).toBe(REACHED);
+    expect(await ruleFor('http://example.com/schema.json', refResolution)).toBe('protocol');
+    expect(await ruleFor('ftp://example.com/schema.json')).toBe('protocol');
+    const error = await (await OpenAPIToolGenerator.fromJSON(specReferencing('ftp://example.com/a'), { refResolution }))
+      .generateTools()
+      .catch((failure: ParseError) => failure);
+    expect(String(error)).toContain('Cannot read $ref "ftp://example.com/a"');
+    expect(connect).not.toHaveBeenCalled();
   });
 
-  it('should provide an SSRF-safe async read for the http resolver (DNS-validated $ref fetch)', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    // The custom `read` performs the actual $ref fetch through `safeFetch`,
-    // which resolves DNS and rejects names mapping to internal addresses —
-    // closing the `127.0.0.1.nip.io` bypass that the sync `canRead` can't catch.
-    expect(derefSpy.mock.calls[0][1]?.resolve?.http?.read).toBeInstanceOf(Function);
+  it('reads files alone when only file is allowed', async () => {
+    const refResolution = { allowedProtocols: ['file'] };
+    expect(await ruleFor('https://example.com/schema.json', refResolution)).toBe('protocol');
+    expect(await ruleFor('file:///no/such/file.json', refResolution)).toBe('file-error');
   });
 
-  it('should block IPv4-mapped IPv6 to cloud metadata / private ranges', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    // Dotted-quad and hex forms of ::ffff:169.254.169.254 (URL normalizes the
-    // dotted form to the hex form) must both be blocked.
-    expect(canRead({ url: 'http://[::ffff:169.254.169.254]/latest/meta-data/' })).toBe(false);
-    expect(canRead({ url: 'http://[::ffff:a9fe:a9fe]/latest/meta-data/' })).toBe(false);
-    // IPv4-mapped private range too.
-    expect(canRead({ url: 'http://[::ffff:10.0.0.1]/internal' })).toBe(false);
-    // A mapped PUBLIC address is still allowed (no over-blocking).
-    expect(canRead({ url: 'http://[::ffff:8.8.8.8]/schema.json' })).toBe(true);
+  it('reads from internal addresses when allowInternalIPs is true', async () => {
+    for (const host of ['169.254.169.254', '127.0.0.1', '10.0.0.1']) {
+      expect(await ruleFor(`http://${host}/schema.json`, { allowInternalIPs: true })).toBe(REACHED);
+    }
   });
 
-  it('should allow file:// when explicitly in allowedProtocols', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowedProtocols: ['file', 'http', 'https'] },
-    });
-    await generator.generateTools();
-
-    const options = derefSpy.mock.calls[0][1];
-    // Not blocked: `$RefParser`'s own file resolver, its `read` wrapped to report failures in order
-    expect(options?.resolve?.file).toEqual({ read: expect.any(Function) });
-  });
-
-  it('should restrict to allowedHosts when configured', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowedHosts: ['schemas.example.com'] },
-    });
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'https://schemas.example.com/user.json' })).toBe(true);
-    expect(canRead({ url: 'https://evil.com/schema.json' })).toBe(false);
-  });
-
-  it('should match allowedHosts / blockedHosts regardless of case and trailing root dots', async () => {
-    const allowGen = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowedHosts: ['Schemas.Example.com.'] },
-    });
-    await allowGen.generateTools();
-    const allowCanRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(allowCanRead({ url: 'https://schemas.example.com/user.json' })).toBe(true);
-    expect(allowCanRead({ url: 'https://schemas.example.com./user.json' })).toBe(true);
-    expect(allowCanRead({ url: 'https://schemas.example.org/user.json' })).toBe(false);
-
-    const blockGen = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { blockedHosts: ['Evil.com'] },
-    });
-    await blockGen.generateTools();
-    const blockCanRead = derefSpy.mock.calls[1][1]?.resolve?.http?.canRead;
-    expect(blockCanRead({ url: 'https://evil.com/schema.json' })).toBe(false);
-    expect(blockCanRead({ url: 'https://evil.com./schema.json' })).toBe(false);
-    expect(blockCanRead({ url: 'https://EVIL.COM../schema.json' })).toBe(false);
-    expect(blockCanRead({ url: 'https://good.com/schema.json' })).toBe(true);
-  });
-
-  it('should support exotic protocols in allowedProtocols', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowedProtocols: ['https', 'ftp'] },
-    });
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'https://example.com/schema.json' })).toBe(true);
-    expect(canRead({ url: 'ftp://example.com/schema.json' })).toBe(true);
-    expect(canRead({ url: 'http://example.com/schema.json' })).toBe(false);
-  });
-
-  it('should block custom blockedHosts', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { blockedHosts: ['evil.com', 'malicious.io'] },
-    });
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'https://evil.com/schema.json' })).toBe(false);
-    expect(canRead({ url: 'https://malicious.io/schema.json' })).toBe(false);
-    expect(canRead({ url: 'https://good.com/schema.json' })).toBe(true);
-  });
-
-  it('should allow internal IPs when allowInternalIPs is true', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowInternalIPs: true },
-    });
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'http://169.254.169.254/latest/meta-data/' })).toBe(true);
-    expect(canRead({ url: 'http://127.0.0.1/admin' })).toBe(true);
-    expect(canRead({ url: 'http://10.0.0.1/internal' })).toBe(true);
-  });
-
-  it('should disable all external resolution when allowedProtocols is empty', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
+  it('leaves references to other documents as they are when allowedProtocols is empty', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(specReferencing('https://api.example.com/user.json'), {
       refResolution: { allowedProtocols: [] },
     });
-    await generator.generateTools();
+    expect(await generator.generateTools()).toHaveLength(1);
+    expect(generator.getDocument().components?.schemas?.['External']).toEqual({
+      $ref: 'https://api.example.com/user.json',
+    });
+    expect(connect).not.toHaveBeenCalled();
+  });
 
-    const options = derefSpy.mock.calls[0][1];
-    expect(options?.resolve?.external).toBe(false);
+  it('does not follow a redirect, which could lead from an allowed host to a blocked one', async () => {
+    connect.mockRestore();
+    const loopback = createLoopbackServer(() => (_req, res) => {
+      res.writeHead(302, { location: '/elsewhere.json' });
+      res.end();
+    });
+    const url = `${await loopback.listen()}/schema.json`;
+    try {
+      const generator = await OpenAPIToolGenerator.fromJSON(specReferencing(url), {
+        refResolution: { allowInternalIPs: true },
+      });
+      await expect(generator.generateTools()).rejects.toMatchObject({ context: { rule: 'response' } });
+      expect(loopback.requests.map((request) => request.url)).toEqual(['/schema.json']);
+    } finally {
+      await loopback.close();
+    }
+  });
+
+  it('refuses a text that is no URL', async () => {
+    expect(await ruleFor('http://[zz]/a.json')).toBe('unreadable');
   });
 
   it('should still resolve internal #/ refs with default settings', async () => {
@@ -2275,8 +2204,6 @@ describe('SSRF Prevention - $ref resolution security', () => {
       },
     };
 
-    // Don't spy - let actual dereference run to verify internal refs work
-    derefSpy.mockRestore();
     const generator = await OpenAPIToolGenerator.fromJSON(specWithInternalRef);
     const tools = await generator.generateTools();
     expect(tools).toHaveLength(1);
@@ -2284,46 +2211,12 @@ describe('SSRF Prevention - $ref resolution security', () => {
   });
 
   it('should still skip all dereferencing when dereference: false', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
+    const generator = await OpenAPIToolGenerator.fromJSON(specReferencing('https://api.example.com/user.json'), {
       dereference: false,
     });
     await generator.generateTools();
 
-    expect(derefSpy).not.toHaveBeenCalled();
-  });
-
-  it('should return false for malformed URLs', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await generator.generateTools();
-
-    const canRead = derefSpy.mock.calls[0][1]?.resolve?.http?.canRead;
-    expect(canRead({ url: 'not-a-valid-url' })).toBe(false);
-    expect(canRead({ url: '' })).toBe(false);
-  });
-
-  it('should disable http resolver when only file protocol is allowed', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec, {
-      refResolution: { allowedProtocols: ['file'] },
-    });
-    await generator.generateTools();
-
-    const options = derefSpy.mock.calls[0][1];
-    expect(options?.resolve?.http).toBe(false);
-    expect(options?.resolve?.external).toBe(true);
-  });
-
-  it('should throw ParseError when dereference fails', async () => {
-    derefSpy.mockRejectedValueOnce(new Error('Circular $ref detected'));
-
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await expect(generator.generateTools()).rejects.toThrow('Failed to dereference OpenAPI document');
-  });
-
-  it('should handle non-Error thrown during dereference', async () => {
-    derefSpy.mockRejectedValueOnce('string dereference error');
-
-    const generator = await OpenAPIToolGenerator.fromJSON(minimalSpec);
-    await expect(generator.generateTools()).rejects.toThrow('string dereference error');
+    expect(connect).not.toHaveBeenCalled();
   });
 
   it('should read a security scheme that is a reference with dereference disabled', async () => {
@@ -2466,7 +2359,7 @@ describe('SSRF Prevention - $ref resolution security', () => {
   });
 });
 
-describe('Worker-safe dereference (internal $refs without $RefParser)', () => {
+describe('Worker-safe dereference (internal $refs need no Node builtins)', () => {
   const internalRefSpec: OpenAPIDocument = {
     openapi: '3.0.0',
     info: { title: 'Internal', version: '1.0.0' },
@@ -2495,13 +2388,12 @@ describe('Worker-safe dereference (internal $refs without $RefParser)', () => {
     },
   };
 
-  it('resolves internal $refs WITHOUT invoking $RefParser (V8-isolate safe)', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const spy = jest.spyOn(require('@apidevtools/json-schema-ref-parser').default.prototype, 'dereference');
+  it('resolves internal $refs without reading other documents (V8-isolate safe)', async () => {
+    const spy = jest.spyOn(ReferencedDocuments.prototype, 'load');
     const generator = await OpenAPIToolGenerator.fromJSON(internalRefSpec);
     const tools = await generator.generateTools();
 
-    // The whole point: no Node-coupled $RefParser on the internal-only path.
+    // The whole point: nothing that needs Node on the internal-only path.
     expect(spy).not.toHaveBeenCalled();
 
     // …and the internal $refs were still resolved (param + response schema).
@@ -6198,7 +6090,7 @@ describe('Specification extensions in a schema keep their $refs as written', () 
     expect(charge.properties.customer['x-expansionResources'].oneOf[0].properties.id).toEqual({ type: 'string' });
   });
 
-  it('gives back each $ref inside an x- value of a schema when $RefParser dereferences (another file)', async () => {
+  it('gives back each $ref inside an x- value of a schema of an API over several files', async () => {
     const fs = require('fs') as typeof import('fs');
     const os = require('os') as typeof import('os');
     const path = require('path') as typeof import('path');
@@ -6286,7 +6178,7 @@ describe('Specification extensions in a schema keep their $refs as written', () 
     expect(Builder.truncateDepth({ 'x-a': { $ref: '#/x' }, 'x-b': true }, 10)).toEqual({ 'x-a': { $ref: '#/x' }, 'x-b': true });
   });
 
-  it('finds the $ref in a schema $RefParser copies for a $ref with siblings, whatever the order it walks', async () => {
+  it('finds the $ref in a schema that is copied for a $ref with siblings, whatever the order of both', async () => {
     const fs = require('fs') as typeof import('fs');
     const os = require('os') as typeof import('os');
     const path = require('path') as typeof import('path');
@@ -6303,7 +6195,7 @@ describe('Specification extensions in a schema keep their $refs as written', () 
           openapi: '3.1.0',
           info: { title: 'pets', version: '1.0.0' },
           paths: {
-            // Pet as is, then Pet with a sibling: $RefParser makes the second a copy of Pet's keys
+            // Pet as is, then Pet with a sibling: the second is a copy of Pet's keys
             '/a': { get: { operationId: 'getA', responses: response(pet) } },
             '/b': {
               get: {
@@ -8385,7 +8277,8 @@ describe('Base URI, $self and references to other documents', () => {
   const os = require('os') as typeof import('os');
   const path = require('path') as typeof import('path');
   const { pathToFileURL } = require('url') as typeof import('url');
-  const refParser = () => require('@apidevtools/json-schema-ref-parser').default.prototype;
+  /** Called once for each dereference that needs other documents */
+  const load = () => jest.spyOn(ReferencedDocuments.prototype, 'load');
 
   const info = { title: 'Pets', version: '1' };
   const servers = [{ url: 'https://api.example.com' }];
@@ -8644,7 +8537,7 @@ describe('Base URI, $self and references to other documents', () => {
         expect(raw.valid).toBe(false);
         expect(raw.errors?.map((e) => e.code)).toEqual(['NO_RESPONSES', 'MISSING_PATH_PARAMETER']);
 
-        const spy = jest.spyOn(refParser(), 'dereference');
+        const spy = load();
         expect(await generator.validate()).toEqual({ valid: true });
         // Generation reuses the dereferenced document: one dereference in all
         expect(await generator.generateTools()).toHaveLength(3);
@@ -8666,7 +8559,7 @@ describe('Base URI, $self and references to other documents', () => {
         await expect(generator.generateTools()).rejects.toThrow('the file cannot be read (ENOENT)');
         fs.renameSync(`${missing}.bak`, missing);
 
-        const spy = jest.spyOn(refParser(), 'dereference');
+        const spy = load();
         const [validation, tools, lint] = await Promise.all([
           generator.validate(),
           generator.generateTools(),
@@ -8680,7 +8573,7 @@ describe('Base URI, $self and references to other documents', () => {
     });
 
     it('validates a document without references to other documents as loaded, reading nothing', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       // Internal references only, a self-reference by URI, and dereferencing turned off
       const internalOnly = entry('#/components/schemas/Pet');
       const selfOnly = entry('https://example.com/api/openapi.json#/components/schemas/Pet');
@@ -8808,7 +8701,7 @@ describe('Base URI, $self and references to other documents', () => {
     });
 
     it('keeps a reference to the document itself local, also under secureDefaults', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       routes['/api/openapi.json'] = {
         ...entry(`${origin}/api/openapi.json#/components/schemas/Pet`),
         paths: {
@@ -8926,7 +8819,7 @@ describe('Base URI, $self and references to other documents', () => {
     };
 
     it('is resolved from the document when nothing else is read, in every version (no fetch)', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       for (const openapi of ['3.0.3', '3.1.0', '3.2.0']) {
         // The relative `$ref` beside it belongs to the `$id`: not this document, left as written
         const document = scoped(openapi);
@@ -8938,23 +8831,24 @@ describe('Base URI, $self and references to other documents', () => {
       expect(spy).not.toHaveBeenCalled();
     });
 
-    it('is made local for $RefParser unless it reads the document with $id scopes', async () => {
-      // `$RefParser` runs (another document is needed); stubbed, to see what it is given
-      const spy = jest.spyOn(refParser(), 'dereference').mockImplementation(async (...args: unknown[]) => args[1]);
+    it('is made local with other documents too, unless this one is read with $id scopes', async () => {
+      // Stubbed, to see what is given to it: the document is read no further
+      const stop = new Error('stop');
+      const spy = load().mockRejectedValue(stop);
       const refOf = async (openapi: string): Promise<unknown> => {
         spy.mockClear();
         const generator = await OpenAPIToolGenerator.fromJSON(scoped(openapi, { Other: { $ref: 'other.json#/Other' } }), {
           documentUri: own,
         });
-        await generator.generateTools();
-        const copy = spy.mock.calls[0][1] as any;
+        await expect(generator.generateTools()).rejects.toThrow('stop');
+        const copy = spy.mock.calls[0][0] as any;
         expect(copy.components.schemas.Wrapper.properties.local.$ref).toBe('relative.json#/x');
         return copy.components.schemas.Wrapper.properties.pet.$ref;
       };
-      // 3.0 and 3.2: `$RefParser` reads `#` from the root, so the reference is local
+      // 3.0 and 3.2: `#` is read from the root, so the reference is local
       expect(await refOf('3.0.3')).toBe('#/components/schemas/Pet');
       expect(await refOf('3.2.0')).toBe('#/components/schemas/Pet');
-      // 3.1: it would read `#` against the `$id`, so the reference is left as written
+      // 3.1: `#` would be read against the `$id`, so the reference is left as written
       expect(await refOf('3.1.0')).toBe(`${own}#/components/schemas/Pet`);
     });
 
@@ -9027,7 +8921,7 @@ describe('Base URI, $self and references to other documents', () => {
     });
 
     it('keeps a reference by $self local under secureDefaults: nothing is fetched', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       const document = entry(`${origin}/api/openapi#/components/schemas/Pet`, { $self: `${origin}/api/openapi` }, '3.2.0');
       (document.paths['/pets'].post as Record<string, unknown>)['responses'] = {
         200: { description: 'ok', content: { 'application/json': { schema: { $ref: 'openapi#/components/schemas/Pet' } } } },
@@ -9327,59 +9221,36 @@ describe('Base URI, $self and references to other documents', () => {
       expect(error.message).not.toMatch(/[\u0000-\u001f]/);
     });
 
-    it('names the reference alone when the resolver is not told where it came from', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference').mockImplementation(async (doc: unknown) => doc);
-      // A fresh set of resolvers (and read queue) for each call
-      const refusedOf = async (options: LoadOptions = {}) => {
-        spy.mockClear();
-        await (await OpenAPIToolGenerator.fromJSON(entry('https://example.com/pet.json'), options)).generateTools();
-        return (spy.mock.calls[0][1] as any).resolve.refused;
-      };
-      const refused = await refusedOf();
-      expect(refused.canRead({ url: 'http://10.0.0.1/a.json' })).toBe(true);
-      expect(refused.canRead({ url: 'https://example.com/a.json' })).toBe(false);
-      expect(refused.canRead({ url: '/srv/a.json' })).toBe(true);
-      await expect(refused.read({ url: 'http://[zz]/a.json' })).rejects.toThrow(
-        'Cannot read external $ref "http://[zz]/a.json": it is not a valid URL',
+    it('names the place of the $ref, its base and what it resolves to', async () => {
+      const refused = async (ref: string, options: LoadOptions = {}) =>
+        (await rejection((await OpenAPIToolGenerator.fromJSON(entry(ref), options)).generateTools())).message;
+      const at = 'at "#/paths/~1pets/post/requestBody/content/application~1json/schema"';
+      const documentUri = 'https://example.com/x';
+      expect(await refused('ftp://a.example/a.json', { documentUri })).toContain(
+        `Cannot read $ref "ftp://a.example/a.json" ${at} resolved against "${documentUri}" to "ftp://a.example/a.json": its`,
       );
-      // Once a read failed, the reads asked for after it are not started
-      await expect(refused.read({ url: '/srv/a.json' })).rejects.toThrow(
-        'Not read: an earlier reference could not be read',
-      );
-      await expect(
-        (await refusedOf()).read({ url: 'file:///a.json', reference: '/a.json', baseUrl: 'https://example.com/x' }),
-      ).rejects.toThrow(
-        'Cannot read $ref "/a.json" resolved against "https://example.com/x" to "file:///a.json": it is read as a local file',
-      );
-      await expect((await refusedOf()).read({ url: '/srv/a.json', reference: 'a.json' })).rejects.toThrow(
-        /^Cannot read \$ref "a.json" to "\/srv\/a.json": it is read as a local file.*\(the document has no base URI/,
-      );
-      // Where the $ref is: known in the entry document only
-      await expect(
-        (await refusedOf()).read({ url: '/a.json', reference: '/a.json', baseUrl: 'https://example.com/root.json#/x/a%25b~1c' }, undefined, {
-          _root$Ref: { path: 'https://example.com/root.json' },
-        }),
-      ).rejects.toMatchObject({ pointer: '/x/a%b~1c' });
-      const elsewhere = (await rejection(
-        (await refusedOf()).read({ url: '/a.json', reference: '/a.json', baseUrl: 'https://example.com/other.json#/x' }, undefined, {
-          _root$Ref: { path: 'https://example.com/root.json' },
-        }),
-      )) as unknown as { pointer?: string };
-      expect(elsewhere.pointer).toBeUndefined();
-
-      // A local path is the file resolver's when file is allowed
-      expect((await refusedOf({ refResolution: { allowedProtocols: ['file', 'https'] } })).canRead({ url: '/srv/a.json' })).toBe(
-        false,
-      );
+      expect(await refused('/srv/a.json')).toMatch(/ to "\/srv\/a.json": it is read as a local file.*\(the document has no base URI/);
     });
 
-    it('stops looking through causes after a few levels', async () => {
-      let error: Error = new Error('innermost');
-      for (let level = 0; level < 10; level++) error = new Error(`level ${level}`, { cause: error });
-      jest.spyOn(refParser(), 'dereference').mockRejectedValueOnce(error);
-      await expect((await OpenAPIToolGenerator.fromJSON(entry('https://example.com/pet.json'))).generateTools()).rejects.toThrow(
-        'Failed to dereference OpenAPI document: level 9',
+    it('says where the $ref is, with the keys as written, in the entry document only', async () => {
+      const own = 'https://example.com/root.json';
+      const refused = { 'a%b/c': { $ref: 'ftp://a.example/a.json' } };
+      const odd = { ...entry('#/components/schemas/Pet'), 'x-a': refused };
+      const here = await rejection((await OpenAPIToolGenerator.fromJSON(odd, { documentUri: own })).generateTools());
+      expect(here.context).toMatchObject({ rule: 'protocol', path: '/x-a/a%b~1c' });
+      routes['/other.json'] = refused;
+      const other = await rejection(
+        (await OpenAPIToolGenerator.fromJSON(entry(`${origin}/other.json#/a%25b~1c`), { refResolution: internal })).generateTools(),
       );
+      expect(other.message).toContain('at "#/a%b~1c"');
+      expect(other.context).toMatchObject({ rule: 'protocol' });
+      expect(other.context).not.toHaveProperty('path');
+      // A file that is nothing but a $ref has no place to name
+      routes['/other.json'] = { $ref: 'ftp://a.example/a.json' };
+      const whole = await rejection(
+        (await OpenAPIToolGenerator.fromJSON(entry(`${origin}/other.json`), { refResolution: internal })).generateTools(),
+      );
+      expect(whole.message).toContain('Cannot read $ref "ftp://a.example/a.json" resolved against');
     });
   });
 
@@ -9501,12 +9372,12 @@ describe('Base URI, $self and references to other documents', () => {
     const otherDocument = () => ({ Extra: { $ref: `${origin}/extra.json` } });
     const paths = [
       ['the internal dereferencer', {}],
-      ['$RefParser (another document is referenced too)', { other: true }],
+      ['that for several documents (another one is referenced too)', { other: true }],
     ] as const;
 
     it.each(paths)('percent-decodes the fragment, whichever dereferencer runs: %s', async (_label, variant) => {
       routes['/extra.json'] = { type: 'string' };
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       for (const fragment of ['A%20B', '50%25', '', 'Pet']) {
         const generator = await OpenAPIToolGenerator.fromJSON(
           document(`${own}#/components/schemas/${fragment}`, 'other' in variant ? otherDocument() : {}),
@@ -9592,7 +9463,7 @@ describe('Base URI, $self and references to other documents', () => {
     });
 
     it('validates what generation reads when the only references are to the document itself', async () => {
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       const selfOnly = {
         ...entry('#/components/schemas/Pet'),
         paths: { '/pets': { get: { $ref: `${own}#/components/x-operations/listPets` } } },
@@ -9613,7 +9484,7 @@ describe('Base URI, $self and references to other documents', () => {
       (many.components as Record<string, unknown>)['x-many'] = Array.from({ length: 100000 }, () => ({
         $ref: `${longOwn}#/components/schemas/Pet`,
       }));
-      const spy = jest.spyOn(refParser(), 'dereference');
+      const spy = load();
       const started = Date.now();
       const generator = await OpenAPIToolGenerator.fromJSON(many, { documentUri: longOwn });
       expect((await generator.validate()).valid).toBe(true);
@@ -9806,7 +9677,8 @@ describe('Base URI, $self and references to other documents', () => {
     });
 
     it('labels anything else unreadable', async () => {
-      jest.spyOn(refParser(), 'dereference').mockRejectedValueOnce('string dereference error');
+      const failure = new Error('something else');
+      load().mockRejectedValueOnce(failure);
       const error = await rejection((await failing({ A: 'https://example.com/pet.json' }, {})).generateTools());
       expect(error.context).toEqual({ rule: 'unreadable' });
     });
@@ -10201,7 +10073,7 @@ describe('dereferencing boolean targets and retries (PR 62 review)', () => {
     }
   });
 
-  it('gives the same result when $RefParser dereferences (a reference to another document)', async () => {
+  it('gives the same result in an API over several documents', async () => {
     await withFiles(
       {
         'openapi.json': withSchema({ type: 'object', properties: { ...properties, self: undefined, other: { $ref: 'never.json' } } }, {
@@ -11145,7 +11017,7 @@ describe('credentials in references that cannot be read', () => {
   it('never quotes them, in the message or the context, also of one read as a local path', async () => {
     const error = await errorOf('https:user:secret@host/pet.json');
     expect(error.context).toMatchObject({ rule: 'protocol', reference: 'https:***@host/pet.json' });
-    // `$RefParser` resolved it to `<cwd>/user:secret@host/pet.json`: the credential is removed there too
+    // It is resolved to `<cwd>/user:secret@host/pet.json`: the credential is removed there too
     expect(String(error.context?.['resolved'])).toMatch(/\/\*\*\*@host\/pet\.json$/);
     expect(JSON.stringify({ message: error.message, context: error.context })).not.toContain('secret');
   });

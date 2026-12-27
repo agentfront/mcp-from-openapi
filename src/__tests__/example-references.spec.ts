@@ -100,7 +100,7 @@ describe('ExampleReferences', () => {
     ['in a schema, when an example has such an object', { items: { $ref: '1' }, example: { $id: '1' } }, '1'],
     ['in a schema, when an extension has such an object', { items: { $ref: '1' }, 'x-pet': { $id: '1' } }, '1'],
     ['in a schema with a name', { $id: 'Pet', items: { $ref: '1' }, example: { $id: '1' } }, '1'],
-    // `$RefParser` finds these, whatever they are called
+    // These are found, whatever they are called
     ['for a schema among others with names', { $id: 'all', pet: { $ref: '1' }, owner: { $id: '1' } }, '1'],
     [
       'for a schema of a file that names its dialect',
@@ -137,7 +137,7 @@ describe('ExampleReferences', () => {
     const examples = new ExampleReferences();
     examples.takeOut(document);
     const [reference] = document.example.owner.pets;
-    // `$RefParser` copies all that it merges, lists too
+    // All that is merged is copied, lists too
     const copy = { example: { ...document.example, owner: { pets: [{ ...reference }] } } };
     examples.putBack(copy);
     expect(copy.example.owner.pets).toEqual([{ $ref: '1' }]);

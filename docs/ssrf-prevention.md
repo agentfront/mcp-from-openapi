@@ -144,15 +144,15 @@ const generator = await OpenAPIToolGenerator.fromJSON(spec, {
 
 ## How It Works
 
-The library configures `@apidevtools/json-schema-ref-parser` with a custom `canRead` function that:
+Before the library reads a document that a `$ref` leads to, it:
 
 1. Parses the `$ref` URL
 2. Checks the protocol against `allowedProtocols`
 3. Checks the hostname against `allowedHosts` (if configured)
 4. Checks the hostname against the blocked list (built-in + `blockedHosts`)
-5. Returns `false` (block) if any check fails
+5. Refuses the reference if any check fails
 
-This happens transparently during the dereference step. A reference that none of the resolvers may read does not fall through to a generic "Unable to resolve" failure: it fails with an error that names the reference, the base it was resolved against, the rule that refused it and the option that would allow it (see [When a Reference Cannot Be Read](#when-a-reference-cannot-be-read)).
+This happens transparently during the dereference step. A refused reference fails with an error that names the reference, the base it was resolved against, the rule that refused it and the option that would allow it (see [When a Reference Cannot Be Read](#when-a-reference-cannot-be-read)).
 
 Every network fetch -- the spec URL in `fromURL` and each external `$ref` -- then goes through `safeFetch`, which:
 
@@ -323,7 +323,7 @@ Failed to dereference OpenAPI document: Cannot read $ref "<reference>" [at "<poi
   - a query, shown as `?...`, because a URL can carry a token there;
   - user information, shown as `***`, also where resolving moved it into a path (percent-encoded or not). Of a reference that holds more than 16 user names nothing else is shown;
   - the process working directory, shown as `<working directory>/`, and the folders above it, shown as `<working directory>/../`.
-  A name that resolves to an internal address is refused without naming the address. `at "<pointer>"` is added when the reference resolver says where in the document the reference is (it does not for a document declaring 3.1, or one with no base).
+  A name that resolves to an internal address is refused without naming the address. `at "<pointer>"` says where the reference is in its document, which is not always the one being loaded.
 - Each quoted part is cut at 256 characters and written with control and bidirectional characters escaped, because the document controls all of them, in the message and in `error.context` alike.
 - The `<hint>` appears only when the document has no base URI and the reference is relative.
 - When several references cannot be read, the one named is the first in document order (the entry document depth first, then each referenced document as it is read), whatever order the network or the disk answers in.
@@ -345,7 +345,7 @@ try {
 }
 ```
 
-`rule` is always there. `reference`, `base` and `resolved` come with the rules that name a reference, and `path`, the JSON Pointer of the `$ref` in the document being loaded (`/paths/~1pets/get/responses/200/content/application~1json/schema`), when the resolver or the library knows it: in the entry document it always does. For a document declaring 3.1, or with a root `$id` or `$schema`, the resolver names the `$id` scope instead of the `$ref`, so the library takes the entry document's first `$ref` to the document that could not be read (one read serves them all); only a relative root `$id` with no base URI to resolve it against leaves such a reference without a `path`. The raw error is not kept in `context`. A failure the library cannot tie to a reference (`invalid-document`, `missing-target` in a referenced document, `unreadable`) keeps the resolver's message, cleaned the same way (no query, no user information, no working directory), and has only `rule`; `too-complex` has only `rule` too.
+`rule` is always there. `reference`, `base` and `resolved` come with the rules that name a reference, and `path`, the JSON Pointer of the `$ref` in the document being loaded (`/paths/~1pets/get/responses/200/content/application~1json/schema`), when the `$ref` is in that document. When several lead to the document that could not be read, it is the first of them (one read serves them all). The raw error is not kept in `context`. A failure that names no `$ref` that way (`invalid-document`, `missing-target`, `unreadable`) has a message of its own, cleaned the same way (no query, no user information, no working directory), and has only `rule`; `too-complex` has only `rule` too.
 
 | `rule` | The reference could not be read because | To allow it |
 |--------|-----------------------------------------|-------------|
@@ -364,7 +364,7 @@ try {
 | `missing-target` | A pointer leads nowhere: in the document itself (a reference by its own URI, see [above](#references-to-the-document-itself)), in a referenced document (`Missing $ref pointer "#/nothing". Token "nothing" does not exist.`), or a plain-name fragment | Fix the pointer |
 | `invalid-document` | A referenced document is not JSON or YAML | |
 | `base-too-long` | A relative reference of a document whose retrieval URI is longer than 2,048 characters | See [Length limits](#length-limits) |
-| `too-complex` | Replacing the references would copy or read far more than the documents hold. A document with a `$ref` to another document, also when that one is left unread (`secureDefaults`), can fail over more than 1,000,000 copied values, more than 2,000,000 to merge the keys beside a `$ref` with what it leads to, or more than 1,000,000 steps and 8 for each value (real APIs need up to 3). A `$ref` or `$id` whose address, with the keys above it, has more than 14,000 characters is refused there too (the longest in a real API has 372), and, when other documents may be read, one that names a host of more than 253 characters. A document that refers to no other can fail over three things. In every version: the pointers of its `$ref`s go through more than 1,000,000 other `$ref`s together (`#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref`), or the lists, maps by names and texts that its `$ref`s repeat (`required: { $ref: '#/x-names' }`) have more than 500,000 entries together after the first use of each, where ten characters of a text are one entry (real APIs have up to 4,785). With a `$ref` to another document this counts too, and each `$ref` with a `description` beside it copies the schema, whose lists and maps then count a fifth, all but an `enum`. From OpenAPI 3.1 on: objects with more than 1,000,000 fields together are copied for a `title` or `description` beside a `$ref` | Put the whole API into one document: there a plain `$ref` to a schema, a parameter or another component is replaced without a copy, as often as you like. Write a long list or text once, in a component that the others refer to |
+| `too-complex` | Replacing the references would copy or read far more than the documents hold. A document with a `$ref` to another document, also when that one is left unread (`secureDefaults`), can fail over more than 1,000,000 values that are copied to merge the keys beside a `$ref` with what it leads to. A `$ref` or `$id` whose address, without the fragment, has more than 14,000 characters is refused there too, as are addresses that have far more characters together than the documents, and, when other documents may be read, one that names a host of more than 253 characters. A document that refers to no other can fail over three things. In every version: the pointers of its `$ref`s go through more than 1,000,000 other `$ref`s together (`#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref`), or the lists, maps by names and texts that its `$ref`s repeat (`required: { $ref: '#/x-names' }`) have more than 500,000 entries together after the first use of each, where ten characters of a text are one entry (real APIs have up to 4,785). With a `$ref` to another document this counts too, and each `$ref` with a `description` beside it copies the schema, whose lists and maps then count a fifth, all but an `enum`. From OpenAPI 3.1 on: objects with more than 1,000,000 fields together are copied for a `title` or `description` beside a `$ref` | Put the whole API into one document: there a plain `$ref` to a schema, a parameter or another component is replaced without a copy, as often as you like. Write a long list or text once, in a component that the others refer to |
 | `unreadable` | Anything else (`Invalid URL`) | |
 
 `generator.validate()` does not throw for these: it returns `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`. See [API Reference](./api-reference.md#instance-methods).

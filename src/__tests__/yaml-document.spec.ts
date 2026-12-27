@@ -8,9 +8,7 @@ import { MAX_REPEATED_VALUES, assertBoundedExpansion } from '../json-copy';
 import { Composer, parse, parseDocument, type Document } from 'yaml';
 import {
   MAX_REPEATED_CHARACTERS,
-  MAX_YAML_ALIASES,
   MAX_YAML_LEVELS,
-  hasMergeKey,
   parseYamlText,
 } from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
@@ -167,6 +165,11 @@ describe('parseYamlText', () => {
         'a: &a {k: 1}\nb: {&m <<: *a, l: [*m], *m : 2}\nc: {&n !!merge "<<": *a, l: *n}\n',
         { a: { k: 1 }, b: { k: 1, l: ['<<'], '<<': 2 }, c: { k: 1, l: '<<' } },
       ],
+      [
+        'an alias of a map in a merge key',
+        'a: {<<: &m {k: 1}, l: *m}\nb: *m\nc: {<<: [&n {k: 2}, *m], l: *n}\nd: {<<: *n}\n',
+        { a: { k: 1, l: { k: 1 } }, b: { k: 1 }, c: { k: 2, l: { k: 2 } }, d: { k: 2 } },
+      ],
       // A merge key would be refused
       ['bytes that look like a merge key', '%YAML 1.1\n---\n{!!binary <<: 1}\n', { '<<': 1 }],
       ['no value at all', '{[a]}\n', { '[a]': null }],
@@ -184,9 +187,10 @@ describe('parseYamlText', () => {
     const uses = (name: string, count: number) => `[${Array(count).fill(name).join(',')}]`;
 
     it(`is refused past ${MAX_REPEATED_CHARACTERS} characters`, () => {
-      const text = (length: number) => `x: &x ${'t'.repeat(length)}\ny: ${uses('*x', MAX_YAML_ALIASES)}\n`;
-      const length = MAX_REPEATED_CHARACTERS / MAX_YAML_ALIASES;
-      expect(parseYamlText(text(length))).toHaveProperty(['y', MAX_YAML_ALIASES - 1], 't'.repeat(length));
+      const count = 2_000;
+      const text = (length: number) => `x: &x ${'t'.repeat(length)}\ny: ${uses('*x', count)}\n`;
+      const length = MAX_REPEATED_CHARACTERS / count;
+      expect(parseYamlText(text(length))).toHaveProperty(['y', count - 1], 't'.repeat(length));
       expect(() => parseYamlText(text(length + 1))).toThrow(
         `The aliases of the YAML document expand to more than ${MAX_REPEATED_CHARACTERS} characters`,
       );
@@ -234,16 +238,14 @@ describe('parseYamlText', () => {
     });
   });
 
-  it(`refuses more than ${MAX_YAML_ALIASES} aliases before resolving them`, () => {
-    const started = Date.now();
-    expect(() => parseYamlText(scalarAliasesYaml(MAX_YAML_ALIASES + 1))).toThrow(
-      `The YAML document uses more than ${MAX_YAML_ALIASES} aliases`,
-    );
-    expect(Date.now() - started).toBeLessThan(2000);
-  });
-
-  it(`accepts exactly ${MAX_YAML_ALIASES} aliases`, () => {
-    expect(() => parseYamlText(scalarAliasesYaml(MAX_YAML_ALIASES))).not.toThrow();
+  it('resolves any number of aliases, each without reading all others', () => {
+    const count = 20_000;
+    const started = process.cpuUsage();
+    const { 'x-list': values } = parseYamlText(scalarAliasesYaml(count)) as Record<string, unknown[]>;
+    expect(values).toHaveLength(2 * count);
+    expect(values.every((value) => value === 'value')).toBe(true);
+    // `yaml` alone goes through all others for each
+    expect(process.cpuUsage(started).user / 1e6).toBeLessThan(5);
   });
 
   it('resolves the aliases of an alias graph without reading the document again for each', () => {
@@ -338,26 +340,6 @@ describe('merge keys', () => {
     for (const version of ['1.1', '1.2']) expect(parseYamlText(`%YAML ${version}\n---\n${text}`)).toEqual(expected);
   });
 
-  it.each([
-    [true, '<<: *a\n'],
-    [true, 'a: {b: 1, << : *a}\n'],
-    [true, '? << # a comment\n: *a\n'],
-    [true, '? <<\n\n: *a\n'],
-    [true, 'a: {!!merge <<: *a}\n'],
-    [true, 'a: {&m <<: *a}\n'],
-    [true, 'a: {b: "c\n  # d", <<: *a}\n'],
-    [true, 'a: {"<<": *a, <<: *a}\n'],
-    [false, 'a: {"<<": *a}\n'],
-    [false, "'<<': *a\n"],
-    [false, '# <<: *a\na: 1 # <<: *a\n'],
-    [false, 'a: shift << :b\n'],
-    [false, 'a: |\n  <<: *a\n'],
-    [false, 'a: 1 << 2\n'],
-    [false, 'a: 1\n'],
-  ])('is found (%j) in %j', (found, text) => {
-    expect(hasMergeKey(text)).toBe(found);
-  });
-
   it('has the keys beside it count, wherever it stands', () => {
     const text = 'a: &a {k: 1, l: 1}\nb: {<<: *a, l: 2}\nc: {l: 3, <<: *a}\n';
     expect(parseYamlText(text)).toEqual({ a: { k: 1, l: 1 }, b: { k: 1, l: 2 }, c: { k: 1, l: 3 } });
@@ -423,12 +405,6 @@ describe('loaders refuse values that expand without bound', () => {
     );
     await expect(OpenAPIToolGenerator.fromYAML(text)).rejects.toThrow(
       /^Failed to parse YAML: Missing closing "quote at line \d+, column \d+$/,
-    );
-  });
-
-  it('fromYAML rejects too many aliases', async () => {
-    await expect(OpenAPIToolGenerator.fromYAML(scalarAliasesYaml(MAX_YAML_ALIASES + 1))).rejects.toThrow(
-      /more than \d+ aliases/,
     );
   });
 
