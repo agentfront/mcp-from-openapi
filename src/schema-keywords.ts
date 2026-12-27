@@ -36,6 +36,8 @@ interface KeywordReading {
   readonly tuples: boolean;
   /** Whether it accepts values the schema as written would refuse */
   loosened: boolean;
+  /** Whether the `type` left out is a list that has `file`, the upload of Swagger 2.0 */
+  isUpload: boolean;
 }
 
 const lostKeywords = new WeakMap<object, SchemaRecord>();
@@ -315,8 +317,9 @@ function keepNames(reading: KeywordReading, keyword: string, value: unknown): vo
 function mendType(reading: KeywordReading, keyword: string, value: unknown): void {
   const wrong = Array.isArray(value) ? value.findIndex((name) => !KNOWN_TYPES.has(name)) : -1;
   if (wrong !== -1) {
-    const found = describeValue((value as unknown[])[wrong]);
-    leaveOut(reading, keyword, mustBe(keyword, found), [keyword, String(wrong)]);
+    const names = value as unknown[];
+    reading.isUpload = names.includes('file');
+    leaveOut(reading, keyword, mustBe(keyword, describeValue(names[wrong])), [keyword, String(wrong)]);
   } else if (isFilledList(value)) keepNames(reading, keyword, value);
   else leaveOut(reading, keyword, mustBe(keyword, foundValue(value)));
 }
@@ -511,7 +514,7 @@ export function readKeywords(schema: object, tuples = false): KeywordReading | u
     if (rule === undefined) continue;
     const value = (schema as SchemaRecord)[keyword];
     if (value === undefined || rule.holds(value)) continue;
-    reading ??= { schema: { ...schema }, problems: [], lost: {}, tuples, loosened: false };
+    reading ??= { schema: { ...schema }, problems: [], lost: {}, tuples, loosened: false, isUpload: false };
     if (rule.mend) rule.mend(reading, keyword, value);
     else leaveOut(reading, keyword, mustBe(keyword, foundValue(value)));
   }

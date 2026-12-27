@@ -1060,6 +1060,67 @@ describe('toJsonSchema remembers what is too large, for conversions that share a
   });
 });
 
+describe('toJsonSchema and the node budget of maps', () => {
+  const names = (count: number) => Array.from({ length: count }, (_, index) => `k${index}`);
+  const mapOf = <T>(count: number, value: T) => Object.fromEntries(names(count).map((name) => [name, value]));
+  const nodesOf = (schema: object, memory?: ConversionMemory, maxNodes = Infinity) => {
+    const sharedBudget = { nodes: 0, maxNodes: Infinity };
+    if (memory) shareMemory(sharedBudget, memory);
+    let failed = '';
+    try {
+      toJsonSchema(schema, { maxNodes, sharedBudget });
+    } catch (error: unknown) {
+      failed = (error as Error).message;
+    }
+    return { nodes: sharedBudget.nodes, failed };
+  };
+
+  it('counts a list of names in `dependencies` like a schema there', () => {
+    // The schema and its keyword, then an entry each; `true` converts at once
+    expect(nodesOf({ dependencies: { a: ['b'], c: ['d', 'e'] } }).nodes).toBe(4);
+    expect(nodesOf({ dependencies: { a: true, c: ['d', 'e'] } }).nodes).toBe(4);
+    expect(toJsonSchema({ dependencies: { a: ['b'], c: { type: 'string' } } }, { maxNodes: 5 })).toEqual({
+      dependencies: { a: ['b'], c: { type: 'string' } },
+    });
+    expect(() => toJsonSchema({ dependencies: { a: ['b'], c: ['d'] } }, { maxNodes: 3 })).toThrow(/node budget of 3 /);
+  });
+
+  it.each(['properties', 'patternProperties', '$defs'])(
+    'refuses a `%s` with more entries than the budget has left before it reads one',
+    (keyword) => {
+      const entries = mapOf(10, true);
+      const read = jest.fn(() => true);
+      Object.defineProperty(entries, 'k0', { enumerable: true, get: read });
+      expect(() => toJsonSchema({ [keyword]: entries }, { maxNodes: 11 })).toThrow(/node budget of 11 /);
+      expect(read).not.toHaveBeenCalled();
+      toJsonSchema({ [keyword]: entries }, { maxNodes: 12 });
+      expect(read).toHaveBeenCalled();
+    },
+  );
+
+  it('counts the same for a large map each time, also with a memory of the document', () => {
+    const memory: ConversionMemory = { readings: new WeakMap(), tooLarge: new WeakMap() };
+    const wide = { properties: mapOf(1500, true) };
+    const keywords = mapOf(1500, 0);
+    const counts = [wide, keywords].map((schema) => nodesOf(schema).nodes);
+    expect(counts).toEqual([1502, 1501]);
+    for (let tool = 0; tool < 2; tool++) {
+      expect([wide, keywords].map((schema) => nodesOf(schema, memory).nodes)).toEqual(counts);
+    }
+    expect(nodesOf(wide, memory, 1000).failed).toMatch(/node budget of 1000 /);
+  });
+
+  it('does not look at the entries of a value that is no schema', () => {
+    const list = [1, 2];
+    Object.defineProperty(list, 'some', { value: jest.fn(Array.prototype.some) });
+    const schema = { enum: list, examples: list, 'x-list': list, type: ['file', 'no type'], not: list };
+    expect(toJsonSchema({ properties: { a: schema }, allOf: [schema] })).toMatchObject({
+      allOf: [{ enum: [1, 2], examples: [1, 2], 'x-list': [1, 2], format: 'binary' }],
+    });
+    expect(list.some).not.toHaveBeenCalled();
+  });
+});
+
 describe('toJsonSchema reads the keywords of a schema once (issue #115)', () => {
   /** A schema that counts how often the names of its `required` are looked at */
   const counted = (extra: object = {}) => {

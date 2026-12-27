@@ -153,16 +153,21 @@ export const SCHEMA_SINGLE_KEYWORDS = [
 /** Keywords whose value is a list of subschemas (besides a tuple `items`). */
 export const SCHEMA_LIST_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const;
 
-/** Map-of-schemas keywords whose subschemas apply to the instance (`$defs`/`definitions` never do) */
-const APPLIED_SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
-  'properties',
-  'patternProperties',
-  'dependentSchemas',
-  'dependencies',
-]);
-
 /** Keywords holding only definitions: a subschema there never applies to the instance */
 export const DEFINITION_KEYWORDS: ReadonlySet<string> = new Set(['$defs', 'definitions']);
+
+/** Map-of-schemas keywords whose subschemas apply to the instance (`$defs`/`definitions` never do) */
+const APPLIED_SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set(
+  ['properties', ...SCHEMA_MAP_KEYWORDS].filter((keyword) => !DEFINITION_KEYWORDS.has(keyword)),
+);
+
+/** Every keyword whose subschemas apply to the instance. The value of any other one is no schema and holds none */
+const APPLIED_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
+  ...APPLIED_SCHEMA_MAP_KEYWORDS,
+  ...SCHEMA_LIST_KEYWORDS,
+  ...SCHEMA_SINGLE_KEYWORDS,
+  ...['items', 'additionalProperties', 'not'],
+]);
 
 /** In-place applicators that collect annotations: what `unevaluatedProperties`/`unevaluatedItems` read */
 const ANNOTATING_APPLICATORS = [
@@ -183,12 +188,18 @@ const ANNOTATING_APPLICATORS = [
  * they are left out (with the `then`/`else` an `if` selects), as is a `contains`'s `maxContains`; a
  * `oneOf` becomes `anyOf`, as a value can now match two members (beside an `anyOf`, it is left out); and
  * `unevaluated*` goes when an annotating applicator holds one, as it may no longer count what that one
- * did. Nothing is added, so no node or level. Internal.
+ * did. Nothing is added, so no node or level. Only the subschemas of `converted` are looked at: `schema`
+ * can have keywords besides, whose values are as the document wrote them, of any length. Internal.
  */
-export function keepAccepting(schema: Record<string, unknown>, isLoosened: (value: unknown) => boolean): boolean {
+export function keepAccepting(
+  schema: Record<string, unknown>,
+  isLoosened: (value: unknown) => boolean,
+  converted: Readonly<Record<string, unknown>> = schema,
+): boolean {
   const loosenedUnder = (keyword: string): boolean => {
-    const value = schema[keyword];
-    if (value === null || typeof value !== 'object' || DEFINITION_KEYWORDS.has(keyword)) return false;
+    const value = converted[keyword];
+    // The entries of any other value, such as an `enum`, are counted by no budget
+    if (!APPLIED_SCHEMA_KEYWORDS.has(keyword) || value === null || typeof value !== 'object') return false;
     const members = Array.isArray(value)
       ? value
       : APPLIED_SCHEMA_MAP_KEYWORDS.has(keyword)
@@ -196,7 +207,7 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
         : [value];
     return members.some(isLoosened);
   };
-  if (!Object.keys(schema).some(loosenedUnder)) return false;
+  if (!Object.keys(converted).some(loosenedUnder)) return false;
   if (ANNOTATING_APPLICATORS.some(loosenedUnder)) {
     delete schema['unevaluatedProperties'];
     delete schema['unevaluatedItems'];
@@ -271,6 +282,7 @@ export function toJsonSchema(schema: object | boolean, options: SchemaConversion
     loosened: new WeakSet(),
     mistaken: undefined,
     readings: remembered?.readings ?? new WeakMap(),
+    sizes: (remembered && (remembered.sizes ??= new WeakMap())) ?? new WeakMap(),
   };
   const limits = `${state.maxDepth} ${state.maxNodes}`;
   if (remembered?.tooLarge.get(root as object)?.has(limits)) throw conversionOverBudget(state.maxNodes);
@@ -344,6 +356,7 @@ interface ConversionState {
   /** Results that do so over a mistake in the document (`loseMistaken`); `undefined` until there is one */
   mistaken: WeakSet<object> | undefined;
   readonly readings: KeywordReadings;
+  readonly sizes: WeakMap<object, number>;
 }
 
 /** What `readKeywords` gave for each schema read so far */
@@ -363,7 +376,12 @@ export interface ConversionMemory {
    * not reused further up
    */
   readonly tooLarge: WeakMap<object, Set<string>>;
+  /** The number of keys of each schema and map that has many: to list them again for every tool takes long */
+  sizes?: WeakMap<object, number>;
 }
+
+/** From how many keys on their number is remembered */
+const MANY_KEYS = 1000;
 
 const sharedMemory = new WeakMap<object, ConversionMemory>();
 
@@ -561,6 +579,22 @@ function charge(state: ConversionState, cost: number): void {
   }
 }
 
+/** The number of keys of a schema or of a map of schemas */
+function sizeOf(node: object, state: ConversionState): number {
+  const known = state.sizes.get(node);
+  if (known !== undefined) return known;
+  const size = Object.keys(node).length;
+  if (size >= MANY_KEYS) state.sizes.set(node, size);
+  return size;
+}
+
+/** Throws now when `count` more nodes cannot fit, before anything is made for them. They are charged one by one */
+function ensureRoom(state: ConversionState, count: number): void {
+  const shared = state.sharedBudget;
+  const sharedFull = shared !== undefined && shared.nodes + count > shared.maxNodes;
+  if (state.nodes + count > state.maxNodes || sharedFull) charge(state, count);
+}
+
 function conversionOverBudget(maxNodes: number): SchemaError {
   return new SchemaError(
     `Schema conversion exceeded the node budget of ${maxNodes} (maxSchemaNodes): shared or recursive ` +
@@ -577,9 +611,7 @@ function conversionOverBudget(maxNodes: number): SchemaError {
  * is rejected before it is walked.
  */
 function queueMembers(members: unknown[], depth: number, slots: unknown[], state: ConversionState): JsonSchema[] {
-  const shared = state.sharedBudget;
-  const sharedFull = shared !== undefined && shared.nodes + members.length > shared.maxNodes;
-  if (state.nodes + members.length > state.maxNodes || sharedFull) charge(state, members.length);
+  ensureRoom(state, members.length);
   const converted: JsonSchema[] = new Array(members.length);
   let holes = 0;
   for (let i = 0; i < members.length; i++) {
@@ -587,6 +619,30 @@ function queueMembers(members: unknown[], depth: number, slots: unknown[], state
     else holes++;
   }
   charge(state, holes);
+  return converted;
+}
+
+/**
+ * The map a map of schemas converts into, with a slot queued for each entry at
+ * `depth`. One with more entries than the budget has left is rejected before
+ * anything is made for them. An entry that is a list holds property names
+ * (`dependencies`) and stays as it is: it is no visit, and costs a node here.
+ */
+function queueEntries(
+  schemas: object,
+  depth: number,
+  slots: unknown[],
+  state: ConversionState,
+  keepsLists = false,
+): Record<string, JsonSchema> {
+  const converted: Record<string, JsonSchema> = {};
+  ensureRoom(state, sizeOf(schemas, state));
+  for (const [name, entry] of Object.entries(schemas)) {
+    if (keepsLists && Array.isArray(entry)) {
+      charge(state, 1);
+      setOwnProperty(converted, name, entry);
+    } else slots.push(converted, name, entry, depth);
+  }
   return converted;
 }
 
@@ -635,7 +691,7 @@ function finishSchema(frame: ConversionFrame, state: ConversionState): JsonSchem
 function loseMistaken({ result, reading }: ConversionFrame, { loosened, mistaken }: ConversionState): boolean {
   if (reading === undefined && mistaken === undefined) return false;
   const written: Record<string, unknown> = { ...result, ...reading?.lost };
-  keepAccepting(written, (value) => loosened.has(value as object));
+  keepAccepting(written, (value) => loosened.has(value as object), result);
   const holdsOne = mistaken !== undefined && keepAccepting(result, (value) => mistaken.has(value as object));
   rememberLost(result, Object.fromEntries(Object.entries(written).filter(([keyword]) => result[keyword] === undefined)));
   return holdsOne;
@@ -802,19 +858,19 @@ function findCyclicNodes(root: object, maxDepth: number, maxNodes: number): Set<
  *   OpenAPI 3 object `{ propertyName }`, so no later step meets a string.
  *
  * `nullable` is the schema's own `nullable` keyword (already taken out), and
- * `lost` holds the keywords left out over a mistake: `nullable: 1` still is a
+ * `reading` has the keywords left out over a mistake: `nullable: 1` still is a
  * `nullable`, and a `type` list with a wrong name beside `file` an upload.
  */
 function normalizeSwaggerKeywords(
   result: Record<string, unknown>,
   nullable: unknown,
-  lost: Readonly<Record<string, unknown>>,
+  reading: ReturnType<typeof readKeywords>,
 ): boolean {
   let effective = nullable;
   // Dropped whenever it is a boolean, also next to `nullable`, so a converted schema converts to itself
   const xNullable = result['x-nullable'];
   if (typeof xNullable === 'boolean') {
-    if (nullable === undefined && lost['nullable'] === undefined) effective = xNullable;
+    if (nullable === undefined && reading?.lost['nullable'] === undefined) effective = xNullable;
     delete result['x-nullable'];
   }
 
@@ -825,7 +881,7 @@ function normalizeSwaggerKeywords(
   } else if (Array.isArray(type) && type.includes('file')) {
     result['type'] = [...new Set(type.map((name: unknown) => (name === 'file' ? 'string' : name)))];
     result['format'] = 'binary';
-  } else if (Array.isArray(lost['type']) && lost['type'].includes('file')) {
+  } else if (reading?.isUpload) {
     result['format'] = 'binary';
   }
 
@@ -847,7 +903,7 @@ function enterSchema(
 ): JsonSchema | typeof PENDING {
   // Converting copies every keyword: a schema with thousands of them, reached
   // by many paths, must not slip under the budget by counting once each time
-  charge(state, Object.keys(schema).length);
+  charge(state, sizeOf(schema, state));
   // One wrong value (`type: int`) and a validator refuses the whole schema: it is read without them. The
   // Validator reports each
   if (!state.readings.has(schema)) state.readings.set(schema, readKeywords(schema));
@@ -892,8 +948,7 @@ function enterSchema(
 
   // Swagger 2.0 constructs, read whatever version the document declares (a
   // 2.0 document is converted before this, but a 3.x one can carry them too)
-  const lost = reading?.lost ?? {};
-  const isNullable = normalizeSwaggerKeywords(result, nullable, lost);
+  const isNullable = normalizeSwaggerKeywords(result, nullable, reading);
 
   // A specification extension the document wrote as a `$ref` is given back as
   // written: a `$ref` there is no Reference Object, and the value resolved in
@@ -912,7 +967,7 @@ function enterSchema(
   // end of processing instead, so nullability is never silently lost. One that
   // lost its `type` over a mistake accepts `null` as it is, and a wrapped body
   // could not be split into its properties.
-  if (isNullable && lost['type'] === undefined) {
+  if (isNullable && reading?.lost['type'] === undefined) {
     const type = result['type'];
     if (type === undefined) {
       frame.wrapNullable = true;
@@ -976,11 +1031,7 @@ function enterSchema(
   // Nested schemas are converted too, so all of them are valid JSON Schema.
   // Their containers are built now; each slot is filled as its child finishes.
   if (result['properties'] !== undefined) {
-    const props: Record<string, JsonSchema> = {};
-    for (const [key, value] of Object.entries(result['properties'] as Record<string, SchemaObject | ReferenceObject>)) {
-      slots.push(props, key, value, childDepth);
-    }
-    result['properties'] = props;
+    result['properties'] = queueEntries(result['properties'] as object, childDepth, slots, state);
   }
 
   // Whatever `items` or `additionalProperties` holds is converted, `null` included: `visitSchema` reads it as
@@ -1013,12 +1064,7 @@ function enterSchema(
   for (const key of SCHEMA_MAP_KEYWORDS) {
     const value = result[key];
     if (value !== undefined) {
-      const mapped: Record<string, JsonSchema> = {};
-      for (const [name, sub] of Object.entries(value as Record<string, SchemaObject | ReferenceObject>)) {
-        if (key === 'dependencies' && Array.isArray(sub)) setOwnProperty(mapped, name, sub);
-        else slots.push(mapped, name, sub, childDepth);
-      }
-      result[key] = mapped;
+      result[key] = queueEntries(value as object, childDepth, slots, state, key === 'dependencies');
     }
   }
   // Single-schema keywords; a boolean is kept
