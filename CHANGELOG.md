@@ -1,3 +1,26 @@
+## [2.12.1] - 2026-12-27
+
+### Changed
+- **A `title`, `summary` or `description` beside a `$ref` takes the place of the target's text, in that place only**, in OpenAPI 3.1 and later (#158). It was dropped. When a `$ref` leads to another one, the text nearest to the place counts. It counts beside a `$ref` to a parameter, a request body or a response too. OpenAPI 3.0 and Swagger 2.0 ignore what stands beside a `$ref`, as before, and the hint of `score()` says so.
+- In a document that refers to no other, what a `$ref` leads to is put in its place, not a copy of it. In `getDocument()`, a component and every plain `$ref` to it are one object, so a change of one is a change of all. A schema that contains itself where it stands is described once, as a component is, and findings that name how many places they concern count each place once.
+- A scope that is no text is read by the names it holds, with a warning: `- read: Read pets` in YAML is the scope `read`.
+- **Limits for documents, far above what real APIs hold:**
+  - The lists, maps by names and texts that the `$ref`s of a document repeat (`required: { $ref: '#/x-names' }`) may have 500,000 entries together after the first use of each, where ten characters of a text are one entry. Past it, loading throws a `ParseError` whose `context.rule` is `too-complex`. Public APIs come to 4,785 at most. A schema, a parameter or another component can be referred to as often as you like.
+  - An object that several places of a Swagger 2.0 document share, such as one path item under many paths, counts towards the 1,000,000 entries of a conversion each time it is read again (`openapi-spec` 1.0.1). A small document could take seconds and a gigabyte of memory.
+  - A YAML file with merge keys that a document refers to may have 2,000,000 characters. All YAML files with `<<` in them, also in a comment, may have 10,000,000 together.
+  - An `$id` of more than 1,000 characters is left out of a tool.
+  - A URI that names a host of more than 253 characters is read as no URI, since no host name is longer. A `$ref` or `$id` with one is refused when other documents may be read.
+- Of the mistakes in a YAML text only the first is kept. It is the one that was reported before, with the same words.
+- The error about a `$ref` that cannot be read shows `***` for a reference that holds more than 16 user names.
+
+### Fixed
+- **A document that `swagger-cli bundle` makes of several files loads, and gives the tools of its files** (#164). In a document that refers to no other, the pointer of a `$ref` is percent-decoded (`#/paths/~1orders~1%7BorderId%7D/get/parameters`), and a name that only looks encoded (`"My%20Pet"`) is still found as it is written. A `$ref` to a list, a text or a number becomes that value. It became an object. A pointer that goes through another `$ref` (`#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref` itself) still becomes `{}`, with an `UNRESOLVED_REFERENCE` warning.
+- **YAML merge keys (`<<: *base`) are read in every document, and in the YAML files that a `$ref` leads to** (#166). They were read only in a document that starts with `%YAML 1.1`. In any other the map was a field called `<<`: the tool had an input of that name, and the shared fields were missing. A `<<` that is neither a map nor a list of maps is an error now, with its line and column; a quoted `"<<"` is an ordinary field.
+- **An example in which a `$ref` names the `$id` of an object, as .NET writes it, stays as it is written** (#167). `{ "$ref": "1" }` was taken for the file `1`, and the load failed. In OpenAPI 3.1 the example held itself.
+- A `properties` or `$defs` that is a `$ref` no longer gives a warning when the tool is right.
+- A response `description` that is no text (`2024` in YAML) is read as absent, with one warning for the response, also in `validate()`. It went into the output schema of the tool as it was, and a strict client refuses such a tool.
+- A parameter's `style`, `explode` or `allowReserved` that is a map or a list is read as absent, with a warning. It was copied into the tool.
+
 ## [2.12.0] - 2026-12-26
 
 ### Added
