@@ -7,6 +7,7 @@ import {
   resolveAddress,
   type DocumentRequest,
 } from '../referenced-documents';
+import { onWindows } from './helpers/on-windows';
 
 type Values = Record<string, unknown>;
 
@@ -66,10 +67,20 @@ describe('entryAddress', () => {
     ['/work', '/srv/50%.json', '/srv/50%25.json'],
     ['/work', 'https://a.example/b.json?c=d', 'https://a.example/b.json?c=d'],
     ['/', undefined, '/'],
+    // Neither has the working directory
+    ['/what? #1', undefined, '/what%3F%20%231/'],
+    ['/50%41', 'api.json', '/50%2541/api.json'],
+    ['/a\\b', '/srv/c\\d.json', '/srv/c%5Cd.json'],
   ])('in the working directory %p, of %p is %p', (directory, root, address) => {
     jest.spyOn(process, 'cwd').mockReturnValue(directory);
     expect(entryAddress(root)).toBe(address);
   });
+
+  it('reads the separators of Windows there', () =>
+    onWindows('C:\\api\\#1', () => {
+      expect(entryAddress()).toBe('c:/api/%231/');
+      expect(entryAddress('C:\\srv\\api.json')).toBe('c:/srv/api.json');
+    }));
 });
 
 describe('ReferencedDocuments', () => {

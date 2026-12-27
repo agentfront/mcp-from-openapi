@@ -119,11 +119,17 @@ export function resolveAddress(base: string, reference: string): string {
   return resolved.pathname + resolved.search + resolved.hash + spaces;
 }
 
+/** A local path as an address, with every character escaped that is no part of a path there */
+const addressOfPath = (path: string): string => {
+  const slashed = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  return encodeURI(slashed).replace(/\?/g, '%3F').replace(/#/g, '%23');
+};
+
 /** The address of the document that is dereferenced: a URL, or the local path `root`, or the working directory */
 export function entryAddress(root = ''): string {
   if (/^\w{2,}:\/\//.test(root)) return resolveAddress('', root);
-  const path = encodeURI(withSlashes(root)).replace(/\?/g, '%3F').replace(/#/g, '%23');
-  return resolveAddress(`${process.cwd().replace(/[\\/]$/, '')}/`, path);
+  const directory = addressOfPath(process.cwd()).replace(/\/$/, '');
+  return resolveAddress(`${directory}/`, addressOfPath(root));
 }
 
 const isRemote = (address: string): boolean => /^https?:\/\//i.test(address);
