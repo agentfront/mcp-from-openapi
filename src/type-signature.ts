@@ -9,6 +9,7 @@
  * wrap the type themselves.
  */
 import { jsonLength } from './json-length';
+import { withinCallStack } from './schema-builder';
 import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 
@@ -470,7 +471,9 @@ export function emitToolTypeScript(
     typeof options.maxDepth === 'number' && Number.isFinite(options.maxDepth)
       ? Math.max(1, Math.floor(options.maxDepth))
       : DEFAULT_MAX_DEPTH;
-  return printTool(toolName, description, inputSchema, outputSchema, maxDepth);
+  return withinCallStack(`A schema is nested too deeply to write its type; lower maxSchemaDepth or maxDepth ${maxDepth}`, () =>
+    printTool(toolName, description, inputSchema, outputSchema, maxDepth),
+  );
 }
 
 function printTool(

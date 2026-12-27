@@ -1,4 +1,5 @@
 /** Tests for TypeScript call-signature emission */
+import { SchemaError } from '../errors';
 import { emitToolTypeScript, toPascalIdentifier } from '../type-signature';
 import type { JsonSchema } from '../types';
 
@@ -211,6 +212,17 @@ describe('emitToolTypeScript text', () => {
     const comment = `  /** ${long.description} */\n`;
     const body = `{\n${comment}  a?: string;\n${comment}  b?: unknown;\n  c?: unknown;\n  d?: unknown;\n}`;
     expect(declaration === `interface TInput ${body}\n\ninterface TOutput ${body}\n\ndeclare function t(input?: TInput): Promise<TOutput>;`).toBe(true);
+  });
+
+  it('refuses a type nested too deeply to write', () => {
+    let schema: any = { type: 'string' };
+    for (let level = 0; level < 100_000; level++) schema = { type: 'array', items: schema };
+    expect(() => sig(schema, undefined, { maxDepth: 1e6 })).toThrow(
+      new SchemaError(
+        'A schema is nested too deeply to write its type; lower maxSchemaDepth or maxDepth 1000000 (maximum call stack size exceeded).',
+      ),
+    );
+    expect(sig(schema)).toBe(`(input: unknown${'[]'.repeat(8)}) => Promise<unknown>`);
   });
 });
 

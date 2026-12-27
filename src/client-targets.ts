@@ -1,11 +1,11 @@
 import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, MAX_VALUE_DEPTH } from './json-copy';
+import { chargeBudget, copyJsonValue, ensureBudget, MAX_VALUE_DEPTH } from './json-copy';
 import { MCP_HEADER_KEYWORD } from './mcp-header';
 import { isSuccessStatus } from './response-builder';
 import { chargeText, chargeTextOf, schemaBudget, type SchemaBudget } from './schema-builder';
-import { setOwnProperty } from 'openapi-spec';
+import { ownProperty, setOwnProperty } from 'openapi-spec';
 
 /**
  * Client dialect targets. Every MCP client accepts a different JSON Schema
@@ -72,42 +72,43 @@ function isSchemaObject(value: unknown): value is SchemaRecord {
 /**
  * Generic copy-on-write walk: `visit` transforms each node top-down, then
  * children are walked. The visitor must return a new node when it changes
- * anything.
+ * anything. A schema that is there several times is walked once and shared the
+ * same way in the result, also by one that contains itself.
  */
-function walkSchema(node: JsonSchema, visit: (node: SchemaRecord) => SchemaRecord): JsonSchema {
-  /* c8 ignore next -- guard for boolean/degenerate schemas in recursive traversal */
-  if (!isSchemaObject(node)) return node;
+function walkSchema(schema: JsonSchema, visit: (node: SchemaRecord) => SchemaRecord): JsonSchema {
+  const walked = new Map<object, SchemaRecord>();
+  // The nodes whose children are still those of the input
+  const pending: SchemaRecord[] = [];
+  const enter = (node: unknown): unknown => {
+    if (!isSchemaObject(node)) return node;
+    let visited = walked.get(node);
+    if (!visited) {
+      visited = visit({ ...node });
+      walked.set(node, visited);
+      pending.push(visited);
+    }
+    return visited;
+  };
 
-  const visited = visit({ ...(node as SchemaRecord) });
-
-  for (const key of MAP_KEYS) {
-    const value = visited[key];
-    if (isSchemaObject(value)) {
+  const result = enter(schema) as JsonSchema;
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    for (const key of MAP_KEYS) {
+      const value = node[key];
+      if (!isSchemaObject(value)) continue;
       const mapped: SchemaRecord = {};
-      for (const [name, sub] of Object.entries(value)) {
-        setOwnProperty(mapped, name, walkSchema(sub as JsonSchema, visit));
-      }
-      visited[key] = mapped;
+      for (const [name, sub] of Object.entries(value)) setOwnProperty(mapped, name, enter(sub));
+      node[key] = mapped;
+    }
+    for (const key of SCHEMA_KEYS) {
+      const value = node[key];
+      if (value !== undefined) node[key] = Array.isArray(value) ? value.map(enter) : enter(value);
+    }
+    for (const key of LIST_KEYS) {
+      const value = node[key];
+      if (Array.isArray(value)) node[key] = value.map(enter);
     }
   }
-
-  for (const key of SCHEMA_KEYS) {
-    const value = visited[key];
-    if (Array.isArray(value)) {
-      visited[key] = value.map((item) => walkSchema(item as JsonSchema, visit));
-    } else if (isSchemaObject(value)) {
-      visited[key] = walkSchema(value as JsonSchema, visit);
-    }
-  }
-
-  for (const key of LIST_KEYS) {
-    const value = visited[key];
-    if (Array.isArray(value)) {
-      visited[key] = value.map((member) => walkSchema(member as JsonSchema, visit));
-    }
-  }
-
-  return visited as JsonSchema;
+  return result;
 }
 
 /**
@@ -137,6 +138,21 @@ export function inliningBudget(limit: number | undefined): SchemaBudget {
   });
 }
 
+/** The `$ref`s followed on the way to a schema: what the last one refers to, and those before it */
+interface Followed {
+  readonly target: object;
+  readonly before: Followed | undefined;
+}
+
+/** A schema to inline, and where the result goes */
+interface InlineTask {
+  readonly container: object;
+  readonly key: string;
+  readonly node: unknown;
+  readonly followed: Followed | undefined;
+  readonly depth: number;
+}
+
 /** `inlineLocalRefs` within `budget`. Internal */
 export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSchema {
   /* c8 ignore next -- guard for degenerate root schemas */
@@ -148,118 +164,138 @@ export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSche
     chargeTextOf(budget, copy);
     return copy;
   };
-  // `replaced`: keys an enclosing `$ref`'s siblings overwrite — left as
-  // `undefined` placeholders (which keep their position), neither copied nor
-  // charged, so the budget measures only what the result keeps
-  const copyValues = (record: SchemaRecord, replaced?: ReadonlySet<string>): SchemaRecord => {
-    const copy: SchemaRecord = { ...record };
-    for (const key of Object.keys(copy)) {
-      copy[key] = replaced?.has(key) ? undefined : copyValue(copy[key], key);
-    }
-    return copy;
-  };
 
-  const root = schema as SchemaRecord;
+  const targets = new Map<string, unknown>();
   const resolvePointer = (pointer: string): unknown => {
+    if (targets.has(pointer)) return targets.get(pointer);
     const parts = pointer
       .replace(/^#\/?/, '')
       .split('/')
       .filter((part) => part.length > 0)
       .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'));
-    let current: unknown = root;
+    let current: unknown = schema;
     for (const part of parts) {
-      if (!isSchemaObject(current)) return undefined;
-      current = current[part];
+      if (!isSchemaObject(current)) break;
+      current = ownProperty(current, part);
     }
+    targets.set(pointer, current);
     return current;
   };
 
-  const inline = (
-    node: JsonSchema,
-    seenPointers: Set<string>,
-    depth: number,
-    replaced?: ReadonlySet<string>,
-  ): JsonSchema => {
+  // The schemas still to inline. Each costs a node at least, so no more wait than the budget has left
+  const tasks: InlineTask[] = [];
+  const queue = (members: object, container: object, followed: Followed | undefined, depth: number): void => {
+    const names = Object.keys(members);
+    ensureBudget(budget, tasks.length + names.length);
+    for (const key of names) {
+      tasks.push({ container, key, node: (members as SchemaRecord)[key], followed, depth });
+    }
+  };
+
+  /** The copy of one schema; the schemas in it are queued, and take their places in it when they are inlined */
+  const inline = ({ node: start, followed: before, depth: startDepth }: Omit<InlineTask, 'container' | 'key'>): unknown => {
     // A boolean schema, or a tuple-of-tuples `items` element (an array): a value
-    if (!isSchemaObject(node)) return copyValue(node, 'items') as JsonSchema;
-    if (depth > MAX_VALUE_DEPTH) {
-      throw new SchemaError(`Inlining the local $refs of a schema nests it more than ${MAX_VALUE_DEPTH} levels deep.`, {
-        maxDepth: MAX_VALUE_DEPTH,
-      });
-    }
-    const record = node as SchemaRecord;
+    if (!isSchemaObject(start)) return copyValue(start, 'items');
+    let node = start;
+    let followed = before;
+    let depth = startDepth;
+    // The keywords beside each `$ref` followed from here win over those of its target. The target leaves such a key
+    // as an `undefined` placeholder, which keeps its position: neither copied nor charged, so the budget measures
+    // only what the result keeps
+    const replaced = new Set<string>();
+    const siblingsOf: SchemaRecord[] = [];
+    /** A copy of `record` with those placeholders */
+    const withoutReplaced = (record: SchemaRecord): SchemaRecord => {
+      const copy = { ...record };
+      for (const key of Object.keys(copy)) if (replaced.has(key)) copy[key] = undefined;
+      return copy;
+    };
+    /** Copies the values of `keys` in `copy`, which is made of a schema of the document */
+    const copyValues = (copy: SchemaRecord): SchemaRecord => {
+      for (const key of Object.keys(copy)) if (copy[key] !== undefined) copy[key] = copyValue(copy[key], key);
+      return copy;
+    };
 
-    const ref = record['$ref'];
-    if (typeof ref === 'string' && !ref.startsWith('#')) {
-      // Non-local refs (URLs, relative files) cannot be resolved here — with
-      // secureDefaults external resolution is off, so they must not survive
-      // into schemas shipped to clients that reject $ref. The replacement is
-      // re-walked so LOCAL refs inside sibling keywords still resolve.
-      const { $ref: _external, ...siblings } = record;
-      return inline(
-        { description: `[External $ref ${ref} removed for client compatibility]`, ...siblings } as JsonSchema,
-        seenPointers,
-        depth,
-        replaced,
-      );
-    }
-    if (typeof ref === 'string') {
-      // 2020-12 allows keywords alongside $ref; siblings win over the target
-      const { $ref: _ref, ...siblings } = record;
-      if (seenPointers.has(ref)) {
-        chargeBudget(budget);
-        const circular = { description: '[Circular $ref removed for client compatibility]', ...siblings };
-        return copyValues(circular, replaced) as JsonSchema;
+    let copy: SchemaRecord | undefined;
+    while (!copy) {
+      if (depth > MAX_VALUE_DEPTH) {
+        throw new SchemaError(
+          `Inlining the local $refs of a schema nests it more than ${MAX_VALUE_DEPTH} levels deep.`,
+          { maxDepth: MAX_VALUE_DEPTH },
+        );
       }
-      const resolved = resolvePointer(ref);
-      if (!isSchemaObject(resolved)) {
+      const { $ref: ref, ...siblings } = node;
+      if (typeof ref !== 'string') {
+        copy = withoutReplaced(node);
         chargeBudget(budget);
-        return copyValues(
-          { description: `[Unresolvable $ref ${ref} removed for client compatibility]`, ...siblings },
-          replaced,
-        ) as JsonSchema;
+        inlineChildren(copy, followed, depth);
+      } else if (!ref.startsWith('#')) {
+        // Non-local refs (URLs, relative files) cannot be resolved here — with
+        // secureDefaults external resolution is off, so they must not survive
+        // into schemas shipped to clients that reject $ref. The replacement is
+        // walked so LOCAL refs inside sibling keywords still resolve.
+        node = { description: `[External $ref ${ref} removed for client compatibility]`, ...siblings };
+      } else {
+        const target = resolvePointer(ref);
+        if (!isSchemaObject(target) || isFollowed(followed, target)) {
+          const problem = isSchemaObject(target) ? 'Circular $ref' : `Unresolvable $ref ${ref}`;
+          chargeBudget(budget);
+          copy = copyValues(withoutReplaced({ description: `[${problem} removed for client compatibility]`, ...siblings }));
+        } else {
+          // 2020-12 allows keywords alongside $ref; siblings win over the target. A `$ref` hop nests the walk one
+          // level deeper
+          siblingsOf.push(withoutReplaced(siblings));
+          for (const key of Object.keys(siblings)) replaced.add(key);
+          followed = { target, before: followed };
+          depth++;
+          node = target;
+        }
       }
-      // The siblings overwrite these keys of the target (as do the enclosing
-      // `$ref`'s): the target leaves them as placeholders. A `$ref` hop nests
-      // the walk one level deeper.
-      const overwritten = new Set([...(replaced ?? []), ...Object.keys(siblings)]);
-      const inlined = inline(resolved as JsonSchema, new Set([...seenPointers, ref]), depth + 1, overwritten);
-      /* c8 ignore next -- inline() only returns non-objects for degenerate boolean schemas */
-      if (!isSchemaObject(inlined)) return inlined;
-      return { ...(inlined as SchemaRecord), ...copyValues(siblings, replaced) } as JsonSchema;
     }
+    for (const siblings of siblingsOf.reverse()) assignOwn(copy, copyValues(siblings));
+    return copy;
+  };
 
-    chargeBudget(budget);
-    const copy: SchemaRecord = { ...record };
+  /** Copies the values of `copy`, a copy of a schema of the document, and queues the schemas in it */
+  const inlineChildren = (copy: SchemaRecord, followed: Followed | undefined, depth: number): void => {
     delete copy['$defs'];
     delete copy['definitions'];
-
     for (const key of Object.keys(copy)) {
       const value = copy[key];
       const kind = KEY_KINDS.get(key);
-      if (replaced?.has(key)) {
-        copy[key] = undefined;
+      if (value === undefined) continue;
+      if (kind === 'schema' && isSchemaObject(value)) {
+        queue({ [key]: value }, copy, followed, depth + 1);
       } else if (kind === 'map' && isSchemaObject(value)) {
         chargeBudget(budget);
-        const mapped: SchemaRecord = {};
-        for (const [name, sub] of Object.entries(value)) {
-          chargeText(budget, name.length);
-          setOwnProperty(mapped, name, inline(sub as JsonSchema, seenPointers, depth + 1));
-        }
+        // The entries stay in their order while they are replaced
+        const mapped = { ...value };
+        for (const name of Object.keys(mapped)) chargeText(budget, name.length);
+        queue(value, mapped, followed, depth + 1);
         copy[key] = mapped;
-      } else if (kind === 'schema' && isSchemaObject(value)) {
-        copy[key] = inline(value as JsonSchema, seenPointers, depth + 1);
       } else if ((kind === 'schema' || kind === 'list') && Array.isArray(value)) {
-        copy[key] = mapSlots(value as JsonSchema[], budget, (member) => inline(member, seenPointers, depth + 1));
+        // Every slot counts, a hole as the `null` it serializes as; holes stay holes
+        ensureBudget(budget, 1 + value.length);
+        const members: unknown[] = new Array(value.length);
+        const present = Object.keys(value).length;
+        chargeBudget(budget, 1 + value.length - present);
+        queue(value, members, followed, depth + 1);
+        copy[key] = members;
       } else {
         copy[key] = copyValue(value, key);
       }
     }
-
-    return copy as JsonSchema;
   };
 
-  return inline(schema, new Set(), 0);
+  const result = inline({ node: schema, followed: undefined, depth: 0 });
+  for (let task = tasks.pop(); task; task = tasks.pop()) setOwnProperty(task.container, task.key, inline(task));
+  return result as JsonSchema;
+}
+
+/** Whether a `$ref` to `target` was followed on the way: another one would lead there again without end */
+function isFollowed(followed: Followed | undefined, target: object): boolean {
+  for (let hop = followed; hop; hop = hop.before) if (hop.target === target) return true;
+  return false;
 }
 
 /** Ensure every array schema carries an `items` schema (permissive when absent). */
@@ -280,32 +316,39 @@ function assignOwn(target: SchemaRecord, source: SchemaRecord): void {
 }
 
 /**
+ * `node` and the members of its `allOf`, at every level, in the order their
+ * keywords apply: a schema after its members, as its own keywords win. One
+ * that is there several times, or contains itself, counts where it is last:
+ * what wins is the same.
+ */
+function appliedSchemas(node: SchemaRecord): SchemaRecord[] {
+  const applied = new Set<SchemaRecord>();
+  const pending = [node];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    if (applied.has(next)) continue;
+    applied.add(next);
+    for (const member of Array.isArray(next['allOf']) ? next['allOf'] : []) if (isSchemaObject(member)) pending.push(member);
+  }
+  return [...applied].reverse();
+}
+
+/**
  * Merge `allOf` members into one node (properties/required union, later
- * scalar keywords win). Members carrying their own `allOf` are merged
- * recursively first, so nested compositions cannot leak into the result and
- * their properties are not lost.
+ * scalar keywords win), those of a member's own `allOf` with them, so nested
+ * compositions cannot leak into the result and their properties are not lost.
  */
 function mergeAllOf(node: SchemaRecord): SchemaRecord {
-  const members = node['allOf'] as SchemaRecord[];
   const merged: SchemaRecord = {};
   const properties: SchemaRecord = {};
   const required = new Set<string>();
-
-  for (const rawMember of members) {
-    /* c8 ignore next -- boolean allOf members are degenerate and rare */
-    if (!isSchemaObject(rawMember)) continue;
-    const member = Array.isArray(rawMember['allOf']) ? mergeAllOf(rawMember) : rawMember;
-    const { properties: memberProps, required: memberRequired, ...scalars } = member;
-    assignOwn(merged, scalars);
-    if (isSchemaObject(memberProps)) assignOwn(properties, memberProps);
-    if (Array.isArray(memberRequired)) memberRequired.forEach((field) => required.add(String(field)));
+  for (const applied of appliedSchemas(node)) {
+    const { allOf, properties: ownProps, required: ownRequired, ...rest } = applied;
+    // One that is no list is no composition, and stays as it is
+    if (allOf !== undefined && !Array.isArray(allOf)) rest['allOf'] = allOf;
+    assignOwn(merged, rest);
+    if (isSchemaObject(ownProps)) assignOwn(properties, ownProps);
+    if (Array.isArray(ownRequired)) for (const field of ownRequired) required.add(String(field));
   }
-
-  const { allOf: _allOf, properties: ownProps, required: ownRequired, ...rest } = node;
-  assignOwn(merged, rest);
-  if (isSchemaObject(ownProps)) assignOwn(properties, ownProps);
-  if (Array.isArray(ownRequired)) ownRequired.forEach((field) => required.add(String(field)));
-
   if (Object.keys(properties).length > 0) merged['properties'] = properties;
   if (required.size > 0) merged['required'] = [...required];
   return merged;
@@ -383,12 +426,8 @@ function describeVariants(members: unknown[], notes: NoteText): string {
 export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
   /* c8 ignore next -- guard for degenerate root schemas */
   if (!isSchemaObject(schema)) return schema;
-  const node = { ...(schema as SchemaRecord) };
-
-  if (Array.isArray(node['allOf'])) {
-    // Re-enter: a member may have contributed a union that now sits at the root
-    return collapseRootCompositions(mergeAllOf(node) as JsonSchema);
-  }
+  // A member may have contributed a union that now sits at the root
+  const node = Array.isArray(schema['allOf']) ? mergeAllOf(schema) : { ...(schema as SchemaRecord) };
 
   const nullableMember = nullableWrapperMember(node);
   if (nullableMember) {
@@ -421,15 +460,25 @@ export function collapseRootCompositions(schema: JsonSchema): JsonSchema {
  * note; other `oneOf`/`anyOf` keep their first variant that accepts some
  * value (a `{ not: {} }` variant, a `false` in the document, accepts none, so
  * leaving it out changes nothing), of several responses the first success,
- * and document the other omitted alternatives; `allOf` merges.
+ * and document the other omitted alternatives; `allOf` merges. A union whose
+ * kept variant leads back to the union says nothing about a value there, and
+ * is left out.
  */
 export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
   const notes: NoteText = { left: MAX_NOTE_TEXT };
   return walkSchema(schema, (node) => {
     // Fixpoint: unwrapping one union can expose another (a nullable wrapper
     // whose member is itself a union, a kept variant carrying its own anyOf).
-    // Each pass strictly removes one composition layer, so this terminates.
+    // Each pass strictly removes one composition layer, and takes the place of
+    // each variant once, so this terminates.
     let current = node;
+    const unwrapped = new Set<SchemaRecord>();
+    /** `rest`, a schema without its union, with the keywords of the `variant` that was kept of it */
+    const unwrap = (variant: SchemaRecord, rest: SchemaRecord): SchemaRecord => {
+      if (unwrapped.has(variant)) return { ...rest };
+      unwrapped.add(variant);
+      return { ...variant, ...rest };
+    };
     for (;;) {
       if (Array.isArray(current['allOf'])) {
         current = mergeAllOf(current);
@@ -455,7 +504,7 @@ export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
       const nullableMember = nullableWrapperMember(current);
       if (nullableMember) {
         const { anyOf: _anyOf, ...rest } = current;
-        const merged = { ...nullableMember, ...rest };
+        const merged = unwrap(nullableMember, rest);
         const note = 'May be null.';
         merged['description'] = merged['description'] ? `${merged['description']} ${note}` : note;
         current = merged;
@@ -468,7 +517,6 @@ export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
         const kept = Array.isArray(members) ? keptVariant(members) : 0;
         if (Array.isArray(members) && members.length > 0 && isSchemaObject(members[kept])) {
           const { [key]: _members, ...rest } = current;
-          const first = { ...(members[kept] as SchemaRecord) };
           const omitted = members.filter((member, index) => index !== kept && !isNeverSchema(member));
           const note =
             omitted.length > 0
@@ -477,7 +525,7 @@ export function collapseNestedUnions(schema: JsonSchema): JsonSchema {
                   notes,
                 )}.`
               : undefined;
-          const merged = { ...first, ...rest };
+          const merged = unwrap(members[kept] as SchemaRecord, rest);
           if (note) {
             merged['description'] = merged['description'] ? `${merged['description']} ${note}` : note;
           }
@@ -543,6 +591,29 @@ export function enforceClosedObjects(schema: JsonSchema): JsonSchema {
   });
 }
 
+/** The schema of an optional property, accepting `null` too */
+function nullableOf(prop: SchemaRecord): SchemaRecord {
+  // The null branch must stay satisfiable: an enum that omits null would
+  // override the widened type and make the property required again.
+  const withNullEnum = (next: SchemaRecord): SchemaRecord => {
+    const enumValues = next['enum'];
+    if (Array.isArray(enumValues) && !enumValues.includes(null)) {
+      return { ...next, enum: [...enumValues, null] };
+    }
+    return next;
+  };
+  const type = prop['type'];
+  if (typeof type === 'string' && type !== 'null') {
+    // An MCP client refuses a tool that declares a header for an input of more than one type
+    const { [MCP_HEADER_KEYWORD]: _header, ...rest } = prop;
+    return withNullEnum({ ...rest, type: [type, 'null'] });
+  }
+  if (Array.isArray(type) && !type.includes('null')) return withNullEnum({ ...prop, type: [...type, 'null'] });
+  // no declared type (or already nullable): null validates the widened
+  // type, but an enum still needs the null member
+  return withNullEnum(prop);
+}
+
 /**
  * OpenAI strict function calling requires EVERY property to be listed in
  * `required`; optional fields are expressed as required-but-nullable. This
@@ -555,6 +626,8 @@ export function enforceClosedObjects(schema: JsonSchema): JsonSchema {
  * out, which forbids it just the same; elsewhere it stays optional.
  */
 export function requireAllProperties(schema: JsonSchema): JsonSchema {
+  // One for each schema, so that properties that share a schema still do
+  const nullables = new Map<SchemaRecord, SchemaRecord>();
   return walkSchema(schema, (node) => {
     if (!isObjectNode(node) || !isSchemaObject(node['properties'])) return node;
 
@@ -578,28 +651,9 @@ export function requireAllProperties(schema: JsonSchema): JsonSchema {
         setOwnProperty(rewritten, name, propSchema);
         continue;
       }
-      const prop = propSchema as SchemaRecord;
-      // The null branch must stay satisfiable: an enum that omits null would
-      // override the widened type and make the property required again.
-      const withNullEnum = (next: SchemaRecord): SchemaRecord => {
-        const enumValues = next['enum'];
-        if (Array.isArray(enumValues) && !enumValues.includes(null)) {
-          return { ...next, enum: [...enumValues, null] };
-        }
-        return next;
-      };
-      const type = prop['type'];
-      if (typeof type === 'string' && type !== 'null') {
-        // An MCP client refuses a tool that declares a header for an input of more than one type
-        const { [MCP_HEADER_KEYWORD]: _header, ...rest } = prop;
-        setOwnProperty(rewritten, name, withNullEnum({ ...rest, type: [type, 'null'] }));
-      } else if (Array.isArray(type) && !type.includes('null')) {
-        setOwnProperty(rewritten, name, withNullEnum({ ...prop, type: [...type, 'null'] }));
-      } else {
-        // no declared type (or already nullable): null validates the widened
-        // type, but an enum still needs the null member
-        setOwnProperty(rewritten, name, withNullEnum(prop));
-      }
+      let nullable = nullables.get(propSchema);
+      if (!nullable) nullables.set(propSchema, (nullable = nullableOf(propSchema)));
+      setOwnProperty(rewritten, name, nullable);
     }
 
     return { ...node, properties: rewritten, required: Object.keys(rewritten).filter((name) => !optional.has(name)) };

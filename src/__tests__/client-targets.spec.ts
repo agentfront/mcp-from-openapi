@@ -12,6 +12,7 @@ import {
   enforceClosedObjects,
   requireAllProperties,
 } from '../client-targets';
+import { SchemaError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import { toSdkTool } from '../sdk';
 
@@ -749,6 +750,74 @@ describe('inlineLocalRefs stays bounded (issue #50)', () => {
     expect(result.properties.a).toBe(true);
     expect(result.items[0]).toEqual(tuple);
     expect(result.items[0]).not.toBe(tuple);
+  });
+});
+
+describe('schemas that are shared, contain themselves, or are nested deeply', () => {
+  const nested = (levels: number, keyword: string): any => {
+    let schema: any = { type: 'string' };
+    for (let level = 0; level < levels; level++) schema = { [keyword]: [schema] };
+    return schema;
+  };
+
+  it.each(['anyOf', 'allOf', 'prefixItems'])('inlines `%s` nested up to 1000 levels', (keyword) => {
+    expect(inlineLocalRefs(nested(1000, keyword))).toEqual(nested(1000, keyword));
+    expect(() => inlineLocalRefs(nested(1001, keyword))).toThrow(
+      new SchemaError('Inlining the local $refs of a schema nests it more than 1000 levels deep.'),
+    );
+  });
+
+  it('transforms a schema that several share once, and shares the result', () => {
+    const shared = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } };
+    const schema = { type: 'object', properties: { a: shared, b: shared }, required: ['a', 'b'] } as any;
+    for (const transform of [ensureArrayItems, collapseNestedUnions, demoteFormats, enforceClosedObjects, requireAllProperties]) {
+      const { a, b } = (transform(schema) as any).properties;
+      expect(a).toBe(b);
+      expect(a).not.toBe(shared);
+    }
+    // Also the form that accepts null too
+    const { a, b } = (requireAllProperties({ ...schema, required: [] }) as any).properties;
+    expect([a.type, a === b]).toEqual([['object', 'null'], true]);
+  });
+
+  it('transforms a schema that contains itself', () => {
+    const node: any = { type: 'object', properties: { size: { type: 'string', format: 'uuid' } }, required: ['next'] };
+    node.properties.next = node;
+    for (const transform of [ensureArrayItems, collapseNestedUnions, demoteFormats, enforceClosedObjects, requireAllProperties]) {
+      const result = transform(node) as any;
+      expect(result.properties.next).toBe(result);
+    }
+  });
+
+  it('leaves out a union whose kept variant is the union itself', () => {
+    const nullable: any = { title: 'Nullable' };
+    nullable.anyOf = [nullable, { type: 'null' }];
+    const first: any = { title: 'First' };
+    first.oneOf = [first, { type: 'string' }];
+    for (const union of [nullable, first]) {
+      const { items } = collapseNestedUnions({ items: union } as any) as any;
+      expect(items.title).toBe(union.title);
+      expect(Object.keys(items)).not.toEqual(expect.arrayContaining([expect.stringMatching(/Of$/)]));
+    }
+  });
+
+  it('merges a member of `allOf` once, however often it is there', () => {
+    const base: any = { title: 'Base', properties: { id: { type: 'string' } }, required: ['id'] };
+    const node: any = { allOf: [base, { allOf: [base], properties: { name: {} } }, true], description: 'All' };
+    base.allOf = [node];
+    expect(collapseRootCompositions(node)).toEqual({
+      title: 'Base',
+      description: 'All',
+      properties: { id: { type: 'string' }, name: {} },
+      required: ['id'],
+    });
+    // One that is no list is kept
+    expect(collapseRootCompositions({ allOf: [{ allOf: 'none', type: 'object' }] } as any)).toEqual({ allOf: 'none', type: 'object' });
+  });
+
+  it('refers to own names only', () => {
+    const { p } = (inlineLocalRefs({ properties: { p: { $ref: '#/properties/constructor' } } } as any) as any).properties;
+    expect(p).toEqual({ description: '[Unresolvable $ref #/properties/constructor removed for client compatibility]' });
   });
 });
 

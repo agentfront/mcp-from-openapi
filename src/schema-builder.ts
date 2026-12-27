@@ -1,6 +1,7 @@
 import type { JSONSchema } from 'zod/v4/core';
 import { SchemaError } from './errors';
 import { chargeBudget, copyJsonValue, mapSlots, measure, type CopyBudget } from './json-copy';
+import { jsonLength } from './json-length';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
@@ -173,6 +174,9 @@ const TEXT_PER_NODE = 400;
 /** The text a schema may hold whatever its node budget: a small one says how many values it has, not how long they are */
 const MIN_SCHEMA_TEXT = DEFAULT_MAX_SCHEMA_NODES * TEXT_PER_NODE;
 
+/** The characters a schema may have as JSON for `SchemaBuilder.clone` to write it, which takes about half a second */
+const MAX_CLONE_LENGTH = 50_000_000;
+
 /** The node budget of a function called on its own, without `maxNodes`: about a second of work */
 const DEFAULT_MAX_NODES = 1_000_000;
 
@@ -232,6 +236,16 @@ export function truncationBudget(limit: number | undefined): SchemaBudget {
   });
 }
 
+/** `step()`; a schema nested too deeply for it is a `SchemaError` with `message`, not one about the call stack. Internal */
+export function withinCallStack<T>(message: string, step: () => T): T {
+  try {
+    return step();
+  } catch (error: unknown) {
+    if (!(error instanceof RangeError) || !/call stack/i.test(error.message)) throw error;
+    throw new SchemaError(`${message} (maximum call stack size exceeded).`);
+  }
+}
+
 /** `SchemaBuilder.truncateDepth` within `budget`. Internal */
 export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: SchemaBudget): JsonSchema {
   const known: TruncationNotes = { loosened: new WeakSet(), held: new WeakMap() };
@@ -244,6 +258,41 @@ interface TruncationNotes {
   loosened: WeakSet<object>;
   /** What the values a cut can remove hold */
   held: WeakMap<object, { nothing: boolean; listsOnly: boolean }>;
+}
+
+/** Whether `value` is a schema with keywords, or a map of schemas */
+function isSchemaNode(value: unknown): value is object {
+  return isObject(value) && !Array.isArray(value);
+}
+
+/** A copy of a schema below which nothing is copied. A boolean schema is no object */
+function rootCopy(schema: JsonSchema): JsonSchema {
+  return isSchemaNode(schema) ? { ...schema } : schema;
+}
+
+/**
+ * The members of a `key` list, each with a `key` list of its own replaced by those of that list, `levels` deep: below
+ * that a list is taken as it is. The members to flatten on their own are added to `pending`.
+ */
+function flattenList(
+  members: unknown[],
+  key: string,
+  levels: number,
+  pending: { node: unknown; levels: number }[],
+): unknown[] {
+  const flat: unknown[] = [];
+  const open = members.map((node) => ({ node, levels })).reverse();
+  for (let next = open.pop(); next; next = open.pop()) {
+    const { node, levels: below } = next;
+    const nested = isSchemaNode(node) ? (node as Record<string, unknown>)[key] : undefined;
+    if (Array.isArray(nested) && !(below < 0)) {
+      for (let index = nested.length - 1; index >= 0; index--) open.push({ node: nested[index], levels: below - 1 });
+    } else {
+      flat.push(node);
+      if (!(below <= 0)) pending.push(next);
+    }
+  }
+  return flat;
 }
 
 /**
@@ -259,35 +308,26 @@ export class SchemaBuilder {
     }
 
     if (schemas.length === 1) {
-      return schemas[0];
+      return rootCopy(schemas[0]);
     }
 
-    const merged: JsonSchema = {
-      type: 'object',
-      properties: {},
-      required: [],
-    };
-
+    const properties: Record<string, JsonSchema> = {};
     const allRequired = new Set<string>();
 
-    for (const schema of schemas) {
-      if (schema.properties) {
-        merged.properties = {
-          ...merged.properties,
-          ...schema.properties,
-        };
+    // A schema or a keyword of another type than JSON Schema gives it has nothing to merge
+    for (const schema of schemas.filter(isObject) as JsonSchema[]) {
+      if (isObject(schema.properties)) {
+        for (const [name, property] of Object.entries(schema.properties)) {
+          setOwnProperty(properties, name, property);
+        }
       }
 
-      if (schema.required) {
+      if (Array.isArray(schema.required)) {
         schema.required.forEach((field) => allRequired.add(field));
       }
     }
 
-    if (allRequired.size > 0) {
-      merged.required = Array.from(allRequired);
-    }
-
-    return merged;
+    return { type: 'object', properties, required: Array.from(allRequired) };
   }
 
   /**
@@ -299,7 +339,7 @@ export class SchemaBuilder {
     }
 
     if (schemas.length === 1) {
-      return schemas[0];
+      return rootCopy(schemas[0]);
     }
 
     return {
@@ -308,10 +348,27 @@ export class SchemaBuilder {
   }
 
   /**
-   * Deep clone a schema
+   * Deep clone a schema, as JSON. A `SchemaError` for one that has more than
+   * 50 million characters as JSON, where each part counts as often as it is
+   * there, that contains itself, or that is nested too deeply for JSON
    */
   static clone(schema: JsonSchema): JsonSchema {
-    return JSON.parse(JSON.stringify(schema));
+    return withinCallStack('The schema is nested too deeply to copy', () => {
+      let length: number;
+      try {
+        length = jsonLength(schema, (text) => text.length + 2);
+      } catch (error: unknown) {
+        throw new SchemaError(`The schema cannot be copied: ${(error as Error).message}.`);
+      }
+      if (length > MAX_CLONE_LENGTH) {
+        throw new SchemaError(
+          `The schema cannot be copied: it has more than ${MAX_CLONE_LENGTH} characters as JSON, as the schemas that ` +
+            `several others share are written for each of them.`,
+          { maxLength: MAX_CLONE_LENGTH },
+        );
+      }
+      return JSON.parse(JSON.stringify(schema));
+    });
   }
 
   /**
@@ -319,26 +376,13 @@ export class SchemaBuilder {
    */
   static removeRefs(schema: JsonSchema): JsonSchema {
     const cloned = this.clone(schema);
-    this.removeRefsRecursive(cloned);
+    const pending: unknown[] = [cloned];
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      const node = next as Record<string, unknown>;
+      if (node['$ref']) delete node['$ref'];
+      for (const value of Object.values(node)) if (isObject(value)) pending.push(value);
+    }
     return cloned;
-  }
-
-  private static removeRefsRecursive(obj: any): void {
-    /* c8 ignore next -- guard for non-object values in recursive traversal */
-    if (!obj || typeof obj !== 'object') return;
-
-    if (obj.$ref) {
-      delete obj.$ref;
-    }
-
-    for (const key in obj) {
-      if (key in obj) {
-        const value = obj[key];
-        if (value && typeof value === 'object') {
-          this.removeRefsRecursive(value);
-        }
-      }
-    }
   }
 
   /**
@@ -547,31 +591,15 @@ export class SchemaBuilder {
     if (maxDepth <= 0) return schema;
 
     const cloned = this.clone(schema);
-
-    if (cloned.oneOf) {
-      const flattened = cloned.oneOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.oneOf ? sub.oneOf : [sub];
-      });
-      cloned.oneOf = flattened as JsonSchema[];
+    // The schemas with lists still to flatten, and how many levels of each
+    const pending: { node: unknown; levels: number }[] = [{ node: cloned, levels: maxDepth }];
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      if (!isObject(next.node)) continue;
+      const node = next.node as Record<string, unknown>;
+      for (const key of ['oneOf', 'anyOf', 'allOf']) {
+        if (Array.isArray(node[key])) node[key] = flattenList(node[key], key, next.levels - 1, pending);
+      }
     }
-
-    if (cloned.anyOf) {
-      const flattened = cloned.anyOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.anyOf ? sub.anyOf : [sub];
-      });
-      cloned.anyOf = flattened as JsonSchema[];
-    }
-
-    if (cloned.allOf) {
-      const flattened = cloned.allOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.allOf ? sub.allOf : [sub];
-      });
-      cloned.allOf = flattened as JsonSchema[];
-    }
-
     return cloned;
   }
 
@@ -590,10 +618,14 @@ export class SchemaBuilder {
    * caps the size of that tree — a `SchemaError` is thrown as soon as it would
    * contain more nodes (1,000,000 when omitted) or text. A value nested more
    * than 1000 levels deep, or circular, cannot be a JSON value: it throws, or
-   * (a cycle) loses the reference back.
+   * (a cycle) loses the reference back. So does a schema whose first
+   * `maxDepth` levels are too many for the call stack.
    */
   static truncateDepth(schema: JsonSchema, maxDepth: number, options: TruncateDepthOptions = {}): JsonSchema {
-    return truncateWithin(schema, maxDepth, truncationBudget(options.maxNodes));
+    const budget = truncationBudget(options.maxNodes);
+    return withinCallStack(`The schema is nested too deeply to cut it at depth ${maxDepth}`, () =>
+      truncateWithin(schema, maxDepth, budget),
+    );
   }
 
   /** Keys whose value is a map of schemas (JSON Schema 2020-12) */
@@ -747,50 +779,42 @@ export class SchemaBuilder {
   // Copy-on-walk over every structural keyword (same key groups as
   // truncateDepth): `visit` transforms each node top-down and must return a
   // new node when it changes anything. The subschema of a `kept` keyword (of
-  // TRUNCATE_SCHEMA_KEYS) is left as it is.
+  // TRUNCATE_SCHEMA_KEYS) is left as it is. A node that is there several
+  // times has one copy: a dereferenced document
+  // shares its schemas, and they can contain themselves.
   private static walkCopy(
-    node: JsonSchema,
+    root: JsonSchema,
     visit: (node: JsonSchema) => JsonSchema,
     kept: ReadonlySet<string> = new Set(),
-    seen = new Map<JsonSchema, JsonSchema>(),
   ): JsonSchema {
-    /* c8 ignore next -- guard for boolean/degenerate schemas in recursive traversal */
-    if (!node || typeof node !== 'object') return node;
-    // Circular/shared nodes reuse the copy already produced — the public
-    // trimming statics accept raw dereferenced documents, which can be cyclic.
-    const existing = seen.get(node);
-    if (existing) return existing;
+    // The schemas still to copy, each where its copy goes. The last one is next
+    const places: { container: Record<string, unknown>; key: string }[] = [];
+    const copies = new Map<unknown, JsonSchema>();
+    const result: Record<string, unknown> = { root };
+    places.push({ container: result, key: 'root' });
+    for (let place = places.pop(); place; place = places.pop()) {
+      const node = place.container[place.key];
+      // Anything else is no schema and stays: a boolean, a list of names in `dependencies`
+      if (!isSchemaNode(node)) continue;
+      const known = copies.get(node);
+      const copy = (known ?? visit({ ...node })) as Record<string, unknown>;
+      setOwnProperty(place.container, place.key, copy);
+      if (known) continue;
+      copies.set(node, copy as JsonSchema);
 
-    const copy = visit({ ...node }) as Record<string, unknown>;
-    seen.set(node, copy as JsonSchema);
-
-    for (const key of this.TRUNCATE_MAP_KEYS) {
-      const value = copy[key];
-      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-        const mapped: Record<string, JsonSchema> = {};
-        for (const [name, sub] of Object.entries(value as Record<string, JsonSchema>)) {
-          setOwnProperty(mapped, name, this.walkCopy(sub, visit, kept, seen));
-        }
-        copy[key] = mapped;
+      const below: typeof places = [];
+      for (const [key, kind] of this.TRUNCATE_KEY_KINDS) {
+        const value = copy[key];
+        if (!isObject(value) || kept.has(key)) continue;
+        if (Array.isArray(value) ? kind !== 'map' : kind === 'map') {
+          const container = (Array.isArray(value) ? value.slice() : { ...value }) as Record<string, unknown>;
+          copy[key] = container;
+          for (const name of Object.keys(container)) below.push({ container, key: name });
+        } else if (kind === 'schema') below.push({ container: copy, key });
       }
+      for (const next of below.reverse()) places.push(next);
     }
-    for (const key of this.TRUNCATE_SCHEMA_KEYS) {
-      if (kept.has(key)) continue;
-      const value = copy[key];
-      if (Array.isArray(value)) {
-        copy[key] = value.map((item) => this.walkCopy(item as JsonSchema, visit, kept, seen));
-      } else if (value !== null && typeof value === 'object') {
-        copy[key] = this.walkCopy(value as JsonSchema, visit, kept, seen);
-      }
-    }
-    for (const key of this.TRUNCATE_LIST_KEYS) {
-      const value = copy[key];
-      if (Array.isArray(value)) {
-        copy[key] = value.map((member) => this.walkCopy(member as JsonSchema, visit, kept, seen));
-      }
-    }
-
-    return copy as JsonSchema;
+    return result['root'] as JsonSchema;
   }
 
   /**

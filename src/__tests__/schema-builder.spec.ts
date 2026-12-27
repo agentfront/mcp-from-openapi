@@ -2,6 +2,7 @@
  * Tests for SchemaBuilder class
  */
 
+import { SchemaError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import { SchemaBuilder, TRUNCATION_NOTE } from '../schema-builder';
 
@@ -449,6 +450,33 @@ describe('SchemaBuilder', () => {
 
       expect(result.type).toBe('string');
     });
+
+    it('should keep the order of members, and flatten the lists of other keywords in them', () => {
+      const s = (title: string) => ({ title });
+      const schema = {
+        oneOf: [s('a'), { oneOf: [s('b'), { oneOf: [s('c')] }, s('d')] }, { anyOf: [{ anyOf: [s('e'), true] }, null] }],
+      } as any;
+
+      expect(SchemaBuilder.flatten(schema)).toEqual({
+        oneOf: [s('a'), s('b'), s('c'), s('d'), { anyOf: [s('e'), true, null] }],
+      });
+    });
+
+    it('should take the list of the deepest level as it is', () => {
+      const nested = (levels: number): any => ({ oneOf: [levels > 1 ? nested(levels - 1) : { type: 'string' }] });
+
+      expect(SchemaBuilder.flatten(nested(5), 0)).toEqual(nested(5));
+      expect(SchemaBuilder.flatten(nested(5), 1)).toEqual(nested(4));
+      expect(SchemaBuilder.flatten(nested(5), 3)).toEqual(nested(2));
+      expect(SchemaBuilder.flatten(nested(5), 4)).toEqual(nested(1));
+      expect(SchemaBuilder.flatten(nested(5), 9)).toEqual(nested(1));
+    });
+
+    it('should leave a keyword that is no list as it is', () => {
+      const schema = { oneOf: { type: 'string' }, anyOf: [{ anyOf: 1 }] } as any;
+
+      expect(SchemaBuilder.flatten(schema)).toEqual(schema);
+    });
   });
 
   describe('simplify', () => {
@@ -794,6 +822,77 @@ describe('SchemaBuilder.truncateDepth depth-bound validation', () => {
   });
 });
 
+describe('SchemaBuilder copies of shared, circular and deeply nested schemas', () => {
+  const nested = (levels: number): any => {
+    let schema: any = { type: 'string' };
+    for (let level = 0; level < levels; level++) schema = { type: 'array', items: schema };
+    return schema;
+  };
+
+  it('clones a schema for each place it is in', () => {
+    const shared = { type: 'string', enum: ['a'] };
+    const result = SchemaBuilder.clone({ properties: { a: shared, b: shared } } as any) as any;
+
+    expect(result).toEqual({ properties: { a: shared, b: shared } });
+    expect(result.properties.a).not.toBe(result.properties.b);
+  });
+
+  it('refuses to clone a schema that contains itself, is nested too deeply, or is too long as JSON', () => {
+    const node: any = { type: 'object', properties: {} };
+    node.properties.self = node;
+    expect(() => SchemaBuilder.clone(node)).toThrow(
+      new SchemaError('The schema cannot be copied: A value that holds itself cannot be written as JSON.'),
+    );
+    expect(() => SchemaBuilder.removeRefs(nested(100_000))).toThrow(
+      new SchemaError('The schema is nested too deeply to copy (maximum call stack size exceeded).'),
+    );
+    const long = { description: 'x'.repeat(20_000_000) };
+    expect(() => SchemaBuilder.simplify({ anyOf: [long, long, long] } as any)).toThrow(/more than 50000000 characters as JSON/);
+  });
+
+  it('passes on an error that is not about the nesting', () => {
+    const schema = { properties: Object.defineProperty({}, 'a', { enumerable: true, get: () => { throw new RangeError('no such property'); } }) };
+    expect(() => SchemaBuilder.truncateDepth(schema as any, 3)).toThrow(new RangeError('no such property'));
+  });
+
+  it('cuts a schema at any depth the call stack has room for', () => {
+    expect(SchemaBuilder.truncateDepth(nested(500), 1000)).toEqual(nested(500));
+    expect(() => SchemaBuilder.truncateDepth(nested(100_000), 1e6)).toThrow(
+      new SchemaError('The schema is nested too deeply to cut it at depth 1000000 (maximum call stack size exceeded).'),
+    );
+  });
+
+  it('trims a schema of any depth', () => {
+    let trimmed = SchemaBuilder.stripExamples({ properties: { deep: nested(100_000) }, examples: [1] } as any) as any;
+    trimmed = trimmed.properties.deep;
+    let levels = 0;
+    for (; trimmed.items; trimmed = trimmed.items) levels++;
+    expect([levels, trimmed]).toEqual([100_000, { type: 'string' }]);
+  });
+
+  it('makes a new root for the only schema of a merge or a union', () => {
+    const schema = { type: 'string', enum: ['a'] } as any;
+    for (const result of [SchemaBuilder.merge([schema]), SchemaBuilder.union([schema])]) {
+      expect(result).toEqual(schema);
+      expect(result).not.toBe(schema);
+    }
+    expect(SchemaBuilder.union([false as any])).toBe(false);
+  });
+
+  it('merges what has the type JSON Schema gives it, and any property name', () => {
+    const schemas = [
+      true,
+      null,
+      { properties: JSON.parse('{ "__proto__": { "type": "string" }, "a": {} }'), required: ['a'] },
+      { properties: 'none', required: 'a' },
+      { properties: { a: { type: 'integer' } }, required: ['b', 'a'] },
+    ] as any[];
+    expect(JSON.stringify(SchemaBuilder.merge(schemas))).toBe(
+      '{"type":"object","properties":{"__proto__":{"type":"string"},"a":{"type":"integer"}},"required":["a","b"]}',
+    );
+  });
+});
+
 describe('SchemaBuilder.truncateDepth and the text of a schema', () => {
   const text = 'x'.repeat(4_000_000);
 
@@ -948,6 +1047,12 @@ describe('SchemaBuilder trimming transforms', () => {
       expect(result.allOf[0].examples).toBeUndefined();
       expect(result.items[0].examples).toBeUndefined();
       expect(result.items[1]).toEqual({ type: 'number' });
+    });
+
+    it('leaves what is no schema as it is: names in `dependencies`, booleans', () => {
+      const schema = { dependencies: { a: ['b'], c: { examples: [1] } }, items: [true, ['a']], oneOf: { examples: [1] } } as any;
+
+      expect(SchemaBuilder.stripExamples(schema)).toEqual({ ...schema, dependencies: { a: ['b'], c: {} } });
     });
   });
 

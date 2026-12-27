@@ -74,6 +74,10 @@ toPascalIdentifier('3d.scan'); // "T3dScan"
 | `$ref` leftovers | `unknown` (declarations are always self-contained) |
 | cycles / nesting beyond `maxDepth` | `unknown` (during generation the printer depth follows `maxSchemaDepth`, so it never collapses levels the schema still carries; standalone default 8) |
 
+| more than 10 million characters | `unknown`, without comments, for what is left of the input or output |
+
+A schema nested too deeply for a large `maxDepth` (thousands of levels) is a `SchemaError`.
+
 All `x-` annotation keywords (`x-parameter-location`, `x-status-code`, `x-mcp-header`, …) are ignored for typing.
 
 ---
