@@ -30,6 +30,14 @@ export const MAX_REPEATED_CHARACTERS = 10_000_000;
 /** Levels a YAML document may nest: real API descriptions have up to 23 */
 export const MAX_YAML_LEVELS = 500;
 
+/**
+ * Tokens a YAML document may have beside one for each `CHARACTERS_PER_TOKEN` of its characters. Each takes up to some
+ * 1,200 bytes while the document is read, however few characters it is written in. API descriptions have one for 5
+ * characters at most, as JSON in one line, and one for 10 to 14 with a line for each value.
+ */
+export const MAX_YAML_TOKENS = 500_000;
+const CHARACTERS_PER_TOKEN = 4;
+
 /** Blank lines a YAML document may have in a row, far more than anyone writes */
 const MAX_BLANK_LINES = 1_000;
 
@@ -41,6 +49,14 @@ const FEW_COMMENTS = 20;
 /** A `%TAG` directive with a prefix of more than 256 characters, which is a part of every tag that uses it */
 const LONG_TAG_PREFIX = /^%TAG[ \t]+[^ \t]+[ \t]+[^ \t]{257}/;
 
+/** What is counted over all documents of a caller that reads several */
+export interface YamlTotals {
+  /** The values their merge keys repeat */
+  values: number;
+  /** Their tokens beside one for each `CHARACTERS_PER_TOKEN` characters */
+  tokens: number;
+}
+
 /** Refuse a text that would take far more work than its size tells, before it is parsed */
 function assertReadableText(text: string): void {
   for (const [blank] of text.matchAll(/\n\s*\n/g)) {
@@ -51,8 +67,9 @@ function assertReadableText(text: string): void {
 }
 
 /** The syntax tokens of a text, refused where they would take far more work than their number tells */
-function* tokensOf(text: string, lineCounter: LineCounter): Generator<CST.Token> {
+function* tokensOf(text: string, lineCounter: LineCounter, totals: YamlTotals): Generator<CST.Token> {
   const parser = new Parser(lineCounter.addNewLine);
+  let left = Math.floor(text.length / CHARACTERS_PER_TOKEN);
   let inRow = 0;
   let comments = 0;
   const endRow = () => {
@@ -65,7 +82,14 @@ function* tokensOf(text: string, lineCounter: LineCounter): Generator<CST.Token>
   for (const lexeme of new Lexer().lex(text)) {
     const type = CST.tokenType(lexeme);
     if (type === 'comment' || type === 'newline' || type === 'space') inRow++;
-    else endRow();
+    else {
+      endRow();
+      // The lexer announces a plain text with a mark of its own, which is no token
+      if (type !== 'scalar' && --left < 0 && ++totals.tokens > MAX_YAML_TOKENS) {
+        const allowed = `${MAX_YAML_TOKENS} tokens beside one for each ${CHARACTERS_PER_TOKEN} characters`;
+        throw new Error(`The YAML document has more than ${allowed}`);
+      }
+    }
     for (const token of parser.next(lexeme)) {
       if (token.type === 'directive' && LONG_TAG_PREFIX.test(token.source)) {
         throw new Error('The YAML document has a %TAG prefix of more than 256 characters');
@@ -98,7 +122,12 @@ interface YamlSchema {
 }
 
 /** `parseDocument` of `yaml`, over `tokensOf`: of the mistakes it finds only the first is kept, and no warning */
-function composeDocument(text: string, lineCounter: LineCounter, schema: YamlSchema): Document.Parsed {
+function composeDocument(
+  text: string,
+  lineCounter: LineCounter,
+  schema: YamlSchema,
+  totals: YamlTotals,
+): Document.Parsed {
   const composer = new Composer({
     ...schema,
     lineCounter,
@@ -116,7 +145,7 @@ function composeDocument(text: string, lineCounter: LineCounter, schema: YamlSch
     failed = true;
     onError(source, code, message);
   };
-  const documents = composer.compose(tokensOf(text, lineCounter), true, text.length);
+  const documents = composer.compose(tokensOf(text, lineCounter, totals), true, text.length);
   // A text without a document has an empty one
   const document = documents.next().value as Document.Parsed;
   const second = documents.next().value;
@@ -282,12 +311,17 @@ function readDocument({ contents }: Document.Parsed, text: string): Findings {
  * that expands without bound, and what `assertReadableText` and `tokensOf` refuse. A repeated key is found here, in one
  * pass over the document, and only the error that is thrown is given its line and column.
  *
- * What its merge keys repeat is added to `merged`, for a caller that reads several documents: the limit here is for one.
+ * What a caller that reads several documents counts over all of them is in `totals`. The tokens have their limit here; of
+ * what the merge keys repeat, which is only added, the limit here is for one document.
  */
-export function parseYamlText(text: string, merged = { values: 0 }, schema: YamlSchema = {}): unknown {
+export function parseYamlText(
+  text: string,
+  totals: YamlTotals = { values: 0, tokens: 0 },
+  schema: YamlSchema = {},
+): unknown {
   assertReadableText(text);
   const lineCounter = new LineCounter();
-  const document = composeDocument(text, lineCounter, schema);
+  const document = composeDocument(text, lineCounter, schema, totals);
   const { mistake, characters, values } = readDocument(document, text);
   let [error] = document.errors;
   if (mistake !== undefined && !(error?.pos[0] < mistake.at)) {
@@ -303,7 +337,7 @@ export function parseYamlText(text: string, merged = { values: 0 }, schema: Yaml
   if (values > MAX_REPEATED_VALUES) {
     throw new Error(`The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`);
   }
-  merged.values += values;
+  totals.values += values;
   if (characters > MAX_REPEATED_CHARACTERS) {
     throw new Error(`The aliases of the YAML document expand to more than ${MAX_REPEATED_CHARACTERS} characters`);
   }

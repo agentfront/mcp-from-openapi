@@ -16,7 +16,7 @@ import { MAX_HOST_NAME, fragmentPointerTokens, namesLongHost, scopesIds } from '
 import { MAX_REPEATED_VALUES } from './json-copy';
 import { at, rootPlace, type Place } from './places';
 import { ReferenceLimitError } from './reference-limits';
-import { parseYamlText } from './yaml-document';
+import { parseYamlText, type YamlTotals } from './yaml-document';
 
 /** What a document is read for */
 export interface DocumentRequest {
@@ -155,7 +155,7 @@ export class ReferencedDocuments {
   private readonly bases = new Map<object, string>();
   /** The documents that are asked for, in the order of the references to them */
   private readonly requests: { readonly address: string; readonly content: Promise<string | Uint8Array> }[] = [];
-  private readonly merged = { values: 0 };
+  private readonly yaml: YamlTotals = { values: 0, tokens: 0 };
   private resolved = 0;
   private characters = 0;
 
@@ -301,8 +301,8 @@ export class ReferencedDocuments {
       }
     }
     try {
-      const document = parseYamlText(text, this.merged, { schema: 'core', resolveKnownTags: true });
-      if (this.merged.values > MAX_REPEATED_VALUES) {
+      const document = parseYamlText(text, this.yaml, { schema: 'core', resolveKnownTags: true });
+      if (this.yaml.values > MAX_REPEATED_VALUES) {
         const reason = `the merge keys of the YAML documents repeat more than ${MAX_REPEATED_VALUES} values`;
         throw new ReferenceLimitError(reason, false);
       }

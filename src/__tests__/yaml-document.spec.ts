@@ -9,6 +9,7 @@ import { Composer, parse, parseDocument, type Document } from 'yaml';
 import {
   MAX_REPEATED_CHARACTERS,
   MAX_YAML_LEVELS,
+  MAX_YAML_TOKENS,
   parseYamlText,
 } from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
@@ -244,6 +245,37 @@ describe('parseYamlText', () => {
       expect(() => parseYamlText(groups.join(''))).toThrow(message);
       expect(() => parseYamlText(groups.slice(0, 50).join(''))).not.toThrow();
       expect(Date.now() - started).toBeLessThan(8000);
+    });
+  });
+
+  describe('its tokens', () => {
+    const totals = (tokens = 0) => ({ values: 0, tokens });
+
+    it.each([
+      // The beginning of the document is one, and one for each 4 characters is not counted
+      ['a list in brackets', 'x: [a, b,c, "d"]', 1 + 11 - 4],
+      ['a list', 'x:\n  - a\n  - b\n', 1 + 6 - 3],
+      ['comments and blank lines', '# a, b\n\n\n#c\nx: 1 # [d]\n', 0],
+      ['a long text', `x: ${'a, [b] '.repeat(50)}`, 0],
+    ])('count beside those its size allows: %s', (_, text, tokens) => {
+      const counted = totals();
+      parseYamlText(text, counted);
+      expect(counted.tokens).toBe(tokens);
+    });
+
+    it(`are ${MAX_YAML_TOKENS} at most, over all documents of a caller`, () => {
+      const text = 'x: [a, b,c, "d"]';
+      const counted = totals(MAX_YAML_TOKENS - 16);
+      parseYamlText(text, counted);
+      expect(parseYamlText(text, counted)).toEqual({ x: ['a', 'b', 'c', 'd'] });
+      expect(() => parseYamlText(text, counted)).toThrow(
+        'The YAML document has more than 500000 tokens beside one for each 4 characters',
+      );
+    });
+
+    it('may be as many as those of a large document of short values', () => {
+      const text = `x: [${Array(120_000).fill('{a: 1}').join(', ')}]\n`;
+      expect(parseYamlText(text)).toHaveProperty(['x', 119_999], { a: 1 });
     });
   });
 
