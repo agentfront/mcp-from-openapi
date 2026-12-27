@@ -554,11 +554,25 @@ async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer | und
 }
 
 /**
- * The local file a reference names, read only when it is a regular file of at most `DEFAULT_MAX_RESPONSE_BYTES`: a device never ends, and opening a pipe waits for a writer
- * (it is opened without waiting). A `file:` URL naming a host (a network share) is refused.
+ * What `read` makes of the local file `path`, which must be a regular file: a device never ends, and opening a pipe
+ * waits for a writer (it is opened without waiting).
  */
+async function withRegularFile<T>(path: string, read: (handle: FileHandle, size: number) => Promise<T>): Promise<T> {
+  const { promises, constants } = await import('node:fs');
+  // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
+  const handle = await promises.open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) throw new Error('it is not a regular file');
+    return await read(handle, stats.size);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The local file a reference names, of at most `DEFAULT_MAX_RESPONSE_BYTES`. A `file:` URL naming a host (a network share) is refused. */
 async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
-  const [{ promises, constants }, { fileURLToPath }] = await Promise.all([import('node:fs'), import('node:url')]);
+  const { fileURLToPath } = await import('node:url');
   try {
     let path: string;
     if (/^file:/i.test(reference)) {
@@ -569,20 +583,14 @@ async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
       const escaped = reference.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
       path = decodeURI(escaped.replace(RESERVED_PATH_ESCAPES, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16))));
     }
-    // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
-    const handle = await promises.open(path.replace(/[\\/]$/, ''), constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      const stats = await handle.stat();
-      if (!stats.isFile()) return { rule: 'file-error', reason: 'it is not a regular file' };
-      const tooLarge: RefRefusal = {
-        rule: 'too-large',
-        reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
-      };
-      if (stats.size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
+    const tooLarge: RefRefusal = {
+      rule: 'too-large',
+      reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
+    };
+    return await withRegularFile(path.replace(/[\\/]$/, ''), async (handle, size) => {
+      if (size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
       return (await readUpTo(handle, DEFAULT_MAX_RESPONSE_BYTES)) ?? tooLarge;
-    } finally {
-      await handle.close();
-    }
+    });
   } catch (error: unknown) {
     const { code, message } = Object(error) as { code?: unknown; message?: unknown };
     return {
@@ -1609,10 +1617,10 @@ export class OpenAPIToolGenerator {
       // A bad option fails before anything is read
       if (options?.documentUri !== undefined) parseDocumentUri(options.documentUri);
       // Lazy-load Node builtins so the module is importable off-Node (Workers).
-      const [path, fs, url] = await Promise.all([import('path'), import('fs/promises'), import('url')]);
+      const [path, url] = await Promise.all([import('path'), import('url')]);
       /* c8 ignore next -- both branches tested but V8 source-map misaligns ternary */
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(process.cwd(), filePath);
-      const content = await fs.readFile(absolutePath, 'utf-8');
+      const content = await withRegularFile(absolutePath, (handle) => handle.readFile('utf-8'));
       const ext = path.extname(filePath).toLowerCase();
 
       let document: OpenAPIDocument;
