@@ -81,6 +81,7 @@
     "test:integration": "jest --testPathPatterns='integration'",
     "test:e2e": "jest -c jest.e2e.config.js",
     "test:coverage": "jest --coverage",
+    "test:security": "node scripts/security-tests.mjs",
     "typecheck": "tsc -p e2e/tsconfig.json --noEmit",
     "clean": "rm -rf dist coverage",
     "prepublishOnly": "yarn clean && yarn build && yarn test"
