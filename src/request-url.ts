@@ -208,6 +208,18 @@ export function readPathKey(key: string): { path: string; query: string } {
   };
 }
 
+/** `.` or `..`, or `..` with parameters (`..;v=1`), which names another place whoever wrote it; each percent-encoded or not */
+const DOT_SEGMENT = /^(?:\.|%2e){1,2}$|^(?:\.|%2e){2}(?:;|%3b)/i;
+
+/**
+ * Whether `path` has a `.` or `..` segment for a URL parser or a server. Some
+ * servers decode `%2F` and `%5C` before they split a path, and read
+ * `/public/..%2Fadmin` as `/admin`.
+ */
+export function hasDotSegment(path: string): boolean {
+  return path.split(/\/|%2f|%5c/i).some((segment) => DOT_SEGMENT.test(segment));
+}
+
 /** A `{name}` expression of a path's key, `name` as its group */
 const EXPRESSION = /\{([^{}]*)\}/g;
 

@@ -3,6 +3,7 @@ import { RequestBuildError, printable, type RequestBuildErrorCode } from './erro
 import {
   expressionsOf,
   fillExpressions,
+  hasDotSegment,
   nameOfPair,
   nameTextOf,
   queryOf,
@@ -2167,11 +2168,10 @@ function assertPathNamesTemplateResource(
   const outlined = outline.split('/');
   const pathSegments = path.split('/');
   pathSegments.forEach((segment, index) => {
-    if (STARTS_WITH_PARAMETERS.test(outlined[index])) return;
     const lastIndex = pathSegments.length - 1;
     const emptyAllowed = index === 0 || (index === lastIndex && outlined[index] === '');
-    const name = withoutParameters(segment);
-    if (isDotSegment(name) || (name === '' && !emptyAllowed)) {
+    const name = STARTS_WITH_PARAMETERS.test(outlined[index]) ? undefined : withoutParameters(segment);
+    if (hasDotSegment(segment) || (name !== undefined && isDotSegment(name)) || (name === '' && !emptyAllowed)) {
       fail(`The request path has an empty or dot segment where its template ${quoted} names a resource`, index);
     }
   });

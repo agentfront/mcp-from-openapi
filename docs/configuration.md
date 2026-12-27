@@ -158,6 +158,8 @@ const tools = await generator.generateTools({
 });
 ```
 
+**What a path filter compares.** `includePaths` and `excludePaths` compare the key of a path with a glob, spelling with spelling. `/%61dmin` is `/admin` for them, as a client sends both alike, and a key with a `.` or `..` segment (also behind an encoded slash, as in `/public/..%2Fadmin`) is refused by validation and by `buildHttpRequest`. They do not know how the server reads a path: `/admin%2Fusers`, `/admin;v=1/users` and `/Admin/users` are not covered by `/admin/**`, though some servers serve one resource under all of them, and neither is `/{section}/users`, where a value can be `admin`. To keep a part of an API away from an agent when you do not trust the author of the document, list what is allowed (`includeOperations`, `includePaths`), and let the server check the credentials it gets.
+
 **Method filters and OpenAPI 3.2.** Which operations a document has depends on the version it declares: the `query` operation and `additionalOperations` exist only in a document declaring 3.2 or newer; a 3.0 or 3.1 document is read with the eight classic methods (see [OpenAPI Versions](./openapi-versions.md)). So an `excludeMethods` list written for the eight old methods cannot be bypassed by a new method in such a document. A 3.2 document is different: `additionalOperations` accepts any HTTP method token, and a method the document adds later is in no denylist. `excludeMethods` is a denylist and cannot cover methods you have not seen; where a 3.2 document can add arbitrary methods, use `includeMethods` (an allowlist) or `readOnlyOnly`, which keeps only operations whose method is safe (an additional method never is, whatever an extension says):
 
 ```typescript

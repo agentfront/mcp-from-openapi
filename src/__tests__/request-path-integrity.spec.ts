@@ -85,7 +85,7 @@ describe('a path value cannot change which resource a request names', () => {
     [{ k: '7' }, false, (name) => `;${name}=k,7`],
   ])('encodes the name style matrix writes, so it adds nothing to the path: %j, explode %p', (value, explode, sent) => {
     for (const [name, encoded] of [
-      ['a/../../b?c', 'a%2F..%2F..%2Fb%3Fc'],
+      ['a/b?c', 'a%2Fb%3Fc'],
       ['a;b=c#d', 'a%3Bb%3Dc%23d'],
       ['user id', 'user%20id'],
     ]) {
@@ -112,14 +112,27 @@ describe('a path value cannot change which resource a request names', () => {
     }
   });
 
-  it.each(['/files/%3B', '/files/;/notes', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
+  it('refuses a name of style matrix with a dot segment in it, as validation does in the key', () => {
+    const tool = toolFor('/{a/../../b}', [pathParameter('a/../../b', 'matrix')]);
+    expect(() => buildHttpRequest(tool, { 'a/../../b': '7' })).toThrow(/has an empty or dot segment/);
+  });
+
+  it.each(['/files/%3B', '/files/;/notes', '/files/group%2Fname', '/files/...%2Fname', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
     'keeps %s, which has no value',
     (path) => {
       expect(buildHttpRequest(toolFor(path, []), {}).url).toBe(`https://api.example.com${path}`);
     },
   );
 
-  it.each(['/files/..;v={id}', '/files/..%3Bv={id}', '/files/%2e.;v={id}'])(
+  it.each([
+    '/files/..;v={id}',
+    '/files/..%3Bv={id}',
+    '/files/%2e.;v={id}',
+    '/files/..%2F{id}',
+    '/files/{id}%2f%2E%2e',
+    '/files/.%5C{id}',
+    '/files/;v=1%2F..%2F{id}',
+  ])(
     'refuses %s, which leaves the path',
     (path) => {
       expect(() => buildHttpRequest(toolFor(path, [pathParameter('id')]), { id: '7' })).toThrow(

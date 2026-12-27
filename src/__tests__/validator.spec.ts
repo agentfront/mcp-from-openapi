@@ -182,6 +182,25 @@ describe('Validator', () => {
         );
       });
 
+      it.each(['/files/../notes', '/files/%2e%2E/notes', '/files/..%2Fnotes', '/files/.%5Cnotes', '/files/..;v=1/notes'])(
+        'refuses the key %s, which names another path',
+        async (path) => {
+          const { errors } = await validator.validate({ openapi: '3.1.0', info: { title: 'T', version: '1' }, paths: { [path]: {} } });
+          expect(errors).toEqual([
+            {
+              message: `Path ${path} has a \`.\` or \`..\` segment, which URL parsers and servers resolve to another path`,
+              path: `/paths/${path}`,
+              code: 'INVALID_PATH_FORMAT',
+            },
+          ]);
+        },
+      );
+
+      it.each(['/files/group%2Fname', '/files/...%2Fname', '/files/.;v=1', '/v1.0/a..b'])('takes the key %s', async (path) => {
+        const { valid } = await validator.validate({ openapi: '3.1.0', info: { title: 'T', version: '1' }, paths: { [path]: {} } });
+        expect(valid).toBe(true);
+      });
+
       it('should warn when path has no operations', async () => {
         const doc: OpenAPIDocument = {
           openapi: '3.0.0',

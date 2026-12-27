@@ -9,7 +9,7 @@ import {
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
 import { printable } from './errors';
-import { readPathKey } from './request-url';
+import { hasDotSegment, readPathKey } from './request-url';
 import { operationTextDiagnostics } from './operation-fields';
 import { schemaFindings } from './schema-findings';
 import {
@@ -24,7 +24,6 @@ import {
   diagnosticKey,
   featureNewerThanDeclared,
   getSpecProfile,
-  isDotSegment,
   isSpecObject,
   jsonPointer,
   listOperations,
@@ -1216,11 +1215,8 @@ export class Validator {
 
 /** Why the segments of a path name another resource than they say, or `undefined` */
 function segmentProblem(path: string): string | undefined {
-  const segments = path.split('/');
-  if (segments.slice(1, -1).some((segment) => segment === '')) return 'has an empty segment (`//`)';
-  if (segments.some(isDotSegment)) {
-    return 'has a `.` or `..` segment, which URL parsers resolve to another path';
-  }
+  if (path.split('/').slice(1, -1).includes('')) return 'has an empty segment (`//`)';
+  if (hasDotSegment(path)) return 'has a `.` or `..` segment, which URL parsers and servers resolve to another path';
   return undefined;
 }
 
