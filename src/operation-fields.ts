@@ -60,17 +60,38 @@ export function unreadableParameters(owner: unknown, pointer: string): SpecDiagn
   return fieldTypeDiagnostic('parameters must be an array', parameters, path, 'the operation makes no tool');
 }
 
+/** The scopes a Security Requirement gives a scheme, and what is wrong when they are no list of texts */
+interface Scopes {
+  readonly scopes: string[];
+  readonly problem?: { readonly rule: string; readonly found: unknown; readonly reading: string };
+}
+
 /**
  * The scopes a Security Requirement gives a scheme: a text is one scope
  * (`login: read`), and a value that names nothing is none, such as `null`, the
  * empty list of `- login:` in YAML, or `true`. `undefined` for anything else:
  * read as none, it would make a tool that asks for less than the document
  * says, so the operation makes no tool.
+ *
+ * In a list, a map names its keys (`- read: Read pets` in YAML), another list
+ * its texts, and a number is its text. `of` names the scheme in a message.
  */
-export function readScopes(value: unknown): string[] | undefined {
-  if (Array.isArray(value)) return value;
-  if (holdsNothing(value) || value === true) return [];
-  return isText(value) ? [value] : undefined;
+export function readScopes(value: unknown, of: string): Scopes | undefined {
+  if (Array.isArray(value)) {
+    if (value.every(isText)) return { scopes: value };
+    const scopes = value.flatMap((entry) => {
+      if (Array.isArray(entry)) return entry.filter(isText);
+      return isSpecObject(entry) ? Object.keys(entry) : [scalarText(entry) ?? entry].filter(isText);
+    });
+    const found: unknown = value.find((entry) => !isText(entry));
+    const reading = 'it is read as the scopes it names';
+    return { scopes, problem: { rule: `Each scope of ${of} must be a string`, found, reading } };
+  }
+  // `null` is the empty list of `- key:` in YAML
+  if (value === null) return { scopes: [] };
+  const problem = { rule: `The scopes of ${of} must be an array`, found: value };
+  if (holdsNothing(value) || value === true) return { scopes: [], problem: { ...problem, reading: 'it is read as none' } };
+  return isText(value) ? { scopes: [value], problem: { ...problem, reading: 'it is read as one scope' } } : undefined;
 }
 
 /** The text of a number or a boolean, which YAML makes of `2024` and `true`; `undefined` for any other value */

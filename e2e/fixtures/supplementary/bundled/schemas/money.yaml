@@ -1,0 +1,4 @@
+type: object
+properties:
+  units: { type: integer }
+  cents: { type: integer, maximum: 99 }

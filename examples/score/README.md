@@ -51,7 +51,7 @@ node examples/score/changes.mjs before.yaml openapi.yaml
 New:
   undescribed-inputs, createOrder (/paths/~1orders/post)
     1 of 1 input(s) have no description, or one that only repeats the name: sku.
-    Describe each parameter and each property of the body; a body that is a list, a text or a file, in its requestBody. A description next to a $ref is not read: put the $ref in an allOf.
+    Describe each parameter and each property of the body; a body that is a list, a text or a file, in its requestBody. OpenAPI 3.0 and Swagger 2.0 do not read a description next to a $ref: put the $ref in an allOf.
 
 Solved:
   missing-description, createOrder (/paths/~1orders/post)

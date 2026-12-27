@@ -1,4 +1,14 @@
-import { copyReferenceSites, isExtensionKey, recordReferenceSite, referenceAt } from '../reference-sites';
+import {
+  copyReferenceSites,
+  isExtensionKey,
+  recordDescribed,
+  recordReferenceSite,
+  recordReferenceValue,
+  referenceAt,
+  textsBeside,
+  textsOf,
+  undescribed,
+} from '../reference-sites';
 
 describe('reference sites', () => {
   it('gives the $ref text of a site while it holds the value put there, an array index read as its text', () => {
@@ -18,30 +28,58 @@ describe('reference sites', () => {
     expect(referenceAt(container, 'a', { type: 'object' })).toBeUndefined();
   });
 
-  it('finds an object put in place of a $ref by itself, anywhere, with the first text recorded for it', () => {
+  it('finds an object recorded by itself, anywhere, with the first text recorded for it', () => {
     const owner = { type: 'object' };
-    recordReferenceSite({}, 'a', '#/components/schemas/Owner', owner);
-    recordReferenceSite({}, 'b', './owner.json', owner);
+    recordReferenceValue(owner, '#/components/schemas/Owner');
+    recordReferenceValue(owner, './owner.json');
 
     expect(referenceAt({ copy: owner }, 'copy', owner)).toBe('#/components/schemas/Owner');
     // A primitive is found only at its site; an object nobody put anywhere is not found
-    recordReferenceSite({}, 'c', '#/Never', false);
+    recordReferenceValue(false, '#/Never');
+    recordReferenceValue(null, '#/Never');
     expect(referenceAt({ c: false }, 'c', false)).toBeUndefined();
     expect(referenceAt({ d: {} }, 'd', {})).toBeUndefined();
     expect(referenceAt({ e: null }, 'e', null)).toBeUndefined();
   });
 
-  it('copies the sites of one container to another, keeping those the target has', () => {
-    const from = { a: false };
-    const to: Record<string, unknown> = { a: false, b: true };
-    recordReferenceSite(from, 'a', '#/A', false);
-    recordReferenceSite(to, 'b', '#/B', true);
-    copyReferenceSites(from, to);
-    copyReferenceSites({}, to);
+  it('does not take an object for a reference that is recorded for another place only', () => {
+    const owner = { type: 'object' };
+    recordReferenceSite({}, 'a', '#/components/schemas/Owner', owner);
+    expect(referenceAt({ inline: owner }, 'inline', owner)).toBeUndefined();
+  });
 
-    expect(referenceAt(to, 'a', false)).toBe('#/A');
-    expect(referenceAt(to, 'b', true)).toBe('#/B');
-    expect(referenceAt(from, 'b', true)).toBeUndefined();
+  it('gives a copy of a container the sites of it', () => {
+    const container = { a: true, b: true };
+    recordReferenceSite(container, 'a', '#/A', true);
+    const copy = { ...container, description: 'Here' };
+    copyReferenceSites(container, copy);
+    copyReferenceSites({}, copy);
+    expect(referenceAt(copy, 'a', true)).toBe('#/A');
+    expect(referenceAt(copy, 'b', true)).toBeUndefined();
+  });
+
+  it('reads the texts beside a $ref, and nothing else there', () => {
+    const texts = { title: 'T', summary: 'S', description: '' };
+    expect(textsBeside({ $ref: '#/A', ...texts, type: 'string', 'x-note': 'N' })).toEqual(texts);
+    expect(textsBeside({ $ref: '#/A', title: 5, summary: null, description: { of: 'it' } })).toEqual({});
+  });
+
+  it('knows which schema a described copy is of, and all texts that count for it', () => {
+    const schema = { type: 'string', title: 'Code' };
+    const first = { ...schema, description: 'A code' };
+    recordDescribed(first, schema, { description: 'A code', summary: 'No keyword of a schema' });
+    const second = { ...first, title: 'Voucher' };
+    recordDescribed(second, first, { title: 'Voucher' });
+
+    expect([first, second].map(undescribed)).toEqual([schema, schema]);
+    expect(undescribed(second)).toBe(schema);
+    expect(textsOf(first)).toEqual({ description: 'A code' });
+    expect(textsOf(second)).toEqual({ title: 'Voucher', description: 'A code' });
+    // Whatever no text was put on is itself
+    for (const value of [schema, true, null, undefined, 'text']) {
+      expect(undescribed(value)).toBe(value);
+      expect(textsOf(value)).toBeUndefined();
+    }
   });
 
   it('reads a specification extension by its x- prefix, as written', () => {

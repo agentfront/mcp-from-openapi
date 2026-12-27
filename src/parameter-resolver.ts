@@ -16,7 +16,7 @@ import type {
   SecuritySchemeObject,
   SchemaConversionOptions,
 } from './types';
-import { toJsonSchema, isReferenceObject, isPresentSchema } from './types';
+import { conversionOf, toJsonSchema, isReferenceObject, isPresentSchema } from './types';
 import {
   describeValue,
   diagnosticKey,
@@ -31,6 +31,7 @@ import { classifyBodyMediaType, classifyMediaType, isXmlMediaType, mediaTypeEsse
 import { describedMediaTypes, preferredMediaType, requestBodySchema } from './media-type-schema';
 import { canDeclareMcpHeader, MCP_HEADER_KEYWORD } from './mcp-header';
 import { MarkedValues, recordLostExamples } from './marked-values';
+import { undescribed } from './reference-sites';
 import { rememberLost, withLost } from './schema-keywords';
 
 /**
@@ -519,9 +520,9 @@ export class ParameterResolver {
         required: isRequired(param),
         schema: parameterSchema(param.schema, content.kind),
         description: textOf(param.description),
-        style: param.style,
-        explode: param.explode,
-        allowReserved: param.allowReserved,
+        style: unlessContainer(param.style),
+        explode: unlessContainer(param.explode),
+        allowReserved: unlessContainer(param.allowReserved),
         deprecated: param.deprecated === true || undefined,
         examples: this.includeExamples ? collectExampleValues(param.example, param.examples) : undefined,
       };
@@ -922,6 +923,14 @@ export function textOf(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/**
+ * `value`, a field that says how a parameter is written, unless it is a map or a list. Those say nothing of that, and
+ * every tool would get a copy of what can be large (`INVALID_FIELD_TYPE`).
+ */
+function unlessContainer<T>(value: T): T | undefined {
+  return value !== null && typeof value === 'object' ? undefined : value;
+}
+
 /** Where a value goes on the wire; header names compare in any case */
 function wireName(location: string, name: string): string {
   return `${location}:${location === 'header' ? name.toLowerCase() : name}`;
@@ -1026,12 +1035,13 @@ const isAnnotationKeyword = (keyword: string): boolean => ANNOTATION_KEYWORDS.ha
 function mergeDefinitions(definitions: unknown[]): unknown {
   if (definitions.length === 1) return definitions[0];
   const converted = definitions as Record<string, unknown>[];
-  const written = converted.map(withLost);
-  const joined = isOneSchema(written);
+  // `$ref`s to one schema define it once, whatever texts stand beside them
+  const distinct = [...new Map(converted.map((definition) => [conversionOf(definition), definition])).values()];
+  const joined = isOneSchema(distinct.map(withLost));
   const kept = ([keyword]: [string, unknown]): boolean => joined || isAnnotationKeyword(keyword);
-  const merged: Record<string, unknown> = joined ? {} : { allOf: definitions };
+  const merged: Record<string, unknown> = joined ? {} : { allOf: distinct };
   for (const [keyword, value] of joinKeywords(converted).filter(kept)) setOwnProperty(merged, keyword, value);
-  const lost = joinKeywords(written).filter((entry) => kept(entry) && merged[entry[0]] !== entry[1]);
+  const lost = joinKeywords(converted.map(withLost)).filter((entry) => kept(entry) && merged[entry[0]] !== entry[1]);
   rememberLost(merged, Object.fromEntries(lost));
   return merged;
 }
@@ -1328,7 +1338,8 @@ const CLOSED_OBJECT_KEYWORDS: ReadonlySet<string> = new Set([
  * which allows what the first describes. So does a type that is not said to be
  * only `object`, and `x-nullable: true`, which is read as `nullable` in every
  * version: the body can be `null`. `schema` is the document's: a converted one
- * can have lost a keyword below its last level.
+ * can have lost a keyword below its last level. A text beside a `$ref` says
+ * nothing of what is accepted.
  */
 function acceptsNoProperty(schema: unknown): boolean {
   let closed = false;
@@ -1336,7 +1347,7 @@ function acceptsNoProperty(schema: unknown): boolean {
   const names = new Set<string>();
   const readOnly = new Set<string>();
   // A set grows while it is read, and holds a repeated member once
-  const members = new Set<unknown>([schema]);
+  const members = new Set<unknown>([undescribed(schema)]);
   for (const member of members) {
     if (!isSpecObject(member)) return false;
     for (const [keyword, value] of Object.entries(member)) {
@@ -1346,7 +1357,7 @@ function acceptsNoProperty(schema: unknown): boolean {
         if (value !== false) return false;
         closed = true;
       } else if (keyword === 'allOf' && Array.isArray(value)) {
-        for (const child of value) members.add(child);
+        for (const child of value) members.add(undescribed(child));
       } else if (keyword === 'properties' && isSpecObject(value)) {
         for (const [name, property] of Object.entries(value)) {
           // Two definitions that say different things leave it open whether it is sent

@@ -149,7 +149,7 @@ import {
   fragmentPointerTokens,
   localReferenceReader,
   referenceFollower,
-  undecodedTokens,
+  localTokens,
   normalizeEscapes,
   parseDocumentUri,
   pointerTargetProblem,
@@ -163,13 +163,25 @@ import {
   withoutQuery,
   type DocumentBase,
 } from './base-uri';
+import { ExampleReferences } from './example-references';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
-import { ReferenceLimitError, ReferenceLimits } from './reference-limits';
+import { MAX_COPIED_VALUES, ReferenceLimitError, ReferenceLimits } from './reference-limits';
+import { referencesOf, type Reference } from './reference-places';
+import { RepeatedEntries, TOO_MANY_ENTRIES } from './repeated-entries';
 import { readPathKey } from './request-url';
 import { isRunFailure, runBudget, type RunBudget } from './run-budget';
 import { assertBoundedOperations } from './shared-values';
-import { copyReferenceSites, recordReferenceSite, recordWrittenDocument } from './reference-sites';
+import {
+  copyReferenceSites,
+  isExtensionKey,
+  recordDescribed,
+  recordReferenceSite,
+  recordReferenceValue,
+  recordWrittenDocument,
+  textsBeside,
+  type Texts,
+} from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { schemaTargets, setAside, type Place } from './schema-resources';
@@ -622,6 +634,9 @@ function parserMessage(error: unknown): string {
 /** What a reference error shows for the working directory, which tells a document's author where the host runs */
 const WORKING_DIRECTORY = '<working directory>/';
 
+/** The most stretches of user information an error hides one by one: a reference that holds more is shown as `***` */
+const MAX_HIDDEN_STRETCHES = 16;
+
 /** The working directory as a reference resolved against it holds it, written out and as a URL path writes it */
 function workingDirectoryForms(): string[] {
   const directory = `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
@@ -699,10 +714,12 @@ class ExternalRefError extends Error {
       ...workingDirectoryForms().map((form): [string, string] => [form, WORKING_DIRECTORY]),
     ];
     const scrub = (text: string): string =>
-      hidden.reduce(
-        (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
-        redactUserInfo(withoutQuery(text)),
-      );
+      secrets.length > MAX_HIDDEN_STRETCHES
+        ? '***'
+        : hidden.reduce(
+            (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
+            redactUserInfo(withoutQuery(text)),
+          );
     const base =
       target.baseUrl === undefined
         ? undefined
@@ -791,6 +808,10 @@ interface PreparedDocument {
   exact: ReadonlyMap<object, readonly string[]>;
   /** Where each `#` reference leads that is read by an `$anchor` or `$id`, by its `$ref` object */
   targets: ReadonlyMap<object, Place>;
+  /** Whether it is of OpenAPI 3.1 or later: its schemas have names, and what stands beside a `$ref` counts */
+  named: boolean;
+  /** The references that are taken out of it until all others are replaced */
+  examples: ExampleReferences;
 }
 
 /** The media type of a `content` map a schema is read from */
@@ -2124,148 +2145,136 @@ export class OpenAPIToolGenerator {
   }
 
   /**
-   * Dereference local (`#/...`) `$ref`s without `$RefParser` — pure, dependency-
-   * free, runtime-agnostic. A pointer cache makes circular schemas resolve to a
-   * shared reference instead of recursing forever (same contract as `$RefParser`).
+   * Replace the local (`#/...`) `$ref`s of `root`, the copy `prepare` made,
+   * without `$RefParser` — dependency-free, runtime-agnostic. Each becomes the
+   * very object it leads to, so a schema that contains itself becomes an
+   * object that does (same contract as `$RefParser`). Nothing is copied.
    *
-   * The walk keeps its own stack instead of recursing: a chain of N `$ref`s
-   * nests N levels deep, and a call per level would overflow the call stack
-   * after a few hundred levels (issue #50).
+   * All references are followed before any is replaced, so a pointer reads the
+   * document as it was written, in whatever order they come. Both walks keep
+   * their own list instead of recursing: a call per level would overflow the
+   * call stack after a few hundred levels (issue #50).
    *
    * `exact` maps the `$ref` objects that were references to the document's
    * own URI to the reference tokens of their (checked) target: they are
    * resolved by those tokens, exactly as `$RefParser` reads their fragment.
    * `targets` does the same for those read by a name of a schema (`$anchor`,
-   * `$id`: `schemaTargets`). Every other `$ref` keeps the reading it always
-   * had here (no percent-decoding, empty tokens skipped, `{}` for a pointer
-   * that leads nowhere).
+   * `$id`: `schemaTargets`). Every other `$ref` is a pointer into the document
+   * (`localTokens`), and `{}` when that leads nowhere.
    *
-   * A `$ref` to a boolean schema (`false`, `true`) becomes that boolean, as
-   * `$RefParser` makes it: an object placeholder would turn `false` (no value)
-   * into `{}` (any value). A boolean has no children, so no cycle reaches it.
-   * A `$ref` to any other non-object value still becomes `{}`.
+   * A `$ref` to a list, a boolean schema or any other value becomes that
+   * value, as `$RefParser` makes it.
+   *
+   * What stands beside a `$ref` is dropped, but with `keepsTexts` (OpenAPI 3.1
+   * and later) a title, summary or description there takes the place of the
+   * one of what it leads to: such a `$ref` becomes a copy of that object with
+   * these texts, which holds the same objects. A map by names, data and an
+   * extension have no such texts: there `description` would be one more entry.
+   *
+   * All extensions that are a `$ref` to one object get one copy of it, so that
+   * object is not taken for a reference where it is written
+   * (`src/reference-sites.ts`).
    */
   private static dereferenceInternal(
     root: OpenAPIDocument,
     exact: ReadonlyMap<object, readonly string[]> = new Map(),
     targets: ReadonlyMap<object, Place> = new Map(),
+    keepsTexts = false,
   ): OpenAPIDocument {
-    const cache = new Map<string, unknown>();
-    const resolvePointer = (ptr: string): unknown => {
-      let cur: unknown = root;
-      for (const p of undecodedTokens(ptr)) cur = (cur as Record<string, unknown> | undefined)?.[p];
-      return cur;
-    };
-
-    // A node whose children are being walked, depth-first and in order. A
-    // `$ref` is a frame with one child, its target: the walked target is
-    // copied into the placeholder that other references to it already hold.
-    interface WalkFrame {
-      children: unknown[];
-      /** The children's property names for an object; `null` for an array or a `$ref` */
-      keys: string[] | null;
-      /** Index of the next child to walk; the one before it is being walked */
-      next: number;
-      out: Record<string, unknown> | unknown[];
-      placeholder: Record<string, unknown> | null;
-    }
-    const frames: WalkFrame[] = [];
-    const pending = {};
-    // The value of a `$ref` (cached under `key`, if its text says it all) to `target`: a boolean schema
-    // as it is; else a placeholder, cached first so a cycle back to it sees
-    // it, filled once its walked target is known
-    const byTarget = new Map<object, Record<string, unknown>>();
-    const refTo = (key: string | undefined, target: unknown): unknown => {
-      const remember = <T>(value: T): T => {
-        if (key !== undefined) cache.set(key, value);
-        return value;
-      };
-      if (typeof target === 'boolean') return remember(target);
-      // Every spelling of one pointer (`#//a`, `#a/`) shares the placeholder of its target
-      const shared = target !== null && typeof target === 'object' ? byTarget.get(target) : undefined;
-      if (shared !== undefined) return remember(shared);
-      const placeholder = remember<Record<string, unknown>>({});
-      if (target !== null && typeof target === 'object') byTarget.set(target, placeholder);
-      frames.push({ children: [target], keys: null, next: 0, out: [], placeholder });
-      return pending;
-    };
-    // A node's walked value — or `pending`, with a frame pushed to walk it
-    const enter = (node: unknown): unknown => {
-      if (node === null || typeof node !== 'object') return node;
-      if (Array.isArray(node)) {
-        // The document is JSON-cloned, so arrays are never sparse
-        frames.push({ children: node, keys: null, next: 0, out: new Array(node.length), placeholder: null });
-        return pending;
-      }
-      const tokens = exact.get(node);
-      if (tokens !== undefined) {
-        // Its own cache namespace: a `#` key never starts with a NUL
-        const key = `\u0000${JSON.stringify(tokens)}`;
-        const cached = cache.get(key);
-        if (cached !== undefined) return cached;
-        let target: unknown = root;
-        for (const token of tokens) target = (target as Record<string, unknown>)[token];
-        return refTo(key, target);
-      }
+    // Every string `$ref` here is local: `prepare` made a self-reference so, and any other one
+    // would have sent the document to `$RefParser`
+    const targetOf = (node: object, ref: string): unknown => {
       const named = targets.get(node);
-      if (named !== undefined) return refTo(undefined, named.value);
-      const ref = (node as { $ref?: unknown }).$ref;
-      if (typeof ref === 'string' && ref.startsWith('#')) {
-        const cached = cache.get(ref);
-        if (cached !== undefined) return cached;
-        return refTo(ref, resolvePointer(ref));
-      }
-      const record = node as Record<string, unknown>;
-      const keys = Object.keys(record);
-      frames.push({ children: keys.map((key) => record[key]), keys, next: 0, out: {}, placeholder: null });
-      return pending;
+      if (named !== undefined) return named.value;
+      let target: unknown = root;
+      // Own properties only: `#/__proto__` would put the prototype of every object into the document
+      for (const token of exact.get(node) ?? localTokens(root, ref)) target = ownProperty(target, token);
+      return target;
     };
-    const store = (frame: WalkFrame, index: number, value: unknown): void => {
-      if (frame.keys) setOwnProperty(frame.out as Record<string, unknown>, frame.keys[index], value);
-      else (frame.out as unknown[])[index] = value;
+    // The document is the one value of a container of its own, as it can be a `$ref` itself
+    const top: Record<string, unknown> = { document: root };
+    const { references, places, usedAs } = referencesOf(top, targetOf);
+
+    // Copies to fill once every reference is replaced, each after the one it is made of
+    const copies: Array<{ copy: Record<string, unknown>; of: Record<string, unknown>; texts?: Texts }> = [];
+    const copyOf = (of: object, texts?: Texts): object => {
+      const copy = (Array.isArray(of) ? [] : {}) as Record<string, unknown>;
+      copies.push({ copy, of: of as Record<string, unknown>, texts });
+      return copy;
+    };
+    const describe = (node: object, { keys }: Reference, end: unknown): unknown => {
+      if (!keepsTexts || keys !== 'fields' || !isSpecObject(end)) return end;
+      const texts = textsBeside(node);
+      return Object.keys(texts).length > 0 ? copyOf(end, texts) : end;
     };
 
-    // The document is the single child of a top frame
-    const top: WalkFrame = { children: [root], keys: null, next: 0, out: [], placeholder: null };
-    frames.push(top);
-    for (;;) {
-      const frame = frames[frames.length - 1];
-      if (frame.next < frame.children.length) {
-        const index = frame.next++;
-        const child = frame.children[index];
-        const value = enter(child);
-        // Where a `$ref` is replaced, and by what, for a value that must be given back as written
-        // (see src/reference-sites.ts); a `$ref` frame's child is the target, not a reference.
-        // Every string `$ref` here is local (`prepare` made a self-reference so; any other one
-        // would have sent the document to `$RefParser`), so `enter` replaced it: by a cached value,
-        // or by the placeholder of the frame it pushed
-        if (frame !== top && !frame.placeholder && child !== null && typeof child === 'object') {
-          const ref = (child as { $ref?: unknown }).$ref;
-          if (typeof ref === 'string') {
-            const placed = value === pending ? frames[frames.length - 1].placeholder : value;
-            recordReferenceSite(frame.out, frame.keys ? frame.keys[index] : index, ref, placed);
-          }
-        }
-        if (value !== pending) store(frame, index, value);
-        continue;
+    // What each `$ref` becomes: a target that is a `$ref` too is followed to its end, once
+    const ends = new Map<unknown, unknown>();
+    const endOf = (node: object): unknown => {
+      const passed: Array<[object, Reference]> = [];
+      let target: unknown = node;
+      let reference = references.get(node);
+      while (reference !== undefined && !ends.has(target)) {
+        // What a circle of references, which leads nowhere, finds when it comes back here
+        ends.set(target, {});
+        passed.push([target as object, reference]);
+        target = reference.target;
+        reference = references.get(target);
       }
-      frames.pop();
-      if (frame === top) return (top.out as unknown[])[0] as OpenAPIDocument;
-      let value: unknown = frame.out;
-      if (frame.placeholder) {
-        const resolved = (frame.out as unknown[])[0];
-        if (resolved && typeof resolved === 'object') {
-          // Not Object.assign: it would turn an own `__proto__` key into the prototype
-          const record = resolved as Record<string, unknown>;
-          for (const key of Object.keys(record)) setOwnProperty(frame.placeholder, key, record[key]);
-          // The placeholder is the object the document holds, so the sites go with the keys
-          copyReferenceSites(resolved, frame.placeholder);
-        }
-        value = frame.placeholder;
+      // A component with nothing below its name is `null` in YAML: it reads as one that says nothing
+      let end = reference === undefined ? (target ?? {}) : ends.get(target);
+      for (const [one, its] of passed.reverse()) {
+        // The text that is nearest counts
+        end = describe(one, its, end);
+        ends.set(one, end);
       }
-      const parent = frames[frames.length - 1];
-      store(parent, parent.next - 1, value);
+      return end;
+    };
+
+    // What each place gets
+    const extensions = new Map<object, object>();
+    const values = places.map(({ key, keys, node, ref }) => {
+      const end = endOf(node);
+      if (keys !== 'extension' || !isExtensionKey(key) || end === null || typeof end !== 'object') return end;
+      const copy = extensions.get(end) ?? copyOf(end);
+      extensions.set(end, copy);
+      recordReferenceValue(copy, ref);
+      return copy;
+    });
+    for (const [index, { container, key, ref }] of places.entries()) {
+      setOwnProperty(container as Record<string, unknown>, key, values[index]);
+      // A tool has an extension as written, also one whose value is a schema elsewhere
+      recordReferenceSite(container, key, ref, values[index]);
     }
+
+    const refuse = (reason: string): never => {
+      throw new ParseError(`${DEREFERENCE_ERROR_PREFIX}Its references are too complex: ${reason}`, {
+        rule: 'too-complex' satisfies RefRule,
+      });
+    };
+    const repeated = new RepeatedEntries();
+    for (const { keys, node } of [...places, ...usedAs]) {
+      const value = endOf(node);
+      // A component is read once, wherever it is named, and an extension not at all
+      if (keys === 'extension' || (isSpecObject(value) && keys !== 'names' && keys !== 'maps')) continue;
+      if (!repeated.add(value)) refuse(TOO_MANY_ENTRIES);
+    }
+    let copied = 0;
+    for (const { copy, of, texts } of copies) {
+      const keys = Object.keys(of);
+      if (texts !== undefined) {
+        copied += keys.length;
+        if (copied > MAX_COPIED_VALUES) {
+          refuse(`the titles and descriptions beside them copy more than ${MAX_COPIED_VALUES} values`);
+        }
+        Object.assign(copy, texts);
+        copyReferenceSites(of, copy);
+        recordDescribed(copy, of, texts);
+      }
+      for (const key of keys) if (!Object.hasOwn(copy, key)) setOwnProperty(copy, key, of[key]);
+    }
+    // One whose root is a `$ref` to something that is no object has nothing in it
+    return (isSpecObject(top['document']) ? top['document'] : {}) as OpenAPIDocument;
   }
 
   /**
@@ -2273,14 +2282,15 @@ export class OpenAPIToolGenerator {
    * (`$RefParser` replaces references inside it as it goes, so a failed
    * attempt can leave some resolved):
    *
+   * - a `$ref` in an example that names an object of that example is taken out
+   *   until all others are replaced (see `src/example-references.ts`);
    * - every `$ref` that names the document itself (its retrieval URI or
    *   `$self`, see `src/base-uri.ts`) is made local: its fragment is
    *   percent-decoded into a JSON Pointer (RFC 6901 section 6) that must lead
    *   to a value of the document as written, else the load fails with a
    *   `ParseError` (rule `missing-target`) naming the reference, whichever
-   *   dereferencer runs. Like every local reference, it drops the keywords
-   *   next to it (a `description` beside the `$ref`). Without a base URI
-   *   nothing is rewritten. Inside a Schema Object with its own `$id`, only an
+   *   dereferencer runs. Without a base URI nothing is rewritten. Inside a
+   *   Schema Object with its own `$id`, only an
    *   absolute reference names the document, and it is rewritten unless
    *   `$RefParser` will read this document with `$id` scopes (another
    *   document is needed and `refParserScopesIds`): it would resolve the
@@ -2302,11 +2312,13 @@ export class OpenAPIToolGenerator {
         originalError: error,
       });
     }
+    const examples = new ExampleReferences();
+    examples.takeOut(copy);
     // Before any `$ref` is read: dereferencing would drop the keywords beside a schema's `$ref`
     // The versions in which that is so are those whose schemas are JSON Schema 2020-12, with its names
     const named = getSpecProfile(this.specVersion.family)?.schemaReferenceSiblings === true;
     if (named) wrapReferenceSiblings(copy);
-    const targets = named ? schemaTargets(copy, undecodedTokens) : new Map<object, Place>();
+    const targets = named ? schemaTargets(copy, referenceFollower()) : new Map<object, Place>();
     const exact = new Map<object, readonly string[]>();
     const base = this.documentBase;
     if (base !== undefined) {
@@ -2353,12 +2365,13 @@ export class OpenAPIToolGenerator {
         );
       }
     }
-    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets };
+    return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets, named, examples };
   }
 
   /** The document dereferenced, when nothing outside it is needed (`prepare` found no `external` reference) */
-  private dereferenceLocally({ copy, exact, targets }: PreparedDocument): OpenAPIDocument {
-    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets);
+  private dereferenceLocally({ copy, exact, targets, named, examples }: PreparedDocument): OpenAPIDocument {
+    const document = OpenAPIToolGenerator.dereferenceInternal(copy, exact, targets, named);
+    examples.putBack(document);
     recordWrittenDocument(document, { document: this.document, follow: referenceFollower(this.documentBase) });
     return document;
   }
@@ -2374,10 +2387,11 @@ export class OpenAPIToolGenerator {
       this.dereferencedDocument = this.dereferenceLocally(prepared);
       return;
     }
-    const { copy, targets } = prepared;
+    const { copy, targets, examples } = prepared;
     let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
     const limits = this.options.refResolution;
-    const work = new ReferenceLimits();
+    // Without a protocol nothing else is read (`buildRefParserOptions`)
+    const work = new ReferenceLimits(limits.allowedProtocols?.length !== 0);
     const reads = orderedReads({
       maxDocuments: positiveOr(limits.maxDocuments, DEFAULT_MAX_REFERENCED_DOCUMENTS),
       maxTotalBytes: positiveOr(limits.maxTotalBytes, DEFAULT_MAX_REFERENCED_BYTES),
@@ -2387,7 +2401,9 @@ export class OpenAPIToolGenerator {
       refParser = await import('@apidevtools/json-schema-ref-parser');
       const refParserOptions: ParserOptions = {
         ...this.buildRefParserOptions(reads),
-        parse: work.parsers(refParser.getJsonSchemaRefParserDefaultOptions().parse),
+        parse: work.parsers(refParser.getJsonSchemaRefParserDefaultOptions().parse, (document) =>
+          examples.takeOut(document, true),
+        ),
         dereference: {
           // Called for every value it walks, only to be counted
           excludedPathMatcher: (path: string, value?: unknown) => work.walked(path, value),
@@ -2398,6 +2414,7 @@ export class OpenAPIToolGenerator {
             // Both are passed for every replacement; the type leaves them optional
             /* c8 ignore next */
             if (parent && key !== undefined) recordReferenceSite(parent, key, ref, value);
+            recordReferenceValue(value, ref);
           },
         },
       };
@@ -2406,14 +2423,17 @@ export class OpenAPIToolGenerator {
       work.read(copy);
       const parser = work.watch(new refParser.default());
       // Without a base URI, as in earlier releases: relative refs resolve against the working directory
-      this.dereferencedDocument = (await (root === undefined
+      const document = (await (root === undefined
         ? parser.dereference(copy, refParserOptions)
         : parser.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
       work.release();
-      putBack(this.dereferencedDocument);
+      putBack(document);
+      examples.putBack(document);
+      work.replaced(document);
       // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
-      const document = this.dereferencedDocument;
       recordWrittenDocument(document, { document, follow: referenceFollower(), keepsReferences: true });
+      // Last: a document that failed a check is not taken as done by the next call
+      this.dereferencedDocument = document;
     } catch (error: unknown) {
       // `$RefParser` rejects at the first failure while other reads may still run, and goes on
       // parsing what they deliver: start no more, and wait for those, so none outlives the rejection
@@ -2497,7 +2517,7 @@ export class OpenAPIToolGenerator {
       this.upgradeError = new ParseError(
         `Cannot convert the Swagger 2.0 document to OpenAPI 3.0: it needs more than ${MAX_CONVERSION_ENTRIES} media ` +
           'type, encoding, header and form property entries (MAX_CONVERSION_ENTRIES), as its `consumes`, `produces` ' +
-          'and path-level parameters apply to every operation',
+          'and path-level parameters apply to every operation, and an object counts in every place that shares it',
         { code: DIAGNOSTIC_CODES.SWAGGER_CONVERSION_TOO_LARGE, maxEntries: MAX_CONVERSION_ENTRIES },
       );
       throw this.upgradeError;
@@ -4042,19 +4062,16 @@ export class OpenAPIToolGenerator {
       for (const [scheme, value] of Object.entries(requirement)) {
         const found = this.findSecurityScheme(scheme, schemes);
         if ('scheme' in found) {
-          const scopes = readScopes(value);
-          const rule = `scopes of security scheme ${describeValue(scheme)} must be an array`;
-          if (scopes === undefined) {
-            unreadable.push({
-              problem: `the ${rule}, found ${describeValue(value)}`,
-              path: appendPointer(pointer, index, scheme),
-            });
+          const of = `security scheme ${describeValue(scheme)}`;
+          const path = appendPointer(pointer, index, scheme);
+          const read = readScopes(value, of);
+          if (read === undefined) {
+            unreadable.push({ problem: `the scopes of ${of} must be an array, found ${describeValue(value)}`, path });
             continue;
           }
-          // `null` is the empty list of `- key:` in YAML
-          if ((value ?? scopes) !== scopes) {
-            const reading = scopes.length > 0 ? 'it is read as one scope' : 'it is read as none';
-            this.addDiagnostic(fieldTypeDiagnostic(`The ${rule}`, value, appendPointer(pointer, index, scheme), reading));
+          const { scopes, problem } = read;
+          if (problem !== undefined) {
+            this.addDiagnostic(fieldTypeDiagnostic(problem.rule, problem.found, path, problem.reading));
           }
           const seen = byComponent.get(found.name);
           if (seen === undefined && found.scheme['type'] === 'mutualTLS') {

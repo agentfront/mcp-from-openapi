@@ -613,16 +613,22 @@ describe('ResponseBuilder: OpenAPI 3.2 responses (issue #55)', () => {
       ).toMatchObject({ type: 'object', description: 'A pet', 'x-status-code': 200 });
     });
 
-    it('keeps description first, as written, and ignores a summary that is not a string', () => {
+    it('keeps description first, and ignores one or a summary that is not a string', () => {
       const builder = new ResponseBuilder();
       expect(builder.build({ 204: { description: 'Gone', summary: 'Deleted' } } as any)).toMatchObject({
         description: 'Gone',
       });
       // an empty description is still the description, as before
       expect(builder.build({ 204: { description: '', summary: 'Deleted' } } as any)).toMatchObject({ description: '' });
-      expect(builder.build({ 204: { description: null, summary: 'Deleted' } } as any)).toMatchObject({
-        description: null,
-      });
+      // A client refuses a schema whose description is no text
+      for (const description of [null, 2024, true, ['Gone'], { text: 'Gone' }]) {
+        for (const status of [200, 204]) {
+          const content = { 'application/json': { schema: { type: 'object' } } };
+          const response = { description, summary: 'Deleted', ...(status === 200 && { content }) };
+          expect(builder.build({ [status]: response } as any)).toMatchObject({ description: 'Deleted' });
+          expect(builder.build({ [status]: { ...response, summary: undefined } } as any)?.description).toBeUndefined();
+        }
+      }
       const noText: any = builder.build({ 204: { summary: { text: 'x' } } } as any);
       expect(noText.description).toBeUndefined();
       expect('description' in noText).toBe(true);

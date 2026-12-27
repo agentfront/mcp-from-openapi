@@ -90,6 +90,12 @@ describe('assertBoundedOperations', () => {
     expect(() => check(sharedBy(600, { get: { 'x-mcp': { meta: texts } } }))).toThrow(ParseError);
   });
 
+  it('counts all that the scopes of one operation hold, as they are read before a tool copies them', () => {
+    const scopes = (maps: number) => ({ paths: { '/a': { get: { security: [{ key: list(maps, () => many) }] } } } });
+    expect(() => check(scopes(500))).not.toThrow();
+    for (const generating of [true, false]) expect(() => check(scopes(600), generating)).toThrow(ParseError);
+  });
+
   it.each<[string, Values]>([
     ['the schema and examples of a parameter', parameter({ schema: many, example: many, examples: many })],
     ['the schema and examples of a request body', body({ schema: many, itemSchema: many, examples: many })],
@@ -233,6 +239,24 @@ describe('assertBoundedOperations', () => {
   it('counts the lists of a path item that many paths have for validation too', () => {
     expect(() => check(sharedBy(600, { parameters: entries, get: {} }), false)).toThrow(ParseError);
     expect(() => check(sharedBy(400, { parameters: entries, get: {} }), false)).not.toThrow();
+  });
+
+  it('counts the operations that path items share, whatever is beside a reference to one', async () => {
+    const operations = map(100, () => ({ responses }), 'M');
+    const from = (more: Values, paths: number, one: (index: number) => Values) =>
+      OpenAPIToolGenerator.fromJSON(document({ paths: map(paths, one), components: { pathItems: { Shared: more } } }));
+    // 50 for each tool, from the second path on
+    const beside = (index: number) => ({ $ref: '#/components/pathItems/Shared', summary: `Path ${index}` });
+    const inIt = () => ({ additionalOperations: { $ref: '#/components/pathItems/Shared/additionalOperations' } });
+    for (const one of [beside, inIt]) {
+      expect(await (await from({ additionalOperations: operations }, 90, one)).generateTools()).toHaveLength(9_000);
+      const refused = await from({ additionalOperations: operations }, 102, one);
+      await expect(refused.generateTools()).rejects.toThrow('The operations of the document share more than 500000 values');
+      await expect(refused.validate()).rejects.toThrow('The operations of the document share more than 500000 values');
+    }
+    // One operation that many path items have costs what its tool costs
+    const single = () => ({ get: { $ref: '#/components/pathItems/Shared/get' } });
+    expect(await (await from({ get: { responses } }, 3_000, single)).generateTools()).toHaveLength(3_000);
   });
 
   it('counts the name of a path for each of its operations after the first', () => {

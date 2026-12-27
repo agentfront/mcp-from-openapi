@@ -5,8 +5,14 @@ import { fromArazzo } from '../arazzo';
 import { ArazzoError, LoadError, ParseError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import { MAX_REPEATED_VALUES, assertBoundedExpansion } from '../json-copy';
-import { parse } from 'yaml';
-import { MAX_REPEATED_CHARACTERS, MAX_YAML_ALIASES, MAX_YAML_LEVELS, parseYamlText } from '../yaml-document';
+import { Composer, parse, parseDocument, type Document } from 'yaml';
+import {
+  MAX_REPEATED_CHARACTERS,
+  MAX_YAML_ALIASES,
+  MAX_YAML_LEVELS,
+  hasMergeKey,
+  parseYamlText,
+} from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
 
 const header = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\n";
@@ -61,13 +67,48 @@ describe('parseYamlText', () => {
     ['one in a map before one in the map around it', 'a:\n  x: 1\n  x: 2\nb: 1\nb: 2\n'],
     ['one in a map behind one in the map around it', 'b: 1\nb: 2\na:\n  x: 1\n  x: 2\n'],
     ['a second document', 'a: 1\n---\nb: 2\n---\nc: 3\n'],
+    ['two of one kind', 'a: "\\q"\nb: "\\q"\n'],
+    ['two that end the document early', 'a: ]\nb: ]\n'],
+    ['one of each of these', 'a: "\\q"\nb: ]\n'],
+    ['one after a warning', '%FOO\n---\na: !unknown 1\nb: "\\q"\n'],
+    ['two in directives', '%YAML\n%TAG\n---\na: 1\n'],
   ])('throws the first YAML error, as `yaml` words it: %s', (_, text) => {
     const error = errorOf(parseYamlText, text);
     expect(error).toMatchObject({
       name: 'YAMLParseError',
       message: expect.stringMatching(/ at line \d+, column \d+$/),
     });
-    expect(error).toEqual(errorOf(parse, text));
+    expect(error).toEqual(errorOf((read) => parse(read, { logLevel: 'error' }), text));
+  });
+
+  it.each([
+    ['in values', 'a: "\\q"\n', 1],
+    ['of the end of a list', 'a: ]\n', 1],
+    ['in directives', '%YAML\n', 1],
+    ['that are only warnings', 'a: !unknown 1\n', 0],
+  ])('keeps only the first of many mistakes: %s', (_, line, kept) => {
+    const text = line.repeat(50);
+    const { errors, warnings } = parseDocument(text, { uniqueKeys: false });
+    expect(errors.length + warnings.length).toBeGreaterThanOrEqual(50);
+
+    const documents: Document[] = [];
+    const { compose } = Composer.prototype;
+    const composing = jest.spyOn(Composer.prototype, 'compose').mockImplementation(function* (this: Composer, ...args) {
+      for (const document of compose.apply(this, args)) {
+        documents.push(document);
+        yield document;
+      }
+    });
+    try {
+      expect(() => parseYamlText(text)).toThrow(errors[0]?.message.split(' at line')[0] ?? 'Map keys must be unique');
+    } finally {
+      composing.mockRestore();
+    }
+    expect(documents).toHaveLength(1);
+    expect(documents[0].errors.map(({ code, pos }) => [code, pos])).toEqual(
+      errors.slice(0, kept).map(({ code, pos }) => [code, pos]),
+    );
+    expect(documents[0].warnings).toEqual([]);
   });
 
   it.each([
@@ -116,6 +157,16 @@ describe('parseYamlText', () => {
       ['an alias of a list', 'x: &x [a]\ny: {*x : 1}\n', { x: ['a'], y: { '*x': 1 } }],
       ['bytes', '{!!binary "aGk=": 1}\n', { '"aGk="': 1 }],
       ['a date of YAML 1.1, in any time zone', '%YAML 1.1\n---\n2001-12-14: 1\n', { '2001-12-14': 1 }],
+      [
+        'a value with the tag of a merge key',
+        'a: &a !!merge <<\nb: [*a, !!merge <<]\nc: !!merge\n',
+        { a: '<<', b: ['<<', '<<'], c: '' },
+      ],
+      [
+        'an alias of a merge key',
+        'a: &a {k: 1}\nb: {&m <<: *a, l: [*m], *m : 2}\nc: {&n !!merge "<<": *a, l: *n}\n',
+        { a: { k: 1 }, b: { k: 1, l: ['<<'], '<<': 2 }, c: { k: 1, l: '<<' } },
+      ],
       // A merge key would be refused
       ['bytes that look like a merge key', '%YAML 1.1\n---\n{!!binary <<: 1}\n', { '<<': 1 }],
       ['no value at all', '{[a]}\n', { '[a]': null }],
@@ -264,30 +315,75 @@ describe('assertBoundedExpansion', () => {
   });
 });
 
-describe('YAML 1.1 merge keys', () => {
-  const version = '%YAML 1.1\n---\n';
+describe('merge keys', () => {
   const list = (length: number) => `[${Array(length).fill('1').join(',')}]`;
 
   it.each([
     ['one map', 'a: &a {k: 1, l: 2}\nb: {<<: *a, l: 3}\n'],
-    ['several', 'a: &a {k: 1}\nb: &b {k: 2, l: 2}\nc: {<<: [*a, *b, {m: 3}], n: 4}\n'],
+    ['several', 'a: &a {k: 1}\nb: &b {k: 2, l: 2}\nc: {<<: [*a, *b, {m: 3}], p: 4}\n'],
     ['a map with a merge key', 'a: &a {k: 1}\nb: &b {<<: *a, l: 2}\nc: {<<: *b}\n'],
     ['a map written there', 'a: {<<: {k: 1}, l: 2}\n'],
     ['none, for a key in quotes', 'a: &a {k: 1}\nb: {"<<": *a}\n'],
+    ['none, for a text in quotes under that key', 'a: {"<<": x, k: 1}\n'],
+    ['none, for a text that is no key', 'a: <<\nb: [<<]\n'],
     ['a map used 150 times', `a: &a {k: 1}\nb: [${Array(150).fill('{<<: *a}').join(', ')}]\n`],
+    ['with a tag', 'a: &a {k: 1}\nb: {!!merge <<: *a, l: 2}\n'],
+    ['with the tag of a text', 'a: &a {k: 1}\nb: {!!str <<: *a, l: 2}\n'],
+    ['with a tag of its own', 'a: &a {k: 1}\nb: {!!merge "<<": *a, l: 2}\n'],
+    ['two after each other', 'a: &a {k: 1}\nb: &b {k: 2, l: 2}\nc:\n  l: 3\n  <<: *a\n  <<: *b\n'],
   ])('merges %s, like yaml.parse', (_, text) => {
-    expect(parseYamlText(`${version}${text}`)).toEqual(parse(`${version}${text}`, { maxAliasCount: -1 }));
+    const expected = parse(text, { merge: true, maxAliasCount: -1, uniqueKeys: false });
+    expect(parseYamlText(text)).toEqual(expected);
+    // YAML 1.2 has no merge keys, but it is what a document without a version is
+    for (const version of ['1.1', '1.2']) expect(parseYamlText(`%YAML ${version}\n---\n${text}`)).toEqual(expected);
   });
 
   it.each([
-    ['with a tag, in YAML 1.2', 'a: &a {k: 1}\nb: {!!merge <<: *a, l: 2}\n', { a: { k: 1 }, b: { k: 1, l: 2 } }],
-    ['no merge key, in YAML 1.2', 'a: &a {k: 1}\nb: {<<: *a}\n', { a: { k: 1 }, b: { '<<': { k: 1 } } }],
-  ])('reads %s', (_, text, expected) => {
-    expect(parseYamlText(text)).toEqual(expected);
+    [true, '<<: *a\n'],
+    [true, 'a: {b: 1, << : *a}\n'],
+    [true, '? << # a comment\n: *a\n'],
+    [true, '? <<\n\n: *a\n'],
+    [true, 'a: {!!merge <<: *a}\n'],
+    [true, 'a: {&m <<: *a}\n'],
+    [true, 'a: {b: "c\n  # d", <<: *a}\n'],
+    [true, 'a: {"<<": *a, <<: *a}\n'],
+    [false, 'a: {"<<": *a}\n'],
+    [false, "'<<': *a\n"],
+    [false, '# <<: *a\na: 1 # <<: *a\n'],
+    [false, 'a: shift << :b\n'],
+    [false, 'a: |\n  <<: *a\n'],
+    [false, 'a: 1 << 2\n'],
+    [false, 'a: 1\n'],
+  ])('is found (%j) in %j', (found, text) => {
+    expect(hasMergeKey(text)).toBe(found);
   });
 
-  it('leaves the message for what cannot be merged to `yaml`', () => {
-    expect(() => parseYamlText(`${version}a: {<<: 1}\n`)).toThrow('Merge sources must be maps or map aliases');
+  it('has the keys beside it count, wherever it stands', () => {
+    const text = 'a: &a {k: 1, l: 1}\nb: {<<: *a, l: 2}\nc: {l: 3, <<: *a}\n';
+    expect(parseYamlText(text)).toEqual({ a: { k: 1, l: 1 }, b: { k: 1, l: 2 }, c: { k: 1, l: 3 } });
+  });
+
+  it.each([
+    ['a number', 'a:\n  <<: 1\n', 'Merge sources must be maps or map aliases at line 2, column 3'],
+    ['nothing', 'a: 1\nb: {k: 1, <<: }\n', 'Merge sources must be maps or map aliases at line 2, column 11'],
+    ['a key alone', 'a: {<<}\n', 'Merge sources must be maps or map aliases at line 1, column 5'],
+    ['an alias of a text', 'a: &a x\nb: {<<: *a}\n', 'Merge sources must be maps or map aliases at line 2, column 5'],
+    [
+      'a list in a list',
+      'a: {<<: [{k: 1}, [{l: 1}]]}\n',
+      'Merge sources must be maps or map aliases at line 1, column 5',
+    ],
+    [
+      'an alias of nothing',
+      'a: {<<: *b}\nb: &b {k: 1}\n',
+      'Unresolved alias (the anchor must be set before the alias): b at line 1, column 5',
+    ],
+    ['the first mistake', 'a: {<<: 1}\nb: 1\nb: 2\n', 'Merge sources must be maps or map aliases at line 1, column 5'],
+    ['a mistake behind another', 'b: 1\nb: 2\na: {<<: 1}\n', 'Map keys must be unique at line 2, column 1'],
+  ])('is refused with its place: %s', (_, text, message) => {
+    // The same is refused by the package, which does not say where
+    expect(() => parse(text, { merge: true })).toThrow();
+    expect(() => parseYamlText(text)).toThrow(new Error(message));
   });
 
   const doubled = Array.from({ length: 30 }, (_, i) => `l${i + 1}: &a${i + 1} {x: {<<: *a${i}}, y: {<<: *a${i}}}\n`);
@@ -295,6 +391,8 @@ describe('YAML 1.1 merge keys', () => {
   it.each([
     ['maps that double at each level', `l0: &a0 {k: v}\n${doubled.join('')}`],
     ['a large map many times', `a: &a {k: ${list(10_000)}}\nb: [${Array(60).fill('{<<: *a}').join(',')}]\n`],
+    ['one with the tag of a text', `a: &a {k: ${list(10_000)}}\nb: [${Array(60).fill('{!!str <<: *a}').join(',')}]\n`],
+    ['one with its own tag', `a: &a {k: ${list(10_000)}}\nb: [${Array(60).fill('{!!merge "<<": *a}').join(',')}]\n`],
     [
       'a large map whose name goes to another at the end of the list',
       `a: &a {k: ${list(10_000)}}\nb: {<<: [${'*a,'.repeat(60)} &a {}]}\n`,
@@ -304,7 +402,7 @@ describe('YAML 1.1 merge keys', () => {
     ['maps with aliases behind many anchors', `n: [${anchors}]\nl0: &a0 {k: *n0}\n${doubled.slice(0, 16).join('')}`],
   ])('refuses merge keys that repeat %s, quickly', (_, text) => {
     const started = Date.now();
-    expect(() => parseYamlText(`${version}${text}`)).toThrow(
+    expect(() => parseYamlText(text)).toThrow(
       `The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`,
     );
     expect(Date.now() - started).toBeLessThan(4000);

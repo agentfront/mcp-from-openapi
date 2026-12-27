@@ -1,0 +1,11 @@
+get:
+  operationId: getOrder
+  parameters:
+    - { name: orderId, in: path, required: true, schema: { type: string } }
+    - { name: currency, in: query, schema: { type: string, maxLength: 3 } }
+  responses:
+    '200':
+      description: The order
+      content: { application/json: { schema: { $ref: ../schemas/order.yaml } } }
+    '404':
+      description: There is no such order

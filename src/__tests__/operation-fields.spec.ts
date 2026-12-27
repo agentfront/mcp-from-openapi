@@ -70,6 +70,36 @@ describe('an operation field of another type than the specification gives it (is
     }
   });
 
+  it.each(notText)('reads a response description of %j as absent', async (description, found) => {
+    const content = { 'application/json': { schema: { type: 'object' } } };
+    const document = documentWith({ responses: { 200: { description, content }, 404: { description: 'None' } } });
+    const at = `${PET}/responses/200/description`;
+    const finding = wrongType(at, `description must be a string, found ${found}; it is read as absent`);
+    for (const validate of [true, false]) {
+      const { tool, findings } = await generate(document, { includeAllResponses: false }, { validate });
+      expect(tool.outputSchema).toEqual({ type: 'object', 'x-status-code': 200, 'x-content-type': 'application/json' });
+      // `null` is an empty one in YAML
+      expect(findings).toEqual(description === null ? [] : [finding]);
+    }
+  });
+
+  it('reports the description of a response once, where it is written, however many operations refer to it', async () => {
+    const get = { responses: { 204: { description: 'None' }, 500: { $ref: '#/components/responses/Failed' } } };
+    const paths = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`/p${index}`, { get }]));
+    const failed = { description: 5 };
+    const document = { ...documentWith(), paths, components: { responses: { Failed: failed } } };
+    const message = 'description must be a string, found 5; it is read as absent';
+    expect((await generate(document)).findings).toEqual([wrongType('/components/responses/Failed/description', message)]);
+
+    const pathItem = { get: { responses: { 204: { description: 'None' }, 500: { $ref: '#/responses/Failed' } } } };
+    const { tools, findings } = await generate({
+      ...{ swagger: '2.0', info: document.info, host: 'pets.example', schemes: ['https'], responses: { Failed: failed } },
+      paths: { '/a': pathItem, '/b': pathItem },
+    });
+    expect(tools).toHaveLength(2);
+    expect(findings).toEqual([wrongType('/responses/Failed/description', message)]);
+  });
+
   it('gives the place in a Swagger 2.0 document', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON(
       {
@@ -372,6 +402,21 @@ describe('a security field of another type than the specification gives it', () 
       expect(tool.mapper.flatMap(({ security }) => security?.scheme ?? [])).toEqual(['login', 'token']);
       expect(findings).toEqual([wrongType(`${PET}/security/0/login`, expect.stringMatching(/; it is read as none$/))]);
     }
+  });
+
+  it('reads the names in a list of scopes that holds other values', async () => {
+    const scopes = ['read', { write: 'Write pets', admin: null }, 2024, true, null, {}, ['list', ['deep']]];
+    const itself = { toString: 1, itself: { $ref: '#/x-itself' } };
+    const document = { ...secured([...scopes, { $ref: '#/x-itself' }]), 'x-itself': itself };
+    const { tool, findings } = await generate(document);
+    const names = ['read', 'write', 'admin', '2024', 'true', 'list', 'toString', 'itself'];
+    expect(tool.metadata.security?.map((requirement) => requirement.scopes)).toEqual([names, []]);
+    expect(findings).toEqual([
+      wrongType(
+        `${PET}/security/0/login`,
+        'Each scope of security scheme "login" must be a string, found an object; it is read as the scopes it names',
+      ),
+    ]);
   });
 
   it('takes null for an empty list of scopes', async () => {

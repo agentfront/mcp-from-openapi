@@ -3,6 +3,7 @@ import { isReferenceObject } from './types';
 import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
 import { LONGEST_KEY, once } from './once';
+import { undescribed } from './reference-sites';
 import { messageText, operationLabel } from './validator';
 import {
   MAX_CONVERSION_ENTRIES,
@@ -200,8 +201,10 @@ function measureSchema(root: unknown, known: Map<object, MeasuredSchema>, reads:
   const others = new Map<object, MeasuredSchema>();
   const open: MeasuredSchema[] = [];
   // A node's shape when known right away, else `undefined` with the schema in `open`
-  const enter = (node: unknown): SchemaShape | undefined => {
-    if (node === null || typeof node !== 'object') return NO_SHAPE;
+  const enter = (value: unknown): SchemaShape | undefined => {
+    if (value === null || typeof value !== 'object') return NO_SHAPE;
+    // The shape does not depend on the texts beside a reference
+    const node = undescribed(value);
     let schema = known.get(node) ?? others.get(node);
     if (schema === undefined) {
       const record = node as Record<string, unknown>;
@@ -251,6 +254,12 @@ function measureSchema(root: unknown, known: Map<object, MeasuredSchema>, reads:
 }
 
 type SchemaRecord = Record<string, unknown>;
+
+/** `read` once for each schema, whatever texts stand beside the `$ref`s to it: they do not change the result. Internal. */
+export function onceBySchema<T>(read: (schema: unknown) => T): (schema: unknown) => T {
+  const known = once(read);
+  return (schema) => known(undescribed(schema));
+}
 
 /** How many schemas, properties and parameters may still be read. Below 0 reading ends, and what was found means nothing. Internal. */
 export interface Reads {
@@ -466,8 +475,8 @@ export function lintDocument(document: object): LintResult {
 
   // What operations share (a path item, a response, a schema) is read once
   const shapes = new Map<object, MeasuredSchema>();
-  const measure = once((schema: unknown) => measureSchema(schema, shapes, reads));
-  const isList = once((schema: unknown) => returnsList(schema, reads));
+  const measure = onceBySchema((schema) => measureSchema(schema, shapes, reads));
+  const isList = onceBySchema((schema) => returnsList(schema, reads));
   const shapeOf = once((content: unknown) =>
     mediaTypes(content)
       .map((media) => largerShape(measure(media['schema']), { ...NO_SHAPE, hasExample: showsExample(media) }))
@@ -708,7 +717,8 @@ function conversionTooLarge(): LintFinding {
     message:
       `The Swagger 2.0 document cannot be converted to OpenAPI 3.0: it needs more than ${MAX_CONVERSION_ENTRIES} media ` +
       'type, encoding, header and form property entries (MAX_CONVERSION_ENTRIES), as its `consumes`, `produces` and ' +
-      'path-level parameters apply to every operation. No operation was linted, and no tool can be generated from it.',
+      'path-level parameters apply to every operation, and an object counts in every place that shares it. ' +
+      'No operation was linted, and no tool can be generated from it.',
     path: '',
     hint: 'Shorten the root `consumes`/`produces` lists (or give the operations their own), or convert the document to OpenAPI 3 first.',
   };

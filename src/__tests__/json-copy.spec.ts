@@ -1,6 +1,6 @@
 import { copyJsonValue, MAX_VALUE_DEPTH, type CopyBudget } from '../json-copy';
 import { SchemaError } from '../errors';
-import { recordReferenceSite } from '../reference-sites';
+import { recordReferenceSite, recordReferenceValue } from '../reference-sites';
 
 const budgetOf = (maxNodes = Infinity): CopyBudget => ({
   maxNodes,
@@ -123,6 +123,7 @@ describe('copyJsonValue', () => {
       const nested = { oneOf: list, also: customer, flag: false };
       recordReferenceSite(list, 0, '#/components/schemas/Customer', customer);
       recordReferenceSite(nested, 'also', '#/components/schemas/Customer', customer);
+      recordReferenceValue(customer, '#/components/schemas/Customer');
       recordReferenceSite(nested, 'flag', '#/components/schemas/Never', false);
       return nested;
     };
