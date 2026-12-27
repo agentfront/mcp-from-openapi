@@ -48,9 +48,10 @@
  * step ({@link SsrfResolverUnavailableError}).
  */
 
-import type { RefResolutionOptions } from './types';
+import { describeValue } from 'openapi-spec';
+import type { LoadOptions, RefResolutionOptions } from './types';
 import { shownUrl } from './base-uri';
-import { SsrfError } from './errors';
+import { LoadError, SsrfError } from './errors';
 
 /** The subset of {@link RefResolutionOptions} relevant to address blocking. */
 export interface ResolvedSsrfOptions {
@@ -102,6 +103,25 @@ export const BLOCKED_HOSTNAMES: ReadonlySet<string> = new Set([
   'metadata.google.internal',
   'metadata.goog',
 ]);
+
+/** Refuse a list or a switch of another type: a `Set` has no `length` and would be no list, and the text `false` is true */
+function assertTypes(options: object, name: string, lists: readonly string[], switches: readonly string[]): void {
+  for (const key of [...lists, ...switches]) {
+    const value = (options as Record<string, unknown>)[key];
+    if (value === undefined || value === null) continue;
+    const isList = Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+    if (lists.includes(key) ? isList : typeof value === 'boolean') continue;
+    const type = lists.includes(key) ? 'a list of strings' : 'a boolean';
+    throw new LoadError(`${name}.${key} must be ${type}, found ${describeValue(value, 64)}`);
+  }
+}
+
+/** Refuse a load option that says what may be read, when it has another type */
+export function assertAccessOptions(options: LoadOptions): void {
+  assertTypes(options, 'LoadOptions', [], ['followRedirects', 'secureDefaults']);
+  const lists = ['allowedProtocols', 'allowedHosts', 'blockedHosts'];
+  assertTypes(options.refResolution ?? {}, 'LoadOptions.refResolution', lists, ['allowInternalIPs']);
+}
 
 /** Normalize a (possibly undefined) {@link RefResolutionOptions} to the SSRF subset. */
 export function normalizeSsrfOptions(refResolution?: RefResolutionOptions): ResolvedSsrfOptions {
@@ -331,7 +351,7 @@ function isIpLiteral(hostname: string): boolean {
  */
 export function isBlockedHostname(hostname: string, ssrf: ResolvedSsrfOptions): boolean {
   if (blockListIncludes(ssrf.blockedHosts, hostname)) return true;
-  if (ssrf.allowInternalIPs) return false;
+  if (ssrf.allowInternalIPs === true) return false;
 
   const host = normalizeHostname(hostname);
   if (BLOCKED_HOSTNAMES.has(host)) return true;
@@ -381,6 +401,7 @@ export async function assertUrlSafe(
   ssrf: ResolvedSsrfOptions,
   lookup: SsrfHostLookup = defaultLookup,
 ): Promise<ResolvedAddress[]> {
+  assertTypes(ssrf, 'ssrf', ['allowedHosts', 'blockedHosts'], ['allowInternalIPs']);
   const shown = shownUrl(url);
   let parsed: URL;
   try {

@@ -135,6 +135,7 @@ import {
   blockListIncludes,
   isBlockedHostname,
   normalizeSsrfOptions,
+  assertAccessOptions,
   safeFetch,
   safeFetchWithFinalUrl,
   DEFAULT_MAX_RESPONSE_BYTES,
@@ -367,6 +368,7 @@ const SHARED_CONVERSION_BUDGET_FACTOR = 4;
 function applySecureDefaults(given: LoadOptions | null): LoadOptions {
   // `null`, from a caller without types, is no options
   const options = given ?? {};
+  assertAccessOptions(options);
   if (!options.secureDefaults) return options;
   return {
     ...options,
@@ -1619,7 +1621,8 @@ export class OpenAPIToolGenerator {
   static async fromFile(filePath: string, options: LoadOptions = {}): Promise<OpenAPIToolGenerator> {
     try {
       // A bad option fails before anything is read
-      if (options?.documentUri !== undefined) parseDocumentUri(options.documentUri);
+      const { documentUri } = applySecureDefaults(options);
+      if (documentUri !== undefined) parseDocumentUri(documentUri);
       // Lazy-load Node builtins so the module is importable off-Node (Workers).
       const [path, url] = await Promise.all([import('path'), import('url')]);
       /* c8 ignore next -- both branches tested but V8 source-map misaligns ternary */

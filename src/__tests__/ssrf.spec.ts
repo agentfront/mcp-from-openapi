@@ -175,6 +175,23 @@ describe('ssrf: an IPv4 address in a Teredo or ISATAP address', () => {
   });
 });
 
+describe('ssrf: options of another type', () => {
+  it.each([
+    [{ allowedHosts: new Set(['a.example']) }, 'ssrf.allowedHosts must be a list of strings, found an object'],
+    [{ blockedHosts: 'a.example' }, 'ssrf.blockedHosts must be a list of strings, found "a.example"'],
+    [{ allowedHosts: ['a.example', 5] }, 'ssrf.allowedHosts must be a list of strings, found an array'],
+    [{ allowInternalIPs: 'false' }, 'ssrf.allowInternalIPs must be a boolean, found "false"'],
+  ])('%j is refused', async (option, message) => {
+    const ssrf = { ...OPEN, ...option } as unknown as ResolvedSsrfOptions;
+    await expect(assertUrlSafe('https://93.184.216.34/', ssrf)).rejects.toMatchObject({ name: 'LoadError', message });
+  });
+
+  it('is not one that is absent', async () => {
+    const ssrf = { ...OPEN, allowInternalIPs: null } as unknown as ResolvedSsrfOptions;
+    await expect(assertUrlSafe('https://93.184.216.34/', ssrf)).resolves.toEqual([]);
+  });
+});
+
 describe('ssrf: decodeIpv4MappedIpv6', () => {
   it('decodes dotted and hex mapped forms', () => {
     expect(decodeIpv4MappedIpv6('::ffff:127.0.0.1')).toBe('127.0.0.1');

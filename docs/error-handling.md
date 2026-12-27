@@ -41,9 +41,11 @@ try {
 }
 ```
 
-A `LoadOptions.documentUri` that is not an absolute `http`, `https` or `file` URI of at most 2,048 characters, without user information, fragment or (for `file:`) host, also throws a `LoadError`. It is checked first, before `fromURL` fetches or `fromFile` reads anything. `context.documentUri` holds the value as the message quotes it, cut, with `***@` for any user information and `?...` for a query. See [SSRF Prevention](./ssrf-prevention.md#documenturi).
+A `LoadOptions.documentUri` that is not an absolute `http`, `https` or `file` URI of at most 2,048 characters, without user information, fragment or (for `file:`) host, also throws a `LoadError`. It is checked first, before `fromURL` fetches or `fromFile` reads anything, and so are the options that say what may be read: `LoadOptions.refResolution.allowedHosts must be a list of strings, found an object`. `context.documentUri` holds the value as the message quotes it, cut, with `***@` for any user information and `?...` for a query. See [SSRF Prevention](./ssrf-prevention.md#documenturi).
 
 The message and `context.url` show the URL without what can be secret, here and in an `SsrfError`: `***@` stands for a user name and a password, and `?...` for the query. A URL with a port and an `@` in its path (`http://localhost:4873/pkg@2/openapi.json`) is shown without its host, because the text before the `@` can be a password.
+
+`fromFile` reads regular files only: a folder, a pipe or a device is refused (`it is not a regular file`).
 
 **Context fields:** `url`, `filePath`, `status`, `originalError`, `documentUri`
 

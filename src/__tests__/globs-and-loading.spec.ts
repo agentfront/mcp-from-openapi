@@ -4,6 +4,7 @@ import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { ParseError, SsrfError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
+import type { LoadOptions } from '../types';
 import { onWindows } from './helpers/on-windows';
 import {
   assertUrlSafe,
@@ -293,6 +294,33 @@ describe('a refused reference tells nothing about the host it runs on', () => {
     const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing('other.json'));
     const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
     expect(failure.context).toMatchObject({ resolved: '<working directory>/other.json' });
+  });
+});
+
+describe('a load option of another type', () => {
+  const openapi = { openapi: '3.0.3', info: { title: 't', version: '1' }, paths: {} };
+  const cases: [object, string][] = [
+    [{ refResolution: { allowedProtocols: 'https' } }, 'refResolution.allowedProtocols must be a list of strings, found "https"'],
+    [{ refResolution: { allowedHosts: new Set() } }, 'refResolution.allowedHosts must be a list of strings, found an object'],
+    [{ refResolution: { allowInternalIPs: 0 } }, 'refResolution.allowInternalIPs must be a boolean, found 0'],
+    [{ followRedirects: 'false' }, 'followRedirects must be a boolean, found "false"'],
+    [{ secureDefaults: 'yes' }, 'secureDefaults must be a boolean, found "yes"'],
+  ];
+
+  it.each(cases)('%j fails the load', async (given, problem) => {
+    const options = given as LoadOptions;
+    const failure = { name: 'LoadError', message: `LoadOptions.${problem}` };
+    await expect(OpenAPIToolGenerator.fromJSON(openapi, options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromYAML(JSON.stringify(openapi), options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromURL('http://127.0.0.1:1/', options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromFile('/none/api.json', options)).rejects.toMatchObject(failure);
+  });
+
+  it('is not one that is null or undefined', async () => {
+    const refResolution = { allowedHosts: null, blockedHosts: undefined, allowInternalIPs: null };
+    const options = { refResolution, followRedirects: null } as unknown as LoadOptions;
+    await expect(OpenAPIToolGenerator.fromJSON(openapi, options)).resolves.toBeDefined();
+    await expect(OpenAPIToolGenerator.fromFile('/none/api.json', null as never)).rejects.toThrow('ENOENT');
   });
 });
 

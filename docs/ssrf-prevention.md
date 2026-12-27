@@ -78,7 +78,7 @@ Hostnames are compared in a normalized form: lowercase, with trailing root dots 
 
 ## Configuration
 
-Use `RefResolutionOptions` in `LoadOptions` to customize behavior:
+Use `RefResolutionOptions` in `LoadOptions` to customize behavior. A list that is no array of strings (a `Set`, a text), or a switch that is no boolean (the text `"false"`), is a `LoadError` that names the option, before anything is read:
 
 ### Restrict to Specific Hosts
 
