@@ -1,0 +1,320 @@
+/**
+ * The documents that the references of an API lead to.
+ *
+ * Every `$ref` to another document is read, also one in a document that was
+ * read for another, before any is replaced. A `$ref` is relative to the
+ * document it stands in, or to the nearest `$id` above it in a document that
+ * uses those (`scopesIds`).
+ *
+ * How a document is fetched, and whether it may be, is up to the caller.
+ *
+ * Internal: not part of the barrel.
+ *
+ * @module
+ */
+import { MAX_HOST_NAME, fragmentPointerTokens, namesLongHost, scopesIds } from './base-uri';
+import { MAX_REPEATED_VALUES } from './json-copy';
+import { at, rootPlace, type Place } from './places';
+import { ReferenceLimitError } from './reference-limits';
+import { parseYamlText } from './yaml-document';
+
+/** What a document is read for */
+export interface DocumentRequest {
+  /** Its address, without fragment; a local path when it has no `<scheme>://` */
+  readonly url: string;
+  /** The `$ref` as written, without fragment */
+  readonly reference: string;
+  /** What `reference` was resolved against, without fragment */
+  readonly baseUrl: string;
+  /** Whether the `$ref` is in the entry document */
+  readonly isInEntry: boolean;
+  /** The keys that lead to the `$ref` in its document */
+  readonly keys: () => readonly string[];
+}
+
+/** Reads a document: the text or the bytes of it */
+export type DocumentReader = (request: DocumentRequest) => Promise<string | Uint8Array>;
+
+/** A document that cannot be parsed */
+export class InvalidDocumentError extends Error {}
+
+/** A `$ref` that leads to nothing */
+export class MissingTargetError extends Error {}
+
+/** A document, or a schema that an `$id` names */
+interface Resource {
+  /** `undefined` while it is not read */
+  value?: unknown;
+  /** The address of the document */
+  readonly source: string;
+}
+
+/** Where a reference leads: the keys `tokens`, from `value` */
+export interface Route {
+  readonly value: unknown;
+  readonly tokens: readonly string[];
+  /** The fragment they were read from, for a message */
+  readonly fragment: string;
+  /** Where that is, with the address of the document */
+  readonly address: string;
+}
+
+/** Characters of an address, which can grow with every `$id` above it. Real ones have a few hundred */
+const MAX_ADDRESS = 14_000;
+
+/**
+ * Characters of all addresses that are resolved, beside `ADDRESSES_PER_CHARACTER` for each of the documents: resolving
+ * takes time for all of an address, and a document can have many in a long `$id`.
+ */
+const MAX_RESOLVED = 50_000_000;
+const ADDRESSES_PER_CHARACTER = 50;
+
+/** Stands for the host of a local path: no host has this name (RFC 6761) */
+const NO_HOST = 'local-path.invalid';
+
+export type Container = Record<string, unknown>;
+
+/** Whether `value` is an object or a list, and not the bytes of a file that is no document */
+export const isContainer = (value: unknown): value is Container =>
+  value !== null && typeof value === 'object' && !ArrayBuffer.isView(value);
+
+/** `fragment` as an error shows it */
+const decoded = (fragment: string): string => {
+  if (!fragment.includes('%')) return fragment;
+  try {
+    return decodeURI(fragment);
+  } catch {
+    return fragment;
+  }
+};
+
+const withoutFragment = (address: string): string => address.split('#', 1)[0];
+
+/** A path with the separators of Windows, which are no part of a query or a fragment */
+const withSlashes = (address: string): string => {
+  if (!address.includes('\\')) return address;
+  const end = address.search(/[?#]/);
+  const path = end === -1 ? address : address.slice(0, end);
+  return path.replace(/\\/g, '/') + address.slice(path.length);
+};
+
+/** `reference` resolved against `base`: a URL, or a path when both are */
+export function resolveAddress(base: string, reference: string): string {
+  const from = new URL(withSlashes(withoutFragment(base)), `https://${NO_HOST}`);
+  const resolved = new URL(withSlashes(reference), from);
+  // The URL parser drops them, and the name of a file or a key can end with some
+  const spaces = reference.slice(reference.trimEnd().length);
+  if (resolved.hostname !== NO_HOST) return resolved.href + spaces;
+  return resolved.pathname + resolved.search + resolved.hash + spaces;
+}
+
+/** The address of the document that is dereferenced: a URL, or the local path `root`, or the working directory */
+export function entryAddress(root = ''): string {
+  if (/^\w{2,}:\/\//.test(root)) return resolveAddress('', root);
+  const path = encodeURI(withSlashes(root)).replace(/\?/g, '%3F').replace(/#/g, '%23');
+  return resolveAddress(`${process.cwd().replace(/[\\/]$/, '')}/`, path);
+}
+
+const isRemote = (address: string): boolean => /^https?:\/\//i.test(address);
+
+/** Whether `address` is read as a local file: it has no `<scheme>://`, or that of a file */
+const isLocal = (address: string): boolean => /^(?!\w{2,}:\/\/)|^file:/i.test(address);
+
+/** The keys that lead to `place` from the root of its document */
+const keysTo = (place: Place): string[] => {
+  const keys: string[] = [];
+  for (let from = place; from.within !== null; from = from.within) keys.push(from.key);
+  return keys.reverse();
+};
+
+/** The kind of a file by the end of its name: a query says nothing about that, but for a text or an image */
+const extensionOf = (address: string): string => {
+  const [path] = address.split('?', 1);
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return dot === -1 ? '' : name.slice(dot).toLowerCase();
+};
+const TEXT_FILE = /\.(txt|htm|html|md|xml|js|min|map|css|scss|less|svg)(?:\?.*)?$/i;
+const IMAGE_FILE = /\.(jpeg|jpg|gif|png|bmp|ico)(?:\?.*)?$/i;
+
+/** Whether the ids of a schema are called `id`, as in JSON Schema draft-04, which holds for all that is in it */
+function hasLegacyIds(node: Container, above: boolean): boolean {
+  const { $schema: schema, openapi } = node;
+  if (typeof schema === 'string') {
+    if (schema.includes('draft-04/')) return true;
+    if (/draft-0[67]\/|draft\/2019-09\/|draft\/2020-12\/|oas\/3\.1\//.test(schema)) return false;
+  }
+  return typeof openapi === 'string' && /^3\.1(?:\.|$)/.test(openapi) ? false : above;
+}
+
+export class ReferencedDocuments {
+  private readonly documents = new Map<string, Resource>();
+  /** The schemas with an `$id`, by the address that gives them */
+  private readonly schemas = new Map<string, Resource>();
+  /** What each `$ref` object is relative to */
+  private readonly bases = new Map<object, string>();
+  /** The documents that are asked for, in the order of the references to them */
+  private readonly requests: { readonly address: string; readonly content: Promise<string | Uint8Array> }[] = [];
+  private readonly merged = { values: 0 };
+  private resolved = 0;
+  private characters = 0;
+
+  /**
+   * `read` reads another document, and nothing does without it: a `$ref` to one stays as it is. `visit` sees each
+   * document that is read before anything is done with it.
+   */
+  constructor(
+    private readonly read: DocumentReader | undefined,
+    private readonly visit: (document: unknown) => void,
+  ) {}
+
+  /** Reads every document that `root`, which is at `address`, needs. The first of them that fails counts. */
+  async load(root: object, address: string): Promise<void> {
+    const entry: Resource = { value: root, source: address };
+    this.documents.set(withoutFragment(address), entry);
+    this.crawl(entry, true);
+    // The list grows while it is read
+    for (const { address: source, content } of this.requests) {
+      const text = await content;
+      this.characters += text.length;
+      const document = this.documents.get(source) as Resource;
+      document.value = this.parse(text, source);
+      this.visit(document.value);
+      this.crawl(document, false);
+    }
+  }
+
+  /** Whether `value` is a `$ref` that is replaced: one that names an anchor is not, nor one to what is not read */
+  isFollowed(value: unknown): value is Container {
+    const ref = isContainer(value) ? value['$ref'] : undefined;
+    if (typeof ref !== 'string' || ref === '') return false;
+    return ref.startsWith('#') ? /^#(?:$|\/|%2f)/i.test(ref) : this.read !== undefined;
+  }
+
+  /** The way that the `$ref` object `reference` says */
+  routeOf(reference: Container): Route {
+    const address = this.resolve(this.bases.get(reference) as string, reference['$ref'] as string);
+    const source = withoutFragment(address);
+    const resource = (this.documents.get(source) ?? this.schemas.get(source)) as Resource;
+    const fragment = address.slice(source.length + 1);
+    const tokens = fragmentPointerTokens(fragment);
+    if (tokens === undefined) {
+      throw new MissingTargetError(`Invalid $ref pointer "${decoded(fragment)}". Pointers must begin with "#/"`);
+    }
+    return { value: resource.value, tokens, fragment: decoded(fragment), address };
+  }
+
+  /** Has the `$ref` of `copy`, if it holds one, lead where that of `original` does */
+  copied(copy: object, original: object): void {
+    const base = this.bases.get(original);
+    if (base !== undefined) this.bases.set(copy, base);
+  }
+
+  private resolve(base: string, reference: string): string {
+    // Most of them, which name a place in the same document
+    if (/^#[!-~]*$/.test(reference)) return withoutFragment(base) + reference;
+    this.resolved += base.length + reference.length;
+    if (this.resolved > MAX_RESOLVED + this.characters * ADDRESSES_PER_CHARACTER) {
+      throw new ReferenceLimitError('the addresses of its references and `$id`s are too long together');
+    }
+    if (this.read !== undefined && namesLongHost(reference)) {
+      throw new ReferenceLimitError(`a $ref or $id names a host of more than ${MAX_HOST_NAME} characters`);
+    }
+    const address = resolveAddress(base, reference);
+    if (withoutFragment(address).length > MAX_ADDRESS) {
+      throw new ReferenceLimitError(`a $ref or $id has an address of more than ${MAX_ADDRESS} characters`);
+    }
+    return address;
+  }
+
+  /** Finds the references and the names in a document, and asks for the documents that are not read yet */
+  private crawl({ value: document, source }: Resource, isInEntry: boolean): void {
+    if (!isContainer(document)) return;
+    const hasIds = scopesIds(document);
+    const others: { place: Place; base: string }[] = [];
+    const seen = new Set<unknown>();
+    const root = { place: rootPlace(document), base: source, legacy: false };
+    const visits = [root];
+    for (let next = visits.pop(); next !== undefined; next = visits.pop()) {
+      const { place } = next;
+      const node = place.value;
+      if (!isContainer(node) || seen.has(node)) continue;
+      seen.add(node);
+      let { base, legacy } = next;
+      if (hasIds) {
+        legacy = hasLegacyIds(node, legacy);
+        const id = legacy ? node['id'] : node['$id'];
+        if (typeof id === 'string' && id !== '') base = this.name(node, this.resolve(base, id), source);
+      }
+      if (typeof node['$ref'] === 'string') {
+        this.bases.set(node, base);
+        if (this.isFollowed(node) && !node['$ref'].startsWith('#')) others.push({ place, base });
+      }
+      const keys = Object.keys(node);
+      for (let index = keys.length - 1; index >= 0; index--) {
+        visits.push({ place: at(place, keys[index]), base, legacy });
+      }
+    }
+    for (const { place, base } of others) this.request(place, base, source, isInEntry);
+  }
+
+  /** Remembers the first schema that has `address`, unless a document is there */
+  private name(schema: Container, address: string, source: string): string {
+    const name = withoutFragment(address);
+    if (!this.documents.has(name) && !this.schemas.has(name)) this.schemas.set(name, { value: schema, source });
+    return address;
+  }
+
+  /** Asks for the document that the `$ref` object at `place` leads to, once */
+  private request(place: Place, base: string, source: string, isInEntry: boolean): void {
+    const ref = (place.value as Container)['$ref'] as string;
+    // All of it, as a space at the end of the name is read otherwise than one before a `#`
+    const address = withoutFragment(this.resolve(base, ref));
+    const named = this.schemas.get(address);
+    if (this.documents.has(address)) return;
+    if (isRemote(source) && isLocal(address) && (named === undefined || isLocal(named.source))) {
+      throw new Error(`Cannot resolve local file "${address}" from remote schema "${source}"`);
+    }
+    if (named !== undefined) return;
+    const baseUrl = withoutFragment(base);
+    const reference = withoutFragment(ref);
+    const request = { url: address, reference, baseUrl, isInEntry, keys: () => keysTo(place) };
+    const content = (this.read as DocumentReader)(request);
+    this.documents.set(address, { source: address });
+    this.requests.push({ address, content });
+  }
+
+  /** What a file holds: a document, or its text or bytes when its name says that it is none */
+  private parse(content: string | Uint8Array, address: string): unknown {
+    const isText = TEXT_FILE.test(address);
+    if (typeof content !== 'string' && !isText && IMAGE_FILE.test(address)) return content;
+    const text = typeof content === 'string' ? content : new TextDecoder().decode(content);
+    const extension = extensionOf(address);
+    const isDocument = ['.json', '.yaml', '.yml'].includes(extension);
+    if (isText && !isDocument) return text;
+    if (text.trim() === '') return undefined;
+    if (extension === '.json' || !isDocument) {
+      try {
+        return JSON.parse(text.replace(/^\ufeff/, ''));
+      } catch {
+        // JSON is YAML too, and a file with another name can be either
+      }
+    }
+    try {
+      const document = parseYamlText(text, this.merged, { schema: 'core', resolveKnownTags: true });
+      if (this.merged.values > MAX_REPEATED_VALUES) {
+        const reason = `the merge keys of the YAML documents repeat more than ${MAX_REPEATED_VALUES} values`;
+        throw new ReferenceLimitError(reason, false);
+      }
+      return document;
+    } catch (error: unknown) {
+      const { name, message } = error as Error;
+      // A mistake of the text has an error of its own kind: any other says that a limit is passed
+      if (/^(?:Parse)?Error$/.test(name)) throw new ReferenceLimitError(message, false);
+      if (name !== 'YAMLParseError') throw error;
+      // A file whose name says nothing
+      if (!isDocument) return text;
+      throw new InvalidDocumentError(`Error parsing ${address}: ${message}`);
+    }
+  }
+}

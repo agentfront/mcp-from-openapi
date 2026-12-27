@@ -11,12 +11,11 @@
  *
  * @module
  */
-import { isSpecObject, ownProperty, setOwnProperty } from 'openapi-spec';
-import type { ReferenceFollower } from './base-uri';
+import { isSpecObject } from 'openapi-spec';
+import { scopesIds, type ReferenceFollower } from './base-uri';
 import { at, rootPlace, type Place } from './places';
 import { PointerTargets, type Route } from './pointer-targets';
 import { isRead, keysBelow, type Keys } from './reference-places';
-import { recordReferenceSite, recordReferenceValue, referenceAt } from './reference-sites';
 import { holdsSchemaNames } from './schema-names';
 
 /** A schema with an `$id`, or the document */
@@ -101,73 +100,13 @@ export function schemaTargets(
   return targets;
 }
 
-/** The text of a `$ref`, if `value` is an object with one */
-const refOf = (value: unknown): string | undefined => {
-  const ref = isSpecObject(value) ? value['$ref'] : undefined;
-  return typeof ref === 'string' ? ref : undefined;
-};
-
 /**
- * Keeps the references in `targets` from `$RefParser`, which replaces all
- * others in the document, and returns what puts the schemas in their places
- * afterwards. Written as references it can follow, they would go through its
- * reading of names and `$id`s as URLs, which can lead elsewhere or fail a
- * document that has always loaded.
- *
- * Each gets a text `$RefParser` leaves alone, as it does one that names an
- * anchor. The text finds the reference again, also in a copy: `$RefParser`
- * makes one where a `$ref` with a `description` leads to it. A pointer below
- * an `$id` is left to `$RefParser` when it reads it from there too
- * (`scopes`: `refParserScopesIds`). Else it would look in the document, find
- * nothing, and fail.
+ * Those of `targets` that are read by their name in an API over several documents. A pointer below an `$id` is not
+ * among them where the references of `document` are relative to those (`scopesIds`), as it is read from there
+ * then.
  */
-export function setAside(targets: ReadonlyMap<object, Place>, scopes: boolean): (document: object) => void {
-  const aside = new Map<string, { ref: string; target: Place }>();
-  for (const [reference, target] of targets) {
-    const ref = refOf(reference) as string;
-    if (scopes && /^#(\/|$)/.test(ref)) continue;
-    const text = `#-mcp-from-openapi-${aside.size}`;
-    aside.set(text, { ref, target });
-    (reference as { $ref: string }).$ref = text;
-  }
-
-  /** What each reference ends as: its target can be the next one, and a circle of them ends as `{}` */
-  const ends = new Map<string | undefined, unknown>();
-  const endOf = (text: string): unknown => {
-    const passed: string[] = [];
-    let next: string | undefined = text;
-    let value: unknown;
-    while (next !== undefined && aside.has(next) && !ends.has(next)) {
-      const { within, key } = (aside.get(next) as { target: Place }).target;
-      passed.push(next);
-      ends.set(next, {});
-      // Read again: `$RefParser` can have replaced it
-      value = ownProperty((within as Place).value, key);
-      next = refOf(value);
-    }
-    const end = ends.has(next) ? ends.get(next) : value;
-    for (const one of passed) ends.set(one, end);
-    return end;
-  };
-
-  return (document) => {
-    if (aside.size === 0) return;
-    // A set grows while it is read
-    const seen = new Set<object>([document]);
-    for (const holder of seen) {
-      for (const [key, value] of Object.entries(holder)) {
-        const text = refOf(value);
-        const reference = text === undefined ? undefined : aside.get(text);
-        const end = reference === undefined ? value : endOf(text as string);
-        if (reference !== undefined) {
-          setOwnProperty(holder as Record<string, unknown>, key, end);
-          // `$RefParser` knows what stood here when a pointer led to the reference
-          const ref = referenceAt(holder, key, value) ?? reference.ref;
-          recordReferenceSite(holder, key, ref, end);
-          recordReferenceValue(end, ref);
-        }
-        if (end !== null && typeof end === 'object') seen.add(end);
-      }
-    }
-  };
+export function namedReferences(document: object, targets: ReadonlyMap<object, Place>): Map<object, Place> {
+  const hasIds = scopesIds(document);
+  const isPointer = (reference: object): boolean => /^#(\/|$)/.test((reference as { $ref: string }).$ref);
+  return new Map([...targets].filter(([reference]) => !(hasIds && isPointer(reference))));
 }

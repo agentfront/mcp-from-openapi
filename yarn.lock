@@ -5,17 +5,6 @@ __metadata:
   version: 9
   cacheKey: 10c0
 
-"@apidevtools/json-schema-ref-parser@npm:16.1.4":
-  version: 16.1.4
-  resolution: "@apidevtools/json-schema-ref-parser@npm:16.1.4"
-  dependencies:
-    js-yaml: "npm:^5.6.0"
-  peerDependencies:
-    "@types/json-schema": ^7.0.15
-  checksum: 10c0/e8e9be9ea942b754cdba75c4b151eaf910bd50463d4cd2a33918f254d9e8948cdae10013acb3ba1a1e140a41ade9a7e9fed3319e59500d6499f40264996ccce3
-  languageName: node
-  linkType: hard
-
 "@babel/code-frame@npm:^7.0.0, @babel/code-frame@npm:^7.27.1, @babel/code-frame@npm:^7.29.7":
   version: 7.29.7
   resolution: "@babel/code-frame@npm:7.29.7"
@@ -1797,13 +1786,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"argparse@npm:^3.0.3":
-  version: 3.0.4
-  resolution: "argparse@npm:3.0.4"
-  checksum: 10c0/845346e39e677b46f8558cece7c8dad1f7045f8b86af33356d8565b26a16940bf770a14a51d6da40ce76554a141e0e95b514d055d1da17a2f1b42df7d523fa0f
-  languageName: node
-  linkType: hard
-
 "async-function@npm:^1.0.0":
   version: 1.0.0
   resolution: "async-function@npm:1.0.0"
@@ -3385,17 +3367,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"js-yaml@npm:^5.6.0":
-  version: 5.6.0
-  resolution: "js-yaml@npm:5.6.0"
-  dependencies:
-    argparse: "npm:^3.0.3"
-  bin:
-    js-yaml: bin/js-yaml.mjs
-  checksum: 10c0/ce17a1209c69bdba8725dda4e9a2067eba89461dda23ed24cdfec7dab968b39e5fe1610c5d3cf2ab28588a2c93744ca270bbeb6f50dc618f076e5bd10c94e7fd
-  languageName: node
-  linkType: hard
-
 "jsesc@npm:^3.0.2":
   version: 3.1.0
   resolution: "jsesc@npm:3.1.0"
@@ -3501,7 +3472,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "mcp-from-openapi@workspace:."
   dependencies:
-    "@apidevtools/json-schema-ref-parser": "npm:16.1.4"
     "@modelcontextprotocol/sdk": "npm:^1.32.3"
     "@swc/core": "npm:~1.16.31"
     "@swc/helpers": "npm:^0.5.18"

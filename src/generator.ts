@@ -63,7 +63,6 @@ import {
   type SpecVersionInfo,
   type WithExtensions,
 } from 'openapi-spec';
-import type { ParserOptions } from '@apidevtools/json-schema-ref-parser';
 import type { FileHandle } from 'node:fs/promises';
 import {
   isNeverSchema,
@@ -142,10 +141,8 @@ import {
 } from './ssrf';
 import {
   asUrlPath,
-  findReference,
   findRelativeReference,
   findSelfReferences,
-  fragmentPointerTokens,
   localReferenceReader,
   referenceFollower,
   localReadings,
@@ -153,7 +150,7 @@ import {
   parseDocumentUri,
   pointerTargetProblem,
   redactUserInfo,
-  refParserScopesIds,
+  scopesIds,
   userInfoOf,
   resolveDocumentBase,
   resolveSecuritySchemeUri,
@@ -165,7 +162,16 @@ import {
 import { ExampleReferences } from './example-references';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
 import { parseYamlText } from './yaml-document';
-import { MAX_COPIED_VALUES, ReferenceLimitError, ReferenceLimits } from './reference-limits';
+import { MergedReferences, documentOf } from './merged-references';
+import { MAX_COPIED_VALUES, ReferenceLimitError } from './reference-limits';
+import {
+  InvalidDocumentError,
+  MissingTargetError,
+  ReferencedDocuments,
+  entryAddress,
+  type DocumentReader,
+  type DocumentRequest,
+} from './referenced-documents';
 import { rootPlace, type Place } from './places';
 import { MAX_PASSED_REFERENCES, PointerTargets, moveReferences, throughReferences } from './pointer-targets';
 import { referencesOf, type Reference } from './reference-places';
@@ -185,7 +191,7 @@ import {
 } from './reference-sites';
 import { schemaFindings } from './schema-findings';
 import { dropSchemaNames, holdsSchemaNames } from './schema-names';
-import { schemaTargets, setAside } from './schema-resources';
+import { namedReferences, schemaTargets } from './schema-resources';
 import { classifyMediaType } from './media-type';
 import { once } from './once';
 import {
@@ -378,20 +384,8 @@ function applySecureDefaults(given: LoadOptions | null): LoadOptions {
   };
 }
 
-/** What `$RefParser` tells a resolver about a document it needs (a subset of its `FileInfo`). */
-interface RefTarget {
-  /** The resolved URL, without fragment; a local path when it has no `<scheme>://` */
-  url: string;
-  /** The `$ref` as written, without fragment */
-  reference?: string;
-  /** What `reference` was resolved against; may end with the JSON Pointer of the `$ref` */
-  baseUrl?: string;
-}
-
-/** The part of `$RefParser`'s `$Refs` a resolver reads: where the entry document is. */
-interface RefParserRefs {
-  _root$Ref?: { path?: string; value?: unknown };
-}
+/** A reference that cannot be read, which has no base in a document without a URI */
+type RefTarget = Omit<DocumentRequest, 'baseUrl'> & Partial<Pick<DocumentRequest, 'baseUrl'>>;
 
 /** Longest stretch of a reference, base or URL quoted in a dereference error. */
 const REF_TEXT_MAX_LENGTH = 256;
@@ -403,10 +397,8 @@ const DEREFERENCE_ERROR_MAX_LENGTH = 2048;
 const DEREFERENCE_ERROR_PREFIX = 'Failed to dereference OpenAPI document: ';
 
 /**
- * Whether `$RefParser` reads `url` as a local file: it has no
- * `<scheme>://` prefix (of two or more characters), or its scheme is
- * `file`. Mirrors the resolver's own test, so the decision of which
- * resolver reads a reference stays the one it always was.
+ * Whether `url` is read as a local file: it has no `<scheme>://` prefix (of
+ * two or more characters), or its scheme is `file`.
  */
 function isLocalFileRef(url: string): boolean {
   const scheme = /^(\w{2,}):\/\//.exec(url);
@@ -431,7 +423,7 @@ function isLocalFileRef(url: string): boolean {
  *   `base-too-long` (a relative reference in a document whose retrieval URI
  *   is too long to be used);
  * - in the document and what it references: `too-complex` (following the
- *   references copies far more than the documents hold, see
+ *   references takes far more than the size of the documents tells, see
  *   src/reference-limits.ts);
  * - `unreadable`: any other failure.
  */
@@ -491,9 +483,8 @@ function explainUnreadableRef(url: string, policy: RefPolicy): RefRefusal {
       allow: `add ${describeValue(protocol, 32)} to refResolution.allowedProtocols to read it`,
     };
   }
-  // An allowed `file` reference is the file resolver's, never refused
-  const parsed = parseUrl(url);
-  if (parsed === undefined) return { rule: 'unreadable', reason: 'it is not a valid URL' };
+  // An allowed `file` reference is read, and `ReferencedDocuments` has resolved any other: it is a valid URL
+  const parsed = new URL(url);
   const host = describeValue(parsed.hostname, REF_TEXT_MAX_LENGTH);
   if (policy.allowedHosts.length > 0 && !allowListIncludes(policy.allowedHosts, parsed.hostname)) {
     return {
@@ -505,10 +496,10 @@ function explainUnreadableRef(url: string, policy: RefPolicy): RefRefusal {
   if (blockListIncludes(policy.blockedHosts, parsed.hostname)) {
     return { rule: 'host-blocked', reason: `its host ${host} is in refResolution.blockedHosts` };
   }
-  // The http resolver's canRead refuses an allowed protocol for no other reason
+  // `canReadHttp` refuses an allowed protocol for no other reason
   /* c8 ignore next 3 -- defensive */
   if (!isBlockedHostname(parsed.hostname, policy)) {
-    return { rule: 'unreadable', reason: 'no resolver can read it' };
+    return { rule: 'unreadable', reason: 'nothing can read it' };
   }
   return {
     rule: 'internal-address',
@@ -544,24 +535,7 @@ function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
   return { rule: 'fetch-failed', reason: messageText(String(message), REF_TEXT_MAX_LENGTH) };
 }
 
-/** `new URL(url)`, or `undefined` when it does not parse. */
-function parseUrl(url: string): URL | undefined {
-  try {
-    return new URL(url);
-  } catch {
-    return undefined;
-  }
-}
-
-/** The URL a document's own `$id` names, as `$RefParser` scopes it: absolute, or resolved against `base` */
-function idScopeOf(document: unknown, base: string | undefined): string | undefined {
-  const id = ownProperty(document, '$id');
-  if (typeof id !== 'string') return undefined;
-  if (URL.canParse(id)) return new URL(id).href;
-  return URL.canParse(id, base) ? new URL(id, base).href : undefined;
-}
-
-/** Escapes `$RefParser` decodes in a file path before `decodeURI`, which keeps them */
+/** Escapes of characters in a file path that `decodeURI` keeps */
 const RESERVED_PATH_ESCAPES = /%(?:23|24|26|2C|3F|40)/gi;
 
 const FILE_READ_CHUNK_BYTES = 64 * 1024;
@@ -580,8 +554,7 @@ async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer | und
 }
 
 /**
- * The local file a reference names, found as `$RefParser`'s file resolver finds it, read only when it is a
- * regular file of at most `DEFAULT_MAX_RESPONSE_BYTES`: a device never ends, and opening a pipe waits for a writer
+ * The local file a reference names, read only when it is a regular file of at most `DEFAULT_MAX_RESPONSE_BYTES`: a device never ends, and opening a pipe waits for a writer
  * (it is opened without waiting). A `file:` URL naming a host (a network share) is refused.
  */
 async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
@@ -670,7 +643,7 @@ function hideFoldersAbove(text: string): string {
 }
 
 /**
- * A message of `$RefParser` as an error shows it: it names documents by their full URL or path, and like an
+ * The message of an error that is no `ExternalRefError`, as it is shown: it names documents by their full URL or path, and like an
  * `ExternalRefError` it shows no query, no user information and no working directory.
  */
 function scrubMessage(message: string): string {
@@ -681,9 +654,7 @@ function scrubMessage(message: string): string {
 }
 
 /**
- * An external reference that cannot be read, thrown from a `$RefParser`
- * resolver (and carried out as the `cause` of its error) or before it runs:
- * its message names the reference, where it is, the base it was resolved
+ * An external reference that cannot be read: its message names the reference, where it is, the base it was resolved
  * against, the URL it resolved to, the rule that refused it and the option
  * that would allow it. A document controls all of it, so each is quoted
  * bounded and escaped, in the message and in `details`; the query of a base
@@ -691,25 +662,15 @@ function scrubMessage(message: string): string {
  */
 class ExternalRefError extends Error {
   /** For `ParseError.context`: every string bounded and escaped */
-  readonly details: { rule: RefRule; reference?: string; base?: string; resolved: string };
+  readonly details: { rule: RefRule; reference: string; base?: string; resolved: string };
   /** JSON Pointer of the `$ref` when it is in the entry document, for `validate()` */
   readonly pointer?: string;
 
-  constructor(
-    target: RefTarget,
-    refusal: RefRefusal,
-    options: { documentHasBase: boolean; location?: readonly string[] },
-  ) {
-    const hash = target.baseUrl?.indexOf('#') ?? -1;
-    const at =
-      options.location !== undefined
-        ? `#${jsonPointer(...options.location)}`
-        : hash === -1
-          ? ''
-          : (target.baseUrl as string).slice(hash);
+  constructor(target: RefTarget, refusal: RefRefusal, documentHasBase: boolean) {
+    const pointer = jsonPointer(...target.keys());
     // User information may be a real credential: never quoted, also where resolving moved it into a path
     // (`https:u:p@h/x` read as the local file `<cwd>/u:p@h/x`); nor are queries or the working directory
-    const secrets = target.reference === undefined ? [] : userInfoOf(target.reference);
+    const secrets = userInfoOf(target.reference);
     const hidden = [
       ...secrets.map((secret): [string, string] => [secret, '***']),
       ...workingDirectoryForms().map((form): [string, string] => [form, WORKING_DIRECTORY]),
@@ -721,24 +682,19 @@ class ExternalRefError extends Error {
             (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
             redactUserInfo(withoutQuery(text)),
           );
-    const base =
-      target.baseUrl === undefined
-        ? undefined
-        : hideFoldersAbove(scrub(hash === -1 ? target.baseUrl : target.baseUrl.slice(0, hash)));
+    const base = target.baseUrl === undefined ? undefined : hideFoldersAbove(scrub(target.baseUrl));
     // What an absolute reference resolves to is what the document says, and stays: another text would confirm a guess
-    const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference ?? '');
+    const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference);
     const resolved = isAbsolute ? scrub(target.url) : hideFoldersAbove(scrub(target.url));
-    const reference = target.reference === undefined ? undefined : scrub(target.reference);
+    const reference = scrub(target.reference);
     const quote = (text: string): string => describeValue(text, REF_TEXT_MAX_LENGTH);
     const what =
-      reference === undefined
-        ? `external $ref ${quote(resolved)}`
-        : `$ref ${quote(reference)}${at === '' || at === '#' ? '' : ` at ${quote(at)}`}` +
-          `${base === undefined ? '' : ` resolved against ${quote(base)}`} to ${quote(resolved)}`;
+      `$ref ${quote(reference)}${pointer === '' ? '' : ` at ${quote(`#${pointer}`)}`}` +
+      `${base === undefined ? '' : ` resolved against ${quote(base)}`} to ${quote(resolved)}`;
     // A relative reference of a document that has no base URI resolves against the working directory
-    const relative = reference !== undefined && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference);
+    const relative = !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference);
     const hint =
-      !options.documentHasBase && relative && (base?.startsWith(WORKING_DIRECTORY) ?? true)
+      !documentHasBase && relative && (base?.startsWith(WORKING_DIRECTORY) ?? true)
         ? ' (the document has no base URI, so its relative references resolve against the working directory: ' +
           'load it with fromFile or fromURL, or pass LoadOptions.documentUri)'
         : '';
@@ -747,57 +703,39 @@ class ExternalRefError extends Error {
     const bounded = (text: string): string => messageText(text, REF_TEXT_MAX_LENGTH);
     this.details = {
       rule: refusal.rule,
-      ...(reference === undefined ? {} : { reference: bounded(reference) }),
+      reference: bounded(reference),
       ...(base === undefined ? {} : { base: bounded(base) }),
       resolved: bounded(resolved),
     };
     // Bounded like the other context fields: a pointer of many levels is display-only then
-    if (options.location !== undefined) this.pointer = bounded(jsonPointer(...options.location));
+    if (target.isInEntry) this.pointer = bounded(pointer);
   }
-}
-
-/** The error classes of `$RefParser` that `dereferenceError` tells apart. */
-interface RefParserErrorClasses {
-  ParserError?: new (...args: never[]) => Error;
-  MissingPointerError?: new (...args: never[]) => Error;
-  InvalidPointerError?: new (...args: never[]) => Error;
 }
 
 /**
  * The `ParseError` for a failed dereference: `Failed to dereference OpenAPI
  * document: <why>`, cut and escaped (it can quote the document), with
- * `context.rule` (see `RefRule`). An `ExternalRefError` anywhere in the
- * `cause` chain gives the message and the rest of `context` (`reference`,
- * `base`, `resolved`, and `path`, the JSON Pointer of the `$ref` when it is
- * in the entry document), each bounded and escaped; no raw error is kept.
+ * `context.rule` (see `RefRule`). An `ExternalRefError` gives the rest of
+ * `context` too (`reference`, `base`, `resolved`, and `path`, the JSON
+ * Pointer of the `$ref` when it is in the entry document), each bounded and
+ * escaped; no raw error is kept.
  */
-function dereferenceError(error: unknown, classes: RefParserErrorClasses = {}): ParseError {
-  let refError: ExternalRefError | undefined;
-  for (let cause: unknown = error, depth = 0; cause instanceof Error && depth < 8; depth++) {
-    if (cause instanceof ExternalRefError) {
-      refError = cause;
-      break;
-    }
-    if (cause instanceof ReferenceLimitError) {
-      return new ParseError(`${DEREFERENCE_ERROR_PREFIX}${cause.message}`, { rule: 'too-complex' satisfies RefRule });
-    }
-    cause = cause.cause;
+function dereferenceError(error: unknown): ParseError {
+  const failed = (message: string, context: { rule: RefRule; path?: string }): ParseError =>
+    new ParseError(`${DEREFERENCE_ERROR_PREFIX}${message}`, context);
+  const { message } = error as Error;
+  if (error instanceof ReferenceLimitError) return failed(message, { rule: 'too-complex' });
+  if (error instanceof ExternalRefError) {
+    const path = error.pointer === undefined ? {} : { path: error.pointer };
+    return failed(messageText(message, DEREFERENCE_ERROR_MAX_LENGTH), { ...error.details, ...path });
   }
-  if (refError !== undefined) {
-    return new ParseError(`${DEREFERENCE_ERROR_PREFIX}${messageText(refError.message, DEREFERENCE_ERROR_MAX_LENGTH)}`, {
-      ...refError.details,
-      ...(refError.pointer === undefined ? {} : { path: refError.pointer }),
-    });
-  }
-  const is = (kind: RefParserErrorClasses[keyof RefParserErrorClasses]): boolean =>
-    kind !== undefined && error instanceof kind;
-  const rule: RefRule = is(classes.ParserError)
-    ? 'invalid-document'
-    : is(classes.MissingPointerError) || is(classes.InvalidPointerError)
-      ? 'missing-target'
-      : 'unreadable';
-  const detail = scrubMessage(error instanceof Error ? error.message : String(error));
-  return new ParseError(`${DEREFERENCE_ERROR_PREFIX}${messageText(detail, DEREFERENCE_ERROR_MAX_LENGTH)}`, { rule });
+  const rule: RefRule =
+    error instanceof InvalidDocumentError
+      ? 'invalid-document'
+      : error instanceof MissingTargetError
+        ? 'missing-target'
+        : 'unreadable';
+  return failed(messageText(scrubMessage(message), DEREFERENCE_ERROR_MAX_LENGTH), { rule });
 }
 
 /** The copy of a document that is dereferenced (see `OpenAPIToolGenerator.prepare`). */
@@ -822,7 +760,7 @@ type MediaTypeSelection = (content: Record<string, unknown>) => string | undefin
 
 /** Waits for the next turn of the event loop, after every pending promise reaction has run. */
 const nextTurn = (): Promise<void> =>
-  /* c8 ignore next -- `$RefParser` runs on Node, which has setImmediate */
+  /* c8 ignore next -- Node has setImmediate, and other runtimes may not */
   new Promise((resolve) => (typeof setImmediate === 'function' ? setImmediate(resolve) : setTimeout(resolve, 0)));
 
 /** The reads of one dereference (see {@link orderedReads}). */
@@ -864,7 +802,7 @@ const notRead = (): Error => new Error('Not read: an earlier reference could not
 /**
  * Wraps the reads of one dereference so their results are delivered in the
  * order they were asked for, one per turn of the event loop, while at most
- * `MAX_CONCURRENT_READS` run at a time. `$RefParser` asks in document order,
+ * `MAX_CONCURRENT_READS` run at a time. They are asked for in document order,
  * so the first reference that cannot be read is always the one reported,
  * whatever order the network or the disk answers in. Once one fails, or
  * `settle` is called, reads asked for later are not started.
@@ -1934,25 +1872,19 @@ export class OpenAPIToolGenerator {
   // and per-hop redirect re-validation (`safeFetch`).
 
   /**
-   * Build $RefParser options based on refResolution configuration.
-   * Defaults: allow http/https, block file://, block internal IPs.
+   * What reads the other documents of an API, as `refResolution` allows it.
+   * Defaults: allow http/https, block file://, block internal IPs. Nothing
+   * does when no protocol is allowed.
    *
-   * Which resolver reads a reference is decided as it always was: the file
-   * resolver (when `file` is allowed) takes what `$RefParser` reads as a local
-   * path, the http resolver takes what passes its `canRead` gate. A third
-   * one, `refused`, reads nothing: it takes exactly the references neither
-   * may read, to fail with an `ExternalRefError` saying which reference,
-   * resolved against which base, was refused by which rule, and what would
-   * allow it (instead of `$RefParser`'s "Unable to resolve $ref pointer").
-   * A file or a fetch that fails becomes an `ExternalRefError` too, and every
-   * read goes through `orderedReads`, so the failure reported is the first in
-   * document order whatever order the reads finish in.
-   *
-   * A local file is read by `readLocalFile` (`$RefParser`'s file resolver
-   * keeps its `canRead`); `reads` is the dereference's read queue.
+   * A local path is read as a file (`readLocalFile`) when `file` is allowed,
+   * and a URL is fetched when it passes `canReadHttp`. Any other reference
+   * fails with an `ExternalRefError` saying which reference, resolved against
+   * which base, was refused by which rule, and what would allow it. A file or
+   * a fetch that fails becomes an `ExternalRefError` too, and every read goes
+   * through `reads`, so the failure reported is the first in document order
+   * whatever order the reads finish in.
    */
-  private buildRefParserOptions(reads: OrderedReads): ParserOptions {
-    const ordered = reads.read;
+  private documentReader(reads: OrderedReads): DocumentReader | undefined {
     const raw = this.options.refResolution;
     const refOpts: Omit<Required<RefResolutionOptions>, 'maxDocuments' | 'maxTotalBytes'> = {
       allowedProtocols: raw.allowedProtocols ?? ['http', 'https'],
@@ -1967,14 +1899,13 @@ export class OpenAPIToolGenerator {
 
     // If no protocols allowed at all, disable external resolution entirely
     if (allowedProtocols.size === 0) {
-      return { resolve: { external: false } } as ParserOptions;
+      return undefined;
     }
 
     const hasHostAllowlist = refOpts.allowedHosts.length > 0;
     // Synchronous gate: protocol, host allow-list, and literal/known
     // internal hosts. DNS names that *resolve* to internal addresses pass
-    // here (canRead cannot be async) and are caught in `read` via DNS
-    // resolution — closing the `127.0.0.1.nip.io` bypass for `$ref`s too.
+    // here and are caught by `safeFetch` via DNS resolution — closing the `127.0.0.1.nip.io` bypass for `$ref`s too.
     const canReadHttp = (file: { url: string }): boolean => {
       try {
         const parsed = new URL(file.url);
@@ -2002,117 +1933,57 @@ export class OpenAPIToolGenerator {
     };
     const fileAllowed = allowedProtocols.has('file');
     const documentHasBase = this.documentBase?.href !== undefined;
-    // Where the `$ref` is, when it is in the entry document (`$RefParser` passes its `$Refs` third). The base
-    // names it by pointer; with `$id` scopes (3.1, a root `$id` or `$schema`) it names the scope, so it is the
-    // entry document's first `$ref` to that document (one read serves every `$ref` to it)
-    const locate = (file: RefTarget, refs: RefParserRefs | undefined): string[] | undefined => {
-      const root = refs?._root$Ref;
-      const hash = file.baseUrl?.indexOf('#') ?? -1;
-      if (hash !== -1) {
-        const inRoot = (file.baseUrl as string).slice(0, hash) === root?.path;
-        return inRoot ? fragmentPointerTokens((file.baseUrl as string).slice(hash + 1)) : undefined;
+    const refuse = (request: DocumentRequest, refusal: RefRefusal): never => {
+      throw new ExternalRefError(request, refusal, documentHasBase);
+    };
+    const fetchDocument = async (request: DocumentRequest): Promise<string> => {
+      let response: Response;
+      try {
+        // SSRF-safe: resolves DNS and rejects names that map to internal addresses, and refuses every redirect, which
+        // could lead from an allowed host to a blocked one. NOTE: deliberately does NOT forward `this.options.headers`
+        // (the spec-load credentials) to third-party `$ref` hosts: that would leak the spec's auth token cross-origin.
+        response = await safeFetch(request.url, {
+          timeoutMs: this.options.timeout,
+          followRedirects: false,
+          ssrf: refOpts,
+        });
+      } catch (error: unknown) {
+        // The guard's refusal (an address the name resolves to, a body too large, ...), a
+        // timeout or a network failure, with the reference it concerns
+        return refuse(request, fetchFailure(error, this.options.timeout));
       }
-      const inRoot = file.baseUrl === root?.path || file.baseUrl === idScopeOf(root?.value, root?.path);
-      const reference = file.reference;
-      if (!inRoot || typeof reference !== 'string') return undefined;
-      return findReference(root?.value, (ref) => ref.split('#', 1)[0] === reference)?.location;
-    };
-    const refuse = (file: RefTarget, refs: RefParserRefs | undefined, refusal: RefRefusal): never => {
-      throw new ExternalRefError(file, refusal, { documentHasBase, location: locate(file, refs) });
-    };
-    const withinLimits = async <T>(
-      file: RefTarget,
-      refs: RefParserRefs | undefined,
-      read: () => Promise<T>,
-    ): Promise<T> => {
-      const refusal = reads.admit();
-      if (refusal) refuse(file, refs, refusal);
-      const content = await read();
-      // A file is read as bytes; a fetched document as text, counted in the UTF-8 bytes it was sent as
-      const size =
-        typeof content === 'string'
-          ? new TextEncoder().encode(content).byteLength
-          : (content as { length: number }).length;
-      const overLimit = reads.account(size);
-      return overLimit ? refuse(file, refs, overLimit) : content;
+      if (!response.ok) {
+        refuse(request, {
+          rule: 'response',
+          reason: `the server answered ${response.status} ${describeValue(response.statusText, REF_TEXT_MAX_LENGTH)}`,
+        });
+      }
+      return response.text();
     };
 
-    const resolveConfig: Record<string, unknown> = {
-      external: true,
-      file: fileAllowed
-        ? {
-            read: (file: RefTarget, _callback: unknown, refs?: RefParserRefs): Promise<unknown> =>
-              ordered(() =>
-                withinLimits(file, refs, async () => {
-                  const content = await readLocalFile(file.url);
-                  return Buffer.isBuffer(content) ? content : refuse(file, refs, content);
-                }),
-              ),
-          }
-        : false,
-      refused: {
-        order: 1,
-        canRead: (file: RefTarget): boolean =>
-          !(fileAllowed && isLocalFileRef(file.url)) && !(hasNetworkProtocol && canReadHttp(file)),
-        read: (file: RefTarget, _callback: unknown, refs?: RefParserRefs): Promise<never> =>
-          ordered(async () => refuse(file, refs, explainUnreadableRef(file.url, { ...refOpts, allowedProtocols }))),
-      },
-    };
-
-    // Configure HTTP/HTTPS resolver with security filtering
-    if (hasNetworkProtocol) {
-      resolveConfig['http'] = {
-        // SECURITY: never auto-follow HTTP redirects when resolving external
-        // `$ref`s. `canRead` validates only the INITIAL URL; the resolver's
-        // default redirect-following (up to 5 hops) re-fetches the `Location`
-        // target WITHOUT re-invoking `canRead`, so an allowlisted host could
-        // 302 → `http://169.254.169.254/...` and smuggle a blocked target past
-        // the allow/deny lists. `redirects: 0` refuses the first redirect, and
-        // our custom `read` (below) additionally refuses redirects itself.
-        redirects: 0,
-        canRead: canReadHttp,
-        // SSRF-safe fetch: resolves DNS and rejects names that map to internal
-        // addresses, and refuses redirects. NOTE: deliberately does NOT forward
-        // `this.options.headers` (the spec-load credentials) to third-party
-        // `$ref` hosts — that would leak the spec's auth token cross-origin.
-        read: (file: RefTarget, _callback: unknown, refs?: RefParserRefs): Promise<string> =>
-          ordered(() =>
-            withinLimits(file, refs, async () => {
-              let response: Response;
-              try {
-                response = await safeFetch(file.url, {
-                  timeoutMs: this.options.timeout,
-                  followRedirects: false,
-                  ssrf: refOpts,
-                });
-              } catch (error: unknown) {
-                // The guard's refusal (an address the name resolves to, a body too large, ...), a
-                // timeout or a network failure, with the reference it concerns
-                return refuse(file, refs, fetchFailure(error, this.options.timeout));
-              }
-              if (!response.ok) {
-                refuse(file, refs, {
-                  rule: 'response',
-                  reason: `the server answered ${response.status} ${describeValue(response.statusText, REF_TEXT_MAX_LENGTH)}`,
-                });
-              }
-              return response.text();
-            }),
-          ),
-      };
-    } else {
-      resolveConfig['http'] = false;
-    }
-
-    return { resolve: resolveConfig } as ParserOptions;
+    return (request) =>
+      reads.read(async () => {
+        const isFile = fileAllowed && isLocalFileRef(request.url);
+        if (!isFile && !(hasNetworkProtocol && canReadHttp(request))) {
+          return refuse(request, explainUnreadableRef(request.url, { ...refOpts, allowedProtocols }));
+        }
+        const refusal = reads.admit();
+        if (refusal) return refuse(request, refusal);
+        const content = await (isFile ? readLocalFile(request.url) : fetchDocument(request));
+        if (typeof content !== 'string' && !Buffer.isBuffer(content)) return refuse(request, content);
+        // A file is read as bytes; a fetched document as text, counted in the UTF-8 bytes it was sent as
+        const overLimit = reads.account(Buffer.byteLength(content));
+        return overLimit ? refuse(request, overLimit) : content;
+      });
   }
 
   /**
    * Does the document contain any EXTERNAL `$ref` (a ref that is not a local
-   * JSON-pointer beginning with `#`)? Only external refs require the full
-   * `$RefParser` (file/http resolvers, which pull Node builtins). A document
-   * with only internal refs can be dereferenced with the runtime-agnostic
-   * resolver below — so it works on V8 isolates (Cloudflare Workers) too.
+   * JSON-pointer beginning with `#`)? Only external refs require other
+   * documents to be read (from files or over http, which needs Node builtins).
+   * A document with only internal refs can be dereferenced with the
+   * runtime-agnostic resolver below — so it works on V8 isolates (Cloudflare
+   * Workers) too.
    */
   private static hasExternalRefs(root: unknown): boolean {
     return OpenAPIToolGenerator.referencesIn(root) === 'external';
@@ -2149,9 +2020,9 @@ export class OpenAPIToolGenerator {
 
   /**
    * Replace the local (`#/...`) `$ref`s of `root`, the copy `prepare` made,
-   * without `$RefParser` — dependency-free, runtime-agnostic. Each becomes the
-   * very object it leads to, so a schema that contains itself becomes an
-   * object that does (same contract as `$RefParser`). Nothing is copied.
+   * when it needs no other document — runtime-agnostic. Each becomes the very
+   * object it leads to, so a schema that contains itself becomes an object that
+   * does. Nothing is copied.
    *
    * All references are followed before any is replaced, so a pointer reads the
    * document as it was written, in whatever order they come. Both walks keep
@@ -2160,7 +2031,7 @@ export class OpenAPIToolGenerator {
    *
    * `exact` maps the `$ref` objects that were references to the document's
    * own URI to the reference tokens of their (checked) target: they are
-   * resolved by those tokens, exactly as `$RefParser` reads their fragment.
+   * resolved by those tokens.
    * `targets` does the same for those read by a name of a schema (`$anchor`,
    * `$id`: `schemaTargets`). Every other `$ref` is a pointer into the document
    * (`localReadings`), and `{}` when that leads nowhere. A pointer that finds
@@ -2168,7 +2039,7 @@ export class OpenAPIToolGenerator {
    * (`PointerTargets`), also in one that is in `moved` now.
    *
    * A `$ref` to a list, a boolean schema or any other value becomes that
-   * value, as `$RefParser` makes it.
+   * value.
    *
    * What stands beside a `$ref` is dropped, but with `keepsTexts` (OpenAPI 3.1
    * and later) a title, summary or description there takes the place of the
@@ -2193,7 +2064,7 @@ export class OpenAPIToolGenerator {
       });
     };
     // Every string `$ref` here is local: `prepare` made a self-reference so, and any other one
-    // would have sent the document to `$RefParser`
+    // would have sent the document to `MergedReferences`
     const from = rootPlace(root);
     const pointers = new PointerTargets(
       (node) => {
@@ -2288,9 +2159,8 @@ export class OpenAPIToolGenerator {
   }
 
   /**
-   * The copy of the document to dereference, made afresh for each attempt
-   * (`$RefParser` replaces references inside it as it goes, so a failed
-   * attempt can leave some resolved):
+   * The copy of the document to dereference, made afresh for each attempt (its
+   * references are replaced in place):
    *
    * - a `$ref` in an example that names an object of that example is taken out
    *   until all others are replaced (see `src/example-references.ts`);
@@ -2301,10 +2171,10 @@ export class OpenAPIToolGenerator {
    *   `ParseError` (rule `missing-target`) naming the reference, whichever
    *   dereferencer runs. Without a base URI nothing is rewritten. Inside a
    *   Schema Object with its own `$id`, only an
-   *   absolute reference names the document, and it is rewritten unless
-   *   `$RefParser` will read this document with `$id` scopes (another
-   *   document is needed and `refParserScopesIds`): it would resolve the
-   *   `#` form against the `$id`, so the reference is left as written;
+   *   absolute reference names the document, and it is rewritten unless this
+   *   document is read with `$id` scopes (another document is needed and
+   *   `scopesIds`): the `#` form would be resolved against the `$id`, so the
+   *   reference is left as written;
    * - with a retrieval URI too long to be used, a relative reference to
    *   another document fails the load (rule `base-too-long`): it is never
    *   resolved against the working directory instead;
@@ -2334,10 +2204,10 @@ export class OpenAPIToolGenerator {
     if (base !== undefined) {
       const references = findSelfReferences(copy, base).references;
       // A reference inside a schema with its own `$id` can be made local only if the dereferencer
-      // that runs reads `#` from the document root: the internal one always does, `$RefParser`
-      // unless it applies `$id` scopes to this document. It runs when another document is needed
+      // that runs reads `#` from the document root: the internal one always does, and that for
+      // several documents unless it applies `$id` scopes to this one
       let localScoped = true;
-      if (references.some((reference) => reference.scoped) && refParserScopesIds(copy)) {
+      if (references.some((reference) => reference.scoped) && scopesIds(copy)) {
         for (const reference of references) reference.node['$ref'] = `#${reference.fragment}`;
         localScoped = !OpenAPIToolGenerator.hasExternalRefs(copy);
         for (const reference of references) reference.node['$ref'] = reference.ref;
@@ -2347,32 +2217,25 @@ export class OpenAPIToolGenerator {
         if (reference.scoped && !localScoped) continue;
         const problem = pointerTargetProblem(copy, reference.tokens);
         if (problem !== undefined) {
-          throw dereferenceError(
-            new ExternalRefError(
-              { url: reference.resolved, reference: reference.ref, ...(base.href === undefined ? {} : { baseUrl: base.href }) },
-              { rule: 'missing-target', reason: `it names this document, but ${problem}` },
-              { documentHasBase: true, location: reference.location() },
-            ),
-          );
+          const { resolved: url, ref } = reference;
+          const target = { url, reference: ref, baseUrl: base.href, isInEntry: true, keys: () => reference.location() };
+          const reason = `it names this document, but ${problem}`;
+          const failure = new ExternalRefError(target, { rule: 'missing-target', reason }, true);
+          throw dereferenceError(failure);
         }
-        // What `$RefParser` reads from the fragment; the internal dereferencer uses the tokens
+        // For an API over several documents; the internal dereferencer uses the tokens
         reference.node['$ref'] = `#${reference.fragment}`;
         exact.set(reference.node, reference.tokens);
       }
       const relative = base.retrievalTooLong ? findRelativeReference(copy) : undefined;
       if (relative !== undefined) {
-        throw dereferenceError(
-          new ExternalRefError(
-            { url: relative.ref, reference: relative.ref },
-            {
-              rule: 'base-too-long',
-              reason:
-                'it is relative, and the URI the document was retrieved from is too long to be used as its base ' +
-                '(BASE_URI_TOO_LONG)',
-            },
-            { documentHasBase: true, location: relative.location },
-          ),
-        );
+        const { ref, location } = relative;
+        const target = { url: ref, reference: ref, isInEntry: true, keys: () => location };
+        const reason =
+          'it is relative, and the URI the document was retrieved from is too long to be used as its base ' +
+          '(BASE_URI_TOO_LONG)';
+        const failure = new ExternalRefError(target, { rule: 'base-too-long', reason }, true);
+        throw dereferenceError(failure);
       }
     }
     return { copy, external: OpenAPIToolGenerator.hasExternalRefs(copy), exact, targets, moved, named, examples };
@@ -2389,76 +2252,43 @@ export class OpenAPIToolGenerator {
   /** Dereferences the document into `dereferencedDocument`, throwing a `ParseError` on failure. */
   private async dereference(): Promise<void> {
     const prepared = this.prepare();
-    // Internal-only refs (self-references included, once rewritten) →
-    // dereference without `$RefParser` (no Node builtins, so this path runs on
-    // V8 isolates / Cloudflare Workers, and under `secureDefaults`). External
-    // refs → `$RefParser` (Node-only file/http resolvers).
+    // Internal-only refs (self-references included, once rewritten) need no
+    // Node builtins, so this path runs on V8 isolates / Cloudflare Workers, and
+    // under `secureDefaults`
     if (!prepared.external) {
       this.dereferencedDocument = this.dereferenceLocally(prepared);
       return;
     }
     const { copy, targets, examples } = prepared;
-    let refParser: typeof import('@apidevtools/json-schema-ref-parser') | undefined;
     const limits = this.options.refResolution;
-    // Without a protocol nothing else is read (`buildRefParserOptions`)
-    const work = new ReferenceLimits(limits.allowedProtocols?.length !== 0);
     const reads = orderedReads({
       maxDocuments: positiveOr(limits.maxDocuments, DEFAULT_MAX_REFERENCED_DOCUMENTS),
       maxTotalBytes: positiveOr(limits.maxTotalBytes, DEFAULT_MAX_REFERENCED_BYTES),
       timeoutMs: this.options.timeout,
     });
     try {
-      refParser = await import('@apidevtools/json-schema-ref-parser');
-      const refParserOptions: ParserOptions = {
-        ...this.buildRefParserOptions(reads),
-        parse: work.parsers(refParser.getJsonSchemaRefParserDefaultOptions().parse, (document) =>
-          examples.takeOut(document, true),
-        ),
-        dereference: {
-          // Called for every value it walks, only to be counted
-          excludedPathMatcher: (path: string, value?: unknown) => work.walked(path, value),
-          // Where each `$ref` is replaced, for a value that must be given back as written (see
-          // src/reference-sites.ts). Called for every replacement, a circular one included
-          onDereference: (ref, value, parent, key) => {
-            work.placed(value);
-            // Both are passed for every replacement; the type leaves them optional
-            /* c8 ignore next */
-            if (parent && key !== undefined) recordReferenceSite(parent, key, ref, value);
-            recordReferenceValue(value, ref);
-          },
-        },
-      };
-      const root = await this.refParserRoot();
-      const putBack = setAside(targets, refParserScopesIds(copy));
-      work.read(copy);
-      const parser = work.watch(new refParser.default());
-      // Without a base URI, as in earlier releases: relative refs resolve against the working directory
-      const document = (await (root === undefined
-        ? parser.dereference(copy, refParserOptions)
-        : parser.dereference(root, copy, refParserOptions))) as OpenAPIDocument;
-      work.release();
-      putBack(document);
+      const documents = new ReferencedDocuments(this.documentReader(reads), (document) => examples.takeOut(document, true));
+      await documents.load(copy, entryAddress(await this.entryRoot()));
+      const references = new MergedReferences(documents, namedReferences(copy, targets));
+      const document = documentOf(references.replaceIn(copy)) as OpenAPIDocument;
       examples.putBack(document);
-      work.replaced(document);
       // It has no place of its own for what was read from elsewhere, and a `$ref` it still holds stays in the tools
       recordWrittenDocument(document, { document, follow: referenceFollower(), keepsReferences: true });
       // Last: a document that failed a check is not taken as done by the next call
       this.dereferencedDocument = document;
     } catch (error: unknown) {
-      // `$RefParser` rejects at the first failure while other reads may still run, and goes on
-      // parsing what they deliver: start no more, and wait for those, so none outlives the rejection
+      // Other reads may still run: start no more, and wait for those, so none outlives the rejection
       await reads.settle();
-      // A retry prepares a new copy: this one may hold references resolved before the failure
-      throw dereferenceError(error, refParser);
+      throw dereferenceError(error);
     }
   }
 
   /**
-   * Where `$RefParser` resolves the document's relative references from: the
-   * retrieval base (see `src/base-uri.ts`), a `file:` one as the local path
-   * the file resolver reads; `undefined` without one.
+   * Where the document's relative references to others are resolved from: the
+   * retrieval base (see `src/base-uri.ts`), a `file:` one as a local path;
+   * `undefined` without one.
    */
-  private async refParserRoot(): Promise<string | undefined> {
+  private async entryRoot(): Promise<string | undefined> {
     const base = this.documentBase?.href;
     if (base === undefined || !base.startsWith('file:')) return base;
     const { fileURLToPath } = await import('url');

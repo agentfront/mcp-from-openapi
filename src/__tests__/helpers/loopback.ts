@@ -1,7 +1,7 @@
 /**
  * Shared loopback HTTP server for URL-loading, pinned-transport, and e2e wire
  * tests. A real 127.0.0.1 server (paired with `allowInternalIPs`) replaces
- * `global.fetch` / `$RefParser.dereference` mocks so tests exercise the actual
+ * `global.fetch` mocks so tests exercise the actual
  * SSRF guard, Node connection pinning, and — for e2e stories — the exact bytes
  * a built request puts on the wire. See CLAUDE.md "Testing Patterns".
  */

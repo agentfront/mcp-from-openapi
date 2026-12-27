@@ -319,8 +319,7 @@ function isIpLiteral(hostname: string): boolean {
 }
 
 /**
- * Synchronous host check used by the `$RefParser` `canRead` filter (which cannot
- * be async). Blocks known internal hostnames, explicit `blockedHosts`, and
+ * Synchronous host check, made before a `$ref` is fetched. Blocks known internal hostnames, explicit `blockedHosts`, and
  * literal internal IPs (incl. IPv4-mapped IPv6). DNS names that *resolve* to
  * internal addresses are caught later, asynchronously, in {@link safeFetch}.
  */

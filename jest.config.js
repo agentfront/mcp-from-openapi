@@ -29,9 +29,6 @@ module.exports = {
       },
     ],
   },
-  transformIgnorePatterns: [
-    'node_modules/(?!@apidevtools/json-schema-ref-parser)',
-  ],
   moduleFileExtensions: ['ts', 'js'],
   testMatch: ['**/__tests__/**/*.spec.ts', '**/*.spec.ts', '**/*.test.ts'],
   coverageDirectory: 'coverage',

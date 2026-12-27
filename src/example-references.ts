@@ -11,7 +11,7 @@
  * @module
  */
 import { setOwnProperty } from 'openapi-spec';
-import { refParserScopesIds } from './base-uri';
+import { scopesIds } from './base-uri';
 import { keysBelow, type Keys } from './reference-places';
 
 /** What can be the name of an object, and is hardly that of a file */
@@ -32,10 +32,10 @@ function rename(object: object, from: string, to: string): void {
  */
 type Place = Keys | 'object';
 
-/** Whether a file can be an example. In one of schemas `$RefParser` finds an `$id` itself, also when it is a number. */
+/** Whether a file can be an example: one with `$id` scopes is one of schemas, unless its `$id` is a number */
 function canBeExample(file: unknown): boolean {
   const { $id } = Object(file) as { $id?: unknown };
-  return NUMBER.test(String($id)) || !refParserScopesIds(file);
+  return NUMBER.test(String($id)) || !scopesIds(file);
 }
 
 function placeBelow(within: Place, key: string, value: unknown): Place {

@@ -610,7 +610,7 @@ describe('a $ref to a name of a schema (issue #133)', () => {
             ping: { $ref: '#/$defs/ping' },
           },
         },
-        // The parser copies a reference that another one with a `description` leads to
+        // What a reference with a `description` leads to is copied
         Copied: { $ref: '#top' },
         Top: { $anchor: 'top', type: 'boolean' },
       };

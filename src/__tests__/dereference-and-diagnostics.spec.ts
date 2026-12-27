@@ -573,11 +573,11 @@ describe('an unreadable reference is located whatever the document declares', ()
     ]);
   });
 
-  it.each<[unknown, string | undefined, string | undefined]>([
-    ['v1.json', 'https://api.example.test/specs/openapi.json', '/components/schemas/B'],
-    [5, undefined, '/components/schemas/B'],
-    ['v1.json', undefined, undefined],
-  ])('with an $id of %p and a documentUri of %p, at %p', async (id, documentUri, path) => {
+  it.each<[unknown, string | undefined]>([
+    ['v1.json', 'https://api.example.test/specs/openapi.json'],
+    [5, undefined],
+    ['v1.json', undefined],
+  ])('with an $id of %p and a documentUri of %p', async (id, documentUri) => {
     const generator = await OpenAPIToolGenerator.fromJSON(
       {
         openapi: '3.1.0',
@@ -589,7 +589,9 @@ describe('an unreadable reference is located whatever the document declares', ()
       { refResolution: { allowedHosts: ['nothing.example'] }, ...(documentUri && { documentUri }) },
     );
     const result = await generator.validate();
-    expect(result.errors?.map((error) => [error.code, error.path])).toEqual([['UNREADABLE_REFERENCE', path]]);
+    expect(result.errors?.map((error) => [error.code, error.path])).toEqual([
+      ['UNREADABLE_REFERENCE', '/components/schemas/B'],
+    ]);
   });
 });
 

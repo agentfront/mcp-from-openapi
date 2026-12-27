@@ -15,9 +15,6 @@ module.exports = {
   // code; the runner maps it onto the source entrypoint.
   moduleNameMapper: { '^mcp-from-openapi$': '<rootDir>/src/index.ts' },
   transform: base.transform,
-  // ref-parser is ESM-only and reached through src/generator.ts; the MCP SDK
-  // ships CJS (exports.require -> dist/cjs) and needs no allowlisting.
-  transformIgnorePatterns: base.transformIgnorePatterns,
   moduleFileExtensions: base.moduleFileExtensions,
   testTimeout: 30_000,
   maxWorkers: '50%',

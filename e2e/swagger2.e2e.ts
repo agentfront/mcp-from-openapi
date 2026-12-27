@@ -6,8 +6,8 @@
  * 1. CONFORMANCE. Every Swagger 2.0 document we have (the official examples including the multi-file tree, our
  *    supplementary ones, the vendored Netlify description, the Lending Library API in one file and in twelve) is
  *    converted twice, by the generator (`getDocument()` after generation) and by `upgradeSwagger2` on the document
- *    dereferenced by `@apidevtools/json-schema-ref-parser` itself. The two must be the same document, and each must
- *    validate against the OFFICIAL OpenAPI 3.0 JSON Schema (e2e/helpers/oas-validate.ts, offline), keep none of the
+ *    dereferenced by a small dereferencer of the tests (`helpers/dereference.ts`). The two must be the same document,
+ *    and each must validate against the OFFICIAL OpenAPI 3.0 JSON Schema (e2e/helpers/oas-validate.ts, offline), keep none of the
  *    2.0-only members, and not change its input. A recursive schema makes the converted document a cyclic graph, which a
  *    JSON Schema validator cannot walk: each back-edge is replaced by a `$ref` to the schema it returns to (a
  *    well-formed Reference Object) before validating, and nothing else is changed. `CONSTRUCTS` is the table of what each
@@ -51,6 +51,7 @@ import {
 import type { ArazzoDocument, BuiltHttpRequest, GenerateOptions, LoadOptions, McpOpenAPITool } from '../src';
 import { createLoopbackServer } from '../src/__tests__/helpers/loopback';
 import { executeWorkflow } from './helpers/arazzo-executor';
+import { dereferenceFile } from './helpers/dereference';
 import { fixturePath, loadFixture } from './helpers/fixtures';
 import { validateOasDocument } from './helpers/oas-validate';
 
@@ -236,15 +237,8 @@ function open(document: Swagger2Document, options: LoadOptions = {}): Promise<Op
     : OpenAPIToolGenerator.fromJSON(parseDocument(document.file), { ...OFFLINE, ...options });
 }
 
-/** The document `@apidevtools/json-schema-ref-parser` dereferences, with no network and the files of a tree only. */
-async function dereference(document: Swagger2Document): Promise<Doc> {
-  const { default: refParser } = await import('@apidevtools/json-schema-ref-parser');
-  return (document.tree
-    ? await refParser.dereference(fixturePath(document.file), { resolve: { http: false } })
-    : await refParser.dereference(parseDocument(document.file) as object, {
-        resolve: { external: false, http: false, file: false },
-      })) as Doc;
-}
+/** The document with each `$ref` replaced, by a dereferencer that is not the library's. */
+const dereference = (document: Swagger2Document): Doc => dereferenceFile(fixturePath(document.file)) as Doc;
 
 /** The codes of the conversion's own diagnostics, with where each was found. */
 const conversionDiagnostics = (diagnostics: Array<{ code: string; path?: string }>): string[] =>
@@ -435,7 +429,7 @@ describe('story: Swagger 2.0 conversion conforms to OpenAPI 3.0', () => {
       const generator = await open(document, { validate: false });
       await generator.generateTools();
       viaGenerator = { document: generator.getDocument() as Doc, diagnostics: generator.getDiagnostics() };
-      input = await dereference(document);
+      input = dereference(document);
       const snapshot = structuredClone(input);
       viaConverter = upgradeSwagger2(input) as unknown as typeof viaConverter;
       // The input was not touched (the converter is pure): it still is the document it was given
@@ -2512,7 +2506,7 @@ describe('story: the states of getDocument() and getSpecVersion()', () => {
       // `GET /pets`: the operations and their labels are those of the tools
       expect(result.findings.every(({ path }) => /^(GET|POST|PUT|PATCH|DELETE) \//.test(path))).toBe(true);
       expect(lintDocument(generator.getDocument() as object)).toEqual(result);
-      expect(lintDocument(await dereference(document))).toEqual(result);
+      expect(lintDocument(dereference(document))).toEqual(result);
     }
   });
 });
