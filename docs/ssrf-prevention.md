@@ -363,7 +363,7 @@ try {
 | `too-large` | The response or local file exceeds 10 MiB (`Response body exceeds 10485760 bytes`), or the referenced documents read hold more than `refResolution.maxTotalBytes` together (default 100 MiB) | Raise `maxTotalBytes` for the second |
 | `timeout` | No answer within `LoadOptions.timeout` (`no answer within 300 ms (LoadOptions.timeout)`), or reading every referenced document takes longer than ten times it | Raise `timeout` |
 | `response` | The server answered with a failure status (`the server answered 404 "Not Found"`). A redirect is not followed for a `$ref`, so a `302` is this too | Fix the reference or the server |
-| `fetch-failed` | The fetch failed for another reason (`connect ECONNREFUSED 127.0.0.1:8080`) | |
+| `fetch-failed` | The fetch failed for another reason: `the request failed (ECONNREFUSED)` with the code of the system or of TLS, without the address that the name led to | |
 | `file-error` | A local file cannot be read (`the file cannot be read (ENOENT)`), is not a regular file, or is named by a `file:` URL with a host | |
 | `missing-target` | A pointer leads nowhere: in the document itself (a reference by its own URI, see [above](#references-to-the-document-itself)), in a referenced document (`Missing $ref pointer "#/nothing". Token "nothing" does not exist.`), or a plain-name fragment | Fix the pointer |
 | `invalid-document` | A referenced document is not JSON or YAML | |

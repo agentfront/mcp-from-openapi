@@ -364,6 +364,7 @@ const SHARED_CONVERSION_BUDGET_FACTOR = 4;
 /**
  * Apply the `secureDefaults` load preset: redirects off, external `$ref`
  * resolution disabled. Explicitly-set options always win over the preset.
+ * An option that says what may be read and has another type is a `LoadError`.
  */
 function applySecureDefaults(given: LoadOptions | null): LoadOptions {
   // `null`, from a caller without types, is no options
@@ -520,10 +521,21 @@ const SSRF_REASON_RULES: ReadonlyMap<unknown, RefRule> = new Map<unknown, RefRul
   ['too-large', 'too-large'],
 ]);
 
+/**
+ * Why a request failed, from the error it threw: the code of the system or of TLS when it has one, as its message can
+ * name the address that a name leads to, or the names in a certificate. Node.js's own mistakes of use have a message.
+ */
+function requestProblem(error: unknown): string {
+  const { code, message } = Object(error) as { code?: unknown; message?: unknown };
+  return typeof code === 'string' && !/^ERR_(?!TLS_|SSL_)/.test(code)
+    ? `the request failed (${messageText(code, 64)})`
+    : messageText(String(message), REF_TEXT_MAX_LENGTH);
+}
+
 /** Why fetching a reference failed, from the error the fetch threw. */
 function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
   // By name and fields: Node's own errors can come from another realm, where `instanceof Error` is false
-  const { name, message } = Object(error) as { name?: unknown; message?: unknown };
+  const { name } = Object(error) as { name?: unknown };
   if (error instanceof SsrfError) {
     // Every reason the guard gives for an allowed URL has a rule; the others cannot happen here
     const rule = SSRF_REASON_RULES.get(error.context?.['reason']);
@@ -533,7 +545,7 @@ function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
   if (name === 'AbortError') {
     return { rule: 'timeout', reason: `no answer within ${timeoutMs} ms (LoadOptions.timeout)` };
   }
-  return { rule: 'fetch-failed', reason: messageText(String(message), REF_TEXT_MAX_LENGTH) };
+  return { rule: 'fetch-failed', reason: requestProblem(error) };
 }
 
 /** Escapes of characters in a file path that `decodeURI` keeps */
@@ -1577,6 +1589,10 @@ export class OpenAPIToolGenerator {
         timeoutMs: options.timeout ?? 30000,
         followRedirects: options.followRedirects ?? true,
         ssrf: normalizeSsrfOptions(options.refResolution),
+      }).catch((error: unknown) => {
+        if (error instanceof LoadError) throw error;
+        const context = { url: shownUrl(url), originalError: error };
+        throw new LoadError(`Failed to load OpenAPI spec from URL: ${requestProblem(error)}`, context);
       });
 
       if (!response.ok) {

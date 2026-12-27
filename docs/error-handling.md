@@ -45,7 +45,7 @@ A `LoadOptions.documentUri` that is not an absolute `http`, `https` or `file` UR
 
 The message and `context.url` show the URL without what can be secret, here and in an `SsrfError`: `***@` stands for a user name and a password, and `?...` for the query. A URL with a port and an `@` in its path (`http://localhost:4873/pkg@2/openapi.json`) is shown without its host, because the text before the `@` can be a password.
 
-`fromFile` reads regular files only: a folder, a pipe or a device is refused (`it is not a regular file`).
+A request that failed is told by its code (`Failed to load OpenAPI spec from URL: the request failed (ECONNREFUSED)`), not by the message of the system, which holds the address the name led to. That message is in `context.originalError`: show it to no one who chose the URL. `fromFile` reads regular files only: a folder, a pipe or a device is refused (`it is not a regular file`).
 
 **Context fields:** `url`, `filePath`, `status`, `originalError`, `documentUri`
 

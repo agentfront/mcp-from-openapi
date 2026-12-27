@@ -324,6 +324,46 @@ describe('a load option of another type', () => {
   });
 });
 
+describe('a request that fails', () => {
+  const inside = { refResolution: { allowInternalIPs: true } };
+  const documentWith = (reference: string) => ({
+    openapi: '3.0.3',
+    info: { title: 't', version: '1' },
+    paths: {},
+    components: { schemas: { A: { $ref: reference } } },
+  });
+
+  it('is told by the code of the system, without the address', async () => {
+    const url = 'http://127.0.0.1:1/api.json';
+    const said = 'the request failed (ECONNREFUSED)';
+    await expect(OpenAPIToolGenerator.fromURL(url, inside)).rejects.toMatchObject({
+      name: 'LoadError',
+      message: `Failed to load OpenAPI spec from URL: ${said}`,
+      context: { url, originalError: { code: 'ECONNREFUSED' } },
+    });
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith(url), inside);
+    await expect(generator.generateTools()).rejects.toMatchObject({
+      message: expect.stringMatching(/: the request failed \(ECONNREFUSED\)$/),
+      context: { rule: 'fetch-failed' },
+    });
+  });
+
+  it('is told by the message when the request cannot be made, and by the code when TLS fails', async () => {
+    const headers = { 'x-a': 'b\nc' };
+    await expect(OpenAPIToolGenerator.fromURL('http://127.0.0.1:1/', { ...inside, headers })).rejects.toThrow(
+      'Failed to load OpenAPI spec from URL: Invalid character in header content ["x-a"]',
+    );
+    const server = createLoopbackServer(() => (_request, response) => response.destroy());
+    const url = await server.listen();
+    try {
+      const secure = url.replace('http:', 'https:');
+      await expect(OpenAPIToolGenerator.fromURL(secure, inside)).rejects.toThrow(/\((EPROTO|ERR_SSL_\w+)\)$/);
+    } finally {
+      await server.close();
+    }
+  });
+});
+
 describe('user information in a reference is never quoted', () => {
   const secrets = ['SECRETU', 'SECRETP', 'SECRET U', 'SECRET%20U', 'token=abc'];
   const documentUri = 'https://base.example/dir/doc.yaml';
