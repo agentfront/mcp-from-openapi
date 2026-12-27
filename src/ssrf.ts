@@ -539,6 +539,36 @@ export function makePinnedLookup(pinned: ResolvedAddress[]) {
   };
 }
 
+/** The bytes of a response body. They are joined as they arrive: a piece of one byte takes hundreds to be kept as one */
+class ReceivedBytes {
+  private bytes = new Uint8Array(0);
+  private length = 0;
+
+  constructor(private readonly limit: number) {}
+
+  /** Add `piece`, unless the body is larger than the limit with it */
+  add(piece: Uint8Array): boolean {
+    const length = this.length + piece.length;
+    if (length > this.limit) return false;
+    if (length > this.bytes.length) {
+      const larger = new Uint8Array(Math.max(length, Math.min(2 * this.bytes.length, this.limit)));
+      larger.set(this.bytes.subarray(0, this.length));
+      this.bytes = larger;
+    }
+    this.bytes.set(piece, this.length);
+    this.length = length;
+    return true;
+  }
+
+  joined(): Uint8Array<ArrayBuffer> {
+    return this.bytes.subarray(0, this.length);
+  }
+}
+
+function bodyTooLarge(limit: number, url: string): SsrfError {
+  return new SsrfError(`Response body exceeds ${limit} bytes`, { url: shownUrl(url), reason: 'too-large' });
+}
+
 /** HTTP statuses that must not carry a response body (Fetch spec). */
 const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);
 
@@ -546,7 +576,7 @@ const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 103, 204, 205, 304])
 const SENDABLE_REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
 /** A fetch `Response` for a Node response; a final status outside 200-599 is an error, an unusable reason phrase is dropped */
-function toFetchResponse(response: import('node:http').IncomingMessage, chunks: Buffer[]): Response {
+function toFetchResponse(response: import('node:http').IncomingMessage, received: ReceivedBytes): Response {
   const status = response.statusCode as number;
   if (status < 200 || status > 599) {
     throw new Error(`The server answered with status ${status}, which is not an HTTP response status`);
@@ -557,7 +587,7 @@ function toFetchResponse(response: import('node:http').IncomingMessage, chunks: 
   for (const [name, value] of Object.entries(response.headers)) {
     for (const item of Array.isArray(value) ? value : [value as string]) responseHeaders.append(name, item);
   }
-  const body = NULL_BODY_STATUS.has(status) ? null : Buffer.concat(chunks);
+  const body = NULL_BODY_STATUS.has(status) ? null : received.joined();
   return new Response(body, { status, statusText, headers: responseHeaders });
 }
 
@@ -584,20 +614,15 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
         requestOptions['lookup'] = makePinnedLookup(pinned);
       }
       const request = lib.request(url, requestOptions as import('node:http').RequestOptions, (response) => {
-        const chunks: Buffer[] = [];
-        let received = 0;
-        response.on('data', (chunk: Buffer) => {
-          received += chunk.length;
-          if (received > limit) {
-            request.destroy();
-            reject(new SsrfError(`Response body exceeds ${limit} bytes`, { url: shownUrl(url), reason: 'too-large' }));
-            return;
-          }
-          chunks.push(chunk);
+        const received = new ReceivedBytes(limit);
+        response.on('data', (piece: Buffer) => {
+          if (received.add(piece)) return;
+          request.destroy();
+          reject(bodyTooLarge(limit, url));
         });
         response.on('end', () => {
           try {
-            resolve(toFetchResponse(response, chunks));
+            resolve(toFetchResponse(response, received));
           } catch (error) {
             reject(error);
           }

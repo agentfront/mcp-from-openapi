@@ -839,6 +839,23 @@ describe('ssrf: nodePinnedTransport (real server, connection pinning)', () => {
     ).rejects.toThrow(SsrfError);
   });
 
+  it('gives a body the server sends in many pieces, up to maxBytes', async () => {
+    const pieces = Array.from({ length: 300 }, (_, index) => `${index},`);
+    const body = pieces.join('');
+    serverHandler = (_req, res) => {
+      res.writeHead(200);
+      for (const piece of pieces) res.write(piece);
+      res.end();
+    };
+    const get = async (maxBytes: number) => {
+      const url = `http://127.0.0.1:${serverPort}/pieces`;
+      const response = await transport(url, { signal: freshSignal(), pinned: [], maxBytes });
+      return response.text();
+    };
+    expect(await get(body.length)).toBe(body);
+    await expect(get(body.length - 1)).rejects.toThrow(`Response body exceeds ${body.length - 1} bytes`);
+  });
+
   it('never reuses a pooled keep-alive socket that was connected to another address', async () => {
     serverHandler = (_req, res) => {
       res.writeHead(200);
