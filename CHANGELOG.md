@@ -1,3 +1,8 @@
+## [2.12.1] - 2026-12-27
+
+### Fixed
+- Retained descriptions beside `$ref` for OpenAPI 3.1+ compatibility. Improved handling of bundled OpenAPI documents, particularly with YAML merge keys and .NET examples.
+
 ## [2.12.0] - 2026-12-26
 
 ### Added
