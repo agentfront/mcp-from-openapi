@@ -45,6 +45,11 @@ export function rememberLost(converted: object, lost: SchemaRecord): void {
   if (Object.keys(lost).length > 0) lostKeywords.set(converted, lost);
 }
 
+/** Notes that `copy` lost the keywords that `converted` did */
+export function copyLost(converted: object, copy: object): void {
+  rememberLost(copy, lostKeywords.get(converted) ?? {});
+}
+
 /**
  * `converted` with the keywords it lost over a mistake (`rememberLost`). How a
  * request is made is decided by these: a body is not split into inputs because
@@ -196,6 +201,35 @@ export function unicodePattern(pattern: string): string | undefined {
   return compiles(rewritten, 'u') ? rewritten : undefined;
 }
 
+/** The names of a map of patterns, and each as a validator can compile it (`unicodePattern`) */
+interface Patterns {
+  readonly names: readonly string[];
+  readonly patterns: ReadonlyArray<string | undefined>;
+}
+
+/**
+ * The patterns of the maps that were read, by the map. A schema is read again
+ * for every tool that has it, and to compile a pattern takes longer than all
+ * else that is done with a name.
+ */
+const patternsOfMaps = new WeakMap<object, Patterns>();
+
+function patternsOf(map: SchemaRecord): Patterns {
+  const names = Object.keys(map);
+  const known = patternsOfMaps.get(map);
+  // The one who owns the map can have changed it since
+  if (known?.names.length === names.length && names.every((name, index) => name === known.names[index])) return known;
+  const read = { names, patterns: names.map((name) => unicodePattern(name)) };
+  patternsOfMaps.set(map, read);
+  return read;
+}
+
+/** Whether a validator can compile every name of `map` as it is */
+const hasPatterns = (map: SchemaRecord): boolean => {
+  const { names, patterns } = patternsOf(map);
+  return names.every((name, index) => name === patterns[index]);
+};
+
 /** What the sticky `expression` finds in `text` at the place `at` */
 function matchAt(expression: RegExp, text: string, at: number): string | undefined {
   expression.lastIndex = at;
@@ -282,13 +316,14 @@ function mendPattern(reading: KeywordReading, keyword: string, value: unknown): 
 function mendPatternProperties(reading: KeywordReading, keyword: string, value: unknown): void {
   if (!isSpecObject(value)) return leaveOut(reading, keyword, mustBe(keyword, describeValue(value)));
   const kept: SchemaRecord = {};
-  for (const [name, schema] of Object.entries(value)) {
-    const pattern = unicodePattern(name);
+  const { names, patterns } = patternsOf(value);
+  for (const [index, name] of names.entries()) {
+    const pattern = patterns[index];
     // Two names can say the same pattern: `a\-b` and `a-b`
     const taken = pattern !== name && (Object.hasOwn(value, String(pattern)) || Object.hasOwn(kept, String(pattern)));
     if (pattern === undefined || taken)
       leaveOut(reading, keyword, mustBe(keyword, describeValue(name)), [keyword, name]);
-    else setOwnProperty(kept, pattern, schema);
+    else setOwnProperty(kept, pattern, value[name]);
   }
   reading.schema[keyword] = kept;
 }
@@ -411,7 +446,7 @@ const RULES: ReadonlyMap<string, Rule> = new Map([
     {
       expected:
         'a map of regular expressions a validator can compile (JSON Schema reads them with the `u` flag) to schemas',
-      holds: (value) => isSpecObject(value) && Object.keys(value).every((name) => compiles(name, 'u')),
+      holds: (value) => isSpecObject(value) && hasPatterns(value),
       mend: mendPatternProperties,
     },
     'patternProperties',
@@ -428,6 +463,9 @@ const RULES: ReadonlyMap<string, Rule> = new Map([
     'items',
   ),
 ]);
+
+/** Whether `readKeywords` knows what the value of `keyword` must be */
+export const hasRule = (keyword: string): boolean => RULES.has(keyword);
 
 /**
  * What is wrong with the values of `schema`'s own keywords, and the schema

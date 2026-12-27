@@ -1,0 +1,10 @@
+openapi: 3.0.3
+info: { title: Shop, version: 1.0.0 }
+servers: [{ url: https://shop.example.com }]
+paths:
+  /orders:
+    $ref: paths/orders.yaml
+  /orders/{orderId}:
+    $ref: paths/order.yaml
+  /orders/{orderId}/receipt:
+    $ref: paths/receipt.yaml

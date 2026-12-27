@@ -1,0 +1,10 @@
+get:
+  operationId: getReceipt
+  parameters: { $ref: order.yaml#/get/parameters }
+  responses:
+    '200':
+      description: The receipt
+      content:
+        application/json:
+          schema: { type: object, properties: { order: { $ref: ../schemas/order.yaml } } }
+    '404': { $ref: order.yaml#/get/responses/404 }

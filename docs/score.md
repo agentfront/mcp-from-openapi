@@ -56,7 +56,7 @@ What the document says but a tool does not show counts as missing. By default th
 
 - the `description` of an operation that has a `summary` (`descriptionStrategy: 'combined'` shows both);
 - an `example` of a parameter or of a media type (`includeExamples: true` shows it), but not one in a schema;
-- a `description` next to a `$ref` (the `$ref` in an `allOf` keeps it);
+- a `description` next to a `$ref` in OpenAPI 3.0 and Swagger 2.0 (the `$ref` in an `allOf` keeps it);
 - everything in a schema below `maxSchemaDepth`;
 - every media type of a response but one: `application/json`, if it has that.
 

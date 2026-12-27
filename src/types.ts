@@ -28,8 +28,8 @@ import type {
 } from 'openapi-spec';
 import { SPEC_DIAGNOSTIC_CODES, isSpecObject, setOwnProperty } from 'openapi-spec';
 import { SchemaError } from './errors';
-import { readKeywords, rememberLost } from './schema-keywords';
-import { isExtensionKey, referenceAt } from './reference-sites';
+import { copyLost, readKeywords, rememberLost } from './schema-keywords';
+import { isExtensionKey, referenceAt, textsOf, undescribed, type Texts } from './reference-sites';
 
 /**
  * An OpenAPI version string of a supported `major.minor`: any `3.0.x`,
@@ -256,8 +256,9 @@ export function keepAccepting(schema: Record<string, unknown>, isLoosened: (valu
 export function toJsonSchema(schema: object | boolean, options: SchemaConversionOptions = {}): JsonSchema {
   const { sharedBudget } = options;
   const remembered = sharedBudget && sharedMemory.get(sharedBudget);
+  const root = undescribed(schema);
   const state: ConversionState = {
-    root: schema,
+    root,
     maxDepth: normalizeConversionLimit(options.maxDepth, 0),
     maxNodes: normalizeConversionLimit(options.maxNodes, 1),
     nodes: 0,
@@ -272,16 +273,16 @@ export function toJsonSchema(schema: object | boolean, options: SchemaConversion
     readings: remembered?.readings ?? new WeakMap(),
   };
   const limits = `${state.maxDepth} ${state.maxNodes}`;
-  if (remembered?.tooLarge.get(schema as object)?.has(limits)) throw conversionOverBudget(state.maxNodes);
+  if (remembered?.tooLarge.get(root as object)?.has(limits)) throw conversionOverBudget(state.maxNodes);
   try {
     // Any object converts (a Schema or Reference Object of any version, or a
     // schema-shaped object the caller built); a boolean becomes its object form
-    return convertSchema(schema as SchemaObject | ReferenceObject, 0, state);
+    return withTexts(convertSchema(root as SchemaObject | ReferenceObject, 0, state), textsOf(schema), state);
   } catch (error: unknown) {
-    if (remembered && isSpecObject(schema) && state.nodes > state.maxNodes) {
-      const known = remembered.tooLarge.get(schema);
+    if (remembered && isSpecObject(root) && state.nodes > state.maxNodes) {
+      const known = remembered.tooLarge.get(root);
       if (known) known.add(limits);
-      else remembered.tooLarge.set(schema, new Set([limits]));
+      else remembered.tooLarge.set(root, new Set([limits]));
     }
     throw error;
   }
@@ -440,9 +441,19 @@ const PENDING: unique symbol = Symbol('pending');
  *   would overflow the call stack after about a thousand levels (issue #50).
  *   Children are converted depth-first in a fixed order, so the visits and
  *   the cache evolve as a recursive walk's would.
+ * - Texts: a schema with texts from beside the `$ref` to it converts as the
+ *   schema itself does, and its result gets them. All that is known of the
+ *   schema holds for it, and only the texts can differ.
  */
 function convertSchema(schema: SchemaObject | ReferenceObject, depth: number, state: ConversionState): JsonSchema {
   const frames: ConversionFrame[] = [];
+  /** Stores the `result` of the child at `at` of `slots` */
+  const store = (slots: unknown[], at: number, result: JsonSchema): void => {
+    const texts = textsOf(slots[at + 2]);
+    if (texts !== undefined) charge(state, Object.keys(result).length);
+    // A child's key can be a document's `__proto__`: defined, never assigned
+    setOwnProperty(slots[at] as object, slots[at + 1] as string, withTexts(result, texts, state));
+  };
   const root = visitSchema(schema, depth, state, frames);
   if (root !== PENDING) return root;
   for (;;) {
@@ -451,23 +462,35 @@ function convertSchema(schema: SchemaObject | ReferenceObject, depth: number, st
     if (frame.next < slots.length) {
       const at = frame.next;
       frame.next = at + 4;
-      const value = visitSchema(
-        slots[at + 2] as SchemaObject | ReferenceObject,
-        slots[at + 3] as number,
-        state,
-        frames,
-      );
-      // A child's key can be a document's `__proto__`: defined, never assigned
-      if (value !== PENDING) setOwnProperty(slots[at] as object, slots[at + 1] as string, value);
+      const child = undescribed(slots[at + 2]) as SchemaObject | ReferenceObject;
+      const value = visitSchema(child, slots[at + 3] as number, state, frames);
+      if (value !== PENDING) store(slots, at, value);
       continue;
     }
     frames.pop();
     const result = finishSchema(frame, state);
     const parent = frames[frames.length - 1];
     if (!parent) return result;
-    const at = parent.next - 4;
-    setOwnProperty(parent.slots[at] as object, parent.slots[at + 1] as string, result);
+    store(parent.slots, parent.next - 4, result);
   }
+}
+
+const conversions = new WeakMap<object, object>();
+
+/** The conversion of the schema that `converted` is one of, whatever texts stood beside the `$ref` to it */
+export function conversionOf(converted: object): object {
+  return conversions.get(converted) ?? converted;
+}
+
+/** `result`, the conversion of a schema, with the `texts` that stood beside the `$ref` to it */
+function withTexts(result: JsonSchema, texts: Texts | undefined, state: ConversionState): JsonSchema {
+  if (texts === undefined) return result;
+  const described: JsonSchema = { ...texts, ...result, ...texts };
+  conversions.set(described, result);
+  copyLost(result, described);
+  if (state.loosened.has(result)) state.loosened.add(described);
+  if (state.mistaken?.has(result)) state.mistaken.add(described);
+  return described;
 }
 
 /**
@@ -641,7 +664,8 @@ function isReusable(node: object, state: ConversionState): boolean {
 function forEachChildSchema(node: object, visit: (child: object, weight: 0 | 1) => void): void {
   const record = node as Record<string, unknown>;
   const edge = (child: unknown, weight: 0 | 1): void => {
-    if (child !== null && typeof child === 'object' && !isReferenceObject(child)) visit(child, weight);
+    const schema = undescribed(child);
+    if (schema !== null && typeof schema === 'object' && !isReferenceObject(schema)) visit(schema, weight);
   };
   const properties = record['properties'];
   if (properties && typeof properties === 'object') {

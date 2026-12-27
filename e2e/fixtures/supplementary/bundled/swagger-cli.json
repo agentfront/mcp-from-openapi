@@ -1,0 +1,120 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Shop",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://shop.example.com"
+    }
+  ],
+  "paths": {
+    "/orders": {
+      "get": {
+        "operationId": "listOrders",
+        "responses": {
+          "200": {
+            "description": "The orders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/paths/~1orders~1%7BorderId%7D/get/responses/200/content/application~1json/schema"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orders/{orderId}": {
+      "get": {
+        "operationId": "getOrder",
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "currency",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 3
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "total": {
+                      "$ref": "#/paths/~1orders~1%7BorderId%7D/get/responses/200/content/application~1json/schema/properties/paid"
+                    },
+                    "paid": {
+                      "type": "object",
+                      "properties": {
+                        "units": {
+                          "type": "integer"
+                        },
+                        "cents": {
+                          "type": "integer",
+                          "maximum": 99
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such order"
+          }
+        }
+      }
+    },
+    "/orders/{orderId}/receipt": {
+      "get": {
+        "operationId": "getReceipt",
+        "parameters": {
+          "$ref": "#/paths/~1orders~1%7BorderId%7D/get/parameters"
+        },
+        "responses": {
+          "200": {
+            "description": "The receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "order": {
+                      "$ref": "#/paths/~1orders~1%7BorderId%7D/get/responses/200/content/application~1json/schema"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/paths/~1orders~1%7BorderId%7D/get/responses/404"
+          }
+        }
+      }
+    }
+  }
+}

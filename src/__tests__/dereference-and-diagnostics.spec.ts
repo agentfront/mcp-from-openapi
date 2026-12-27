@@ -49,6 +49,335 @@ describe('the internal dereferencer resolves one target once, however its pointe
   });
 });
 
+describe('the internal dereferencer puts the target itself in place of a $ref', () => {
+  /** The parts of `x-parts`, dereferenced, and the tools */
+  const dereferenced = async (parts: Record<string, unknown>, version = '3.0.3') => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      { openapi: version, info: { title: 't', version: '1' }, paths: { '/a': { get: { responses: ok } } }, 'x-parts': parts, 'x-empty': null },
+      { validate: false },
+    );
+    expect(await generator.generateTools()).toHaveLength(1);
+    return (generator.getDocument() as unknown as Record<string, any>)['x-parts'];
+  };
+
+  it('so a part of a target, and the end of a chain of references, is one object wherever it is named', async () => {
+    const parts = await dereferenced({
+      first: { $ref: '#/x-parts/second' },
+      second: { $ref: '#/x-parts/whole' },
+      whole: { part: { inner: { itself: { $ref: '#/x-parts/whole/part' } } } },
+      part: { $ref: '#/x-parts/whole/part' },
+      inner: { $ref: '#/x-parts/whole/part/inner' },
+    });
+    expect(parts.first).toBe(parts.whole);
+    expect(parts.second).toBe(parts.whole);
+    expect(parts.part).toBe(parts.whole.part);
+    expect(parts.inner).toBe(parts.whole.part.inner);
+    expect(parts.inner.itself).toBe(parts.part);
+  });
+
+  it('reads each pointer in the document as written, whichever reference comes first', async () => {
+    const written: Array<[string, unknown]> = [
+      // Beside a `$ref`: dropped from its place, but a pointer can lead there
+      ['beside', { $ref: '#/x-parts/target', kept: { also: { $ref: '#/x-parts/target' } } }],
+      ['target', { value: 1 }],
+      ['toKept', { $ref: '#/x-parts/beside/kept' }],
+      // Through another `$ref`: nothing is there as written
+      ['through', { $ref: '#/x-parts/beside/value' }],
+    ];
+    for (const entries of [written, [...written].reverse()]) {
+      const parts = await dereferenced(Object.fromEntries(entries));
+      expect(parts.beside).toBe(parts.target);
+      expect(parts.toKept).toEqual({ also: { value: 1 } });
+      expect(parts.toKept.also).toBe(parts.target);
+      expect(parts.through).toEqual({});
+    }
+  });
+
+  it('gives an empty object where a reference leads nowhere, never one all objects share', async () => {
+    const parts = await dereferenced({
+      a: { $ref: '#/x-parts/b' },
+      b: { $ref: '#/x-parts/c' },
+      c: { $ref: '#/x-parts/a' },
+      itself: { $ref: '#/x-parts/itself' },
+      intoTheCircle: { $ref: '#/x-parts/a' },
+      missing: { $ref: '#/x-parts/nothing/here' },
+      missingInAnother: { $ref: '#/x-parts/missing/here' },
+      inTheCircle: { $ref: '#/x-parts/a/here' },
+      empty: { $ref: '#/x-empty' },
+      prototype: { $ref: '#/__proto__' },
+      constructed: { $ref: '#/x-parts/constructor/prototype' },
+    });
+    for (const value of Object.values(parts)) expect(value).toEqual({});
+    expect(parts.prototype).not.toBe(Object.prototype);
+    expect(parts.constructed).not.toBe(Object.prototype);
+  });
+
+  it('puts a list or a value in place of a reference to one', async () => {
+    const parts = await dereferenced({
+      list: [{ $ref: '#/x-parts/entry' }, 2],
+      entry: { value: 1 },
+      a: { $ref: '#/x-parts/list' },
+      b: { $ref: '#/x-parts/a' },
+      second: { $ref: '#/x-parts/list/1' },
+      text: { $ref: '#/info/title' },
+    });
+    expect(parts.list).toEqual([{ value: 1 }, 2]);
+    expect(parts.a).toBe(parts.list);
+    expect(parts.b).toBe(parts.list);
+    expect(parts).toMatchObject({ second: 2, text: 't' });
+  });
+
+  it('reads a document whose root is a reference to a text as an empty one', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      { $ref: '#/info/title', openapi: '3.0.3', info: { title: 't', version: '1' }, paths: { '/a': { get: { responses: ok } } } },
+      { validate: false },
+    );
+    expect(await generator.generateTools()).toEqual([]);
+    const { valid, errors } = await generator.validate();
+    expect([valid, errors?.[0].code]).toEqual([false, 'MISSING_OPENAPI_VERSION']);
+  });
+
+  it('describes a schema that contains itself once, in place as in a component', async () => {
+    const node = (ref: string) => ({ type: 'object', properties: { value: { type: 'string' }, next: { $ref: ref } } });
+    const outputOf = async (schema: unknown, schemas: Record<string, unknown> = {}) => {
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        openapi: '3.0.3',
+        info: { title: 't', version: '1' },
+        paths: { '/a': { get: { responses: { 200: { description: 'ok', content: { 'application/json': { schema } } } } } } },
+        components: { schemas },
+      });
+      return (await generator.generateTools())[0].outputSchema;
+    };
+    const inPlace = await outputOf(node('#/paths/~1a/get/responses/200/content/application~1json/schema'));
+    expect(inPlace).toMatchObject({ properties: { value: { type: 'string' }, next: {} } });
+    expect(inPlace?.properties).toHaveProperty('next', {});
+    const component = { Node: node('#/components/schemas/Node') };
+    expect(await outputOf({ $ref: '#/components/schemas/Node' }, component)).toEqual(inPlace);
+  });
+
+  describe('with the texts beside it, in OpenAPI 3.1 and later', () => {
+    /** The document with these `components`, dereferenced, and its only tool */
+    const withComponents = async (components: Record<string, unknown>, more: Record<string, unknown> = {}, version = '3.1.0') => {
+      const generator = await OpenAPIToolGenerator.fromJSON(
+        { openapi: version, info: { title: 't', version: '1' }, paths: { '/a': { get: { responses: ok } } }, components, ...more },
+        { validate: false },
+      );
+      const [tool, ...others] = await generator.generateTools();
+      expect(others).toEqual([]);
+      return { tool, document: generator.getDocument() as unknown as Record<string, any> };
+    };
+
+    it('in an object of its own, which holds the same objects as the target', async () => {
+      const at = (name: string) => `#/components/schemas/${name}`;
+      const written = {
+        target: { description: 'The target', inner: { of: 'it' }, again: { $ref: at('second') } },
+        first: { $ref: at('target'), description: 'The first' },
+        second: { $ref: at('first'), title: 'The second' },
+        plain: { $ref: at('first') },
+        list: { $ref: at('two'), description: 'A list has no texts' },
+        two: [1, 2],
+        nowhere: { $ref: at('missing'), summary: 'What is missing' },
+      };
+      for (const entries of [Object.entries(written), Object.entries(written).reverse()]) {
+        const parts = (await withComponents({ schemas: Object.fromEntries(entries) })).document['components'].schemas;
+        expect(parts.target).toEqual({ ...written.target, again: parts.second });
+        expect(parts.first).toEqual({ ...parts.target, description: 'The first' });
+        expect(parts.second).toEqual({ ...parts.first, title: 'The second' });
+        expect(parts.plain).toBe(parts.first);
+        for (const part of [parts.first, parts.second]) expect(part.inner).toBe(parts.target.inner);
+        // A circle still leads back to itself
+        expect(parts.second.again).toBe(parts.second);
+        expect(parts.list).toBe(parts.two);
+        expect(parts.nowhere).toEqual({ summary: 'What is missing' });
+      }
+      const { document } = await withComponents({ schemas: written }, {}, '3.0.3');
+      expect(document['components'].schemas.second).toMatchObject({ description: 'The target' });
+    });
+
+    it('and nothing else that stands there', async () => {
+      const limit = { name: 'limit', in: 'query' };
+      const parameters = { limit, here: { $ref: '#/components/parameters/limit', description: 'Here', required: true } };
+      const { document } = await withComponents({ parameters });
+      expect(document['components'].parameters.here).toEqual({ ...limit, description: 'Here' });
+    });
+
+    it('not where one is no text but one more name, or data', async () => {
+      const text = { type: 'string' };
+      const shared = {
+        properties: { id: text },
+        responses: { 200: { description: 'ok', content: { 'application/json': { schema: text } } } },
+        content: { 'application/json': { schema: text } },
+        list: [{ login: [] }],
+        value: { name: 'Tom' },
+      };
+      const from = (name: keyof typeof shared) => ({ $ref: `#/components/x-shared/${name}`, description: 'Here' });
+      const { document } = await withComponents(
+        {
+          'x-shared': shared,
+          schemas: { A: { properties: from('properties'), default: from('value'), example: from('value') } },
+          examples: { E: { value: from('value') } },
+          callbacks: { C: from('content') },
+          securitySchemes: { S: { type: 'oauth2', flows: { implicit: { scopes: from('value') } } } },
+          'x-note': from('value'),
+        },
+        { paths: { '/a': { get: { responses: from('responses'), security: from('list') } }, '/b': { parameters: from('list') } } },
+      );
+      const { 'x-shared': read, schemas, examples, callbacks, securitySchemes, 'x-note': note } = document['components'];
+      expect(read).toEqual(shared);
+      expect(schemas.A).toEqual({ properties: read.properties, default: read.value, example: read.value });
+      expect([examples.E.value, callbacks.C, note]).toEqual([read.value, read.content, read.value]);
+      expect(securitySchemes.S.flows.implicit.scopes).toEqual(read.value);
+      expect(document['paths']['/a'].get).toEqual({ responses: read.responses, security: read.list });
+    });
+
+    it('in an extension too, when a reference leads there from where OpenAPI reads', async () => {
+      const { tool, document } = await withComponents(
+        {},
+        {
+          paths: {
+            '/a': { get: { responses: { 200: { description: 'ok', content: { 'application/json': { schema: { $ref: '#/x-ext/Order' } } } } } } },
+          },
+          'x-ext': {
+            Order: { type: 'object', properties: { total: { $ref: '#/x-ext/Amount', description: 'With tax' } } },
+            Amount: { $ref: '#/x-ext/Money', title: 'Amount' },
+            Money: { type: 'number', description: 'In euros' },
+            Unused: { $ref: '#/x-ext/Money', description: 'Nobody reads this one' },
+          },
+        },
+      );
+      expect(tool.outputSchema?.properties).toEqual({ total: { type: 'number', title: 'Amount', description: 'With tax' } });
+      expect(document['x-ext'].Unused).toEqual({ type: 'number', description: 'In euros' });
+    });
+
+    it('whatever another reference takes the schema for', async () => {
+      const at = (name: string) => `#/components/schemas/${name}`;
+      const described = (description: string) => ({ $ref: at('Text'), description });
+      const right = {
+        Address: { type: 'object', properties: { value: described('The value'), content: described('The content') } },
+        Alias: described('The alias'),
+        Text: { type: 'string', description: 'A text' },
+      };
+      // Each is a mistake: `properties`, `content` and `examples` are maps by names
+      const wrong = {
+        Person: { properties: { $ref: at('Address') } },
+        Order: { properties: { $ref: at('Alias') } },
+        Other: { example: { $ref: at('Address') }, patternProperties: { $ref: at('Address') } },
+      };
+      for (const schemas of [
+        { ...right, ...wrong },
+        { ...wrong, ...right },
+      ]) {
+        const read = (await withComponents({ schemas })).document['components'].schemas;
+        const text = (description: string) => ({ type: 'string', description });
+        expect(read.Address.properties).toEqual({ value: text('The value'), content: text('The content') });
+        expect(read.Alias).toEqual(text('The alias'));
+        expect(read.Person.properties).toBe(read.Address);
+      }
+    });
+
+    it('also for a reference to the own URI of the document', async () => {
+      const generator = await OpenAPIToolGenerator.fromJSON(
+        {
+          openapi: '3.2.0',
+          $self: 'https://shop.example/openapi.json',
+          info: { title: 't', version: '1' },
+          paths: { '/a': { get: { responses: ok } } },
+          components: { schemas: { A: { $ref: 'openapi.json#/components/schemas/B', title: 'A' }, B: { title: 'B', minimum: 1 } } },
+        },
+        { validate: false },
+      );
+      expect(await generator.generateTools()).toHaveLength(1);
+      expect(generator.getDocument().components?.schemas).toEqual({ A: { title: 'A', minimum: 1 }, B: { title: 'B', minimum: 1 } });
+    });
+
+    it('up to a limit for what that copies', async () => {
+      const wide = Object.fromEntries(Array.from({ length: 1_000 }, (_, index) => [`x-${index}`, index]));
+      const many = Array.from({ length: 1_001 }, () => ({ $ref: '#/components/schemas/Wide', description: 'Here' }));
+      const load = (references: object[]) =>
+        OpenAPIToolGenerator.fromJSON({
+          openapi: '3.1.0',
+          info: { title: 't', version: '1' },
+          paths: { '/a': { get: { responses: ok } } },
+          components: { schemas: { Wide: wide, References: { allOf: references } } },
+        });
+      expect(await (await load(many.slice(1))).generateTools()).toHaveLength(1);
+
+      const reason = 'Its references are too complex: the titles and descriptions beside them copy more than 1000000 values';
+      await expect((await load(many)).generateTools()).rejects.toMatchObject({
+        name: 'ParseError',
+        message: `Failed to dereference OpenAPI document: ${reason}`,
+        context: { rule: 'too-complex' },
+      });
+      // Only the texts make it a limit: a plain reference copies nothing
+      expect(await (await load(many.map(({ $ref }) => ({ $ref })))).generateTools()).toHaveLength(1);
+    });
+  });
+});
+
+describe('a tool has the extension of a schema as it is written', () => {
+  const at = (name: string) => `#/components/schemas/${name}`;
+  /** What the only tool of an API returns, the schema `name` of `schemas` */
+  const outputOf = async (name: string, schemas: Record<string, unknown>) => {
+    const content = { 'application/json': { schema: { $ref: at(name) } } };
+    const generator = await OpenAPIToolGenerator.fromJSON(
+      {
+        openapi: '3.1.0',
+        info: { title: 't', version: '1' },
+        paths: { '/a': { get: { responses: { 200: { description: 'ok', content } } } } },
+        components: { schemas },
+      },
+      { validate: false },
+    );
+    const [tool] = await generator.generateTools();
+    const { description: _, 'x-status-code': _code, 'x-content-type': _type, ...schema } = tool.outputSchema as any;
+    return schema;
+  };
+  const text = { type: 'string' };
+
+  it('though a reference uses it as a schema too', async () => {
+    const item = { type: 'object', properties: { b: { $ref: at('B') } } };
+    const order = { type: 'object', 'x-item': item, properties: { first: { $ref: at('Order/x-item') } } };
+    const read = { type: 'object', properties: { b: text } };
+    for (const schemas of [
+      { Order: order, B: text },
+      { B: text, First: { $ref: at('Order/x-item') }, Order: order },
+    ]) {
+      expect(await outputOf('Order', schemas)).toEqual({ ...order, properties: { first: read } });
+    }
+  });
+
+  it('though a reference uses the schema as a map by names', async () => {
+    const address = { type: 'object', 'x-kind': { $ref: at('B') }, properties: { street: { $ref: at('B') } } };
+    const wrong = { Person: { properties: { $ref: at('Address') } } };
+    for (const schemas of [
+      { B: text, Address: address, ...wrong },
+      { B: text, ...wrong, Address: address },
+    ]) {
+      expect(await outputOf('Address', schemas)).toEqual({ ...address, properties: { street: text } });
+    }
+  });
+
+  it('though the schema stands in an extension too, of a Swagger 2.0 document', async () => {
+    const page = { type: 'object', 'x-nullable': true, 'x-item': { $ref: '#/definitions/Item' } };
+    const returning = (schema: object) => ({ get: { responses: { 200: { description: 'ok', schema } } } });
+    const right = { '/a': returning({ $ref: '#/x-schemas/Page' }) };
+    const wrong = { '/b': returning({ properties: { $ref: '#/x-schemas/Page' } }) };
+    for (const paths of [
+      { ...right, ...wrong },
+      { ...wrong, ...right },
+    ]) {
+      const generator = await OpenAPIToolGenerator.fromJSON(
+        {
+          ...{ swagger: '2.0', info: { title: 't', version: '1' }, host: 'a.example', produces: ['application/json'] },
+          ...{ paths, definitions: { Item: text }, 'x-schemas': { Page: page } },
+        },
+        { validate: false },
+      );
+      expect((await generator.generateTools())[0].outputSchema).toMatchObject({ 'x-item': page['x-item'] });
+    }
+  });
+});
+
 describe('a retrieval URI longer than the limit', () => {
   function deepDocument(depth: number, width: number): Record<string, unknown> {
     const root: Record<string, unknown> = {};

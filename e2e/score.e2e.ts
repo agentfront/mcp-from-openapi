@@ -199,6 +199,12 @@ const lines = { type: 'array', description: 'The lines.', items: { type: 'object
 const answer = { description: 'The order', content: { 'application/json': { schema: { type: 'object', properties: { id: { type: 'string' } } } } } };
 const refusal = { description: 'Refused', content: { 'application/json': { schema: { type: 'object', properties: { message: { type: 'string' } } } } } };
 
+/** A property that is a `$ref` with a description next to it, to a schema without one */
+const DESCRIBED_REFERENCE = does(
+  drop(SKU),
+  set(BODY, { properties: { sku: { $ref: '#/components/schemas/Sku', description: 'What to order.' } } }),
+);
+
 /** What spoils the good document, and each fix, under the words of the hint it follows */
 type Case = [spoil: Change, fixes: Record<string, Change | Change[]>];
 
@@ -425,14 +431,16 @@ const HINTS: Record<keyof typeof CHECKS, Case[]> = {
       does(drop(`${POST}.requestBody.content['application/json']`), set(`${POST}.requestBody`, { content: { 'image/png': {} } })),
       { 'a body that is a list, a text or a file, in its requestBody': does(set(`${POST}.requestBody`, { description: 'A photo of what to order.' })) },
     ],
-    // The description next to the $ref does not count in any version, that of the schema does
-    ...['3.0.3', '3.1.0', '3.2.0'].map((openapi): Case => [
-      does(set('$', { openapi }), drop(SKU), set(BODY, { properties: { sku: { $ref: '#/components/schemas/Sku', description: 'What to order.' } } })),
+    [
+      DESCRIBED_REFERENCE,
       {
         'each property of the body': does(set('$.components.schemas.Sku', { description: 'What to order.' })),
-        'A description next to a $ref is not read: put the $ref in an allOf': does(drop(`${SKU}['$ref']`), set(SKU, { allOf: [{ $ref: '#/components/schemas/Sku' }] })),
+        'OpenAPI 3.0 and Swagger 2.0 do not read a description next to a $ref: put the $ref in an allOf': does(
+          drop(`${SKU}['$ref']`),
+          set(SKU, { allOf: [{ $ref: '#/components/schemas/Sku' }] }),
+        ),
       },
-    ]),
+    ],
     [
       does(drop(SKU), set(BODY, { properties: { sku: { allOf: [{ $ref: '#/components/schemas/Sku' }] } } })),
       { 'each property of the body': ['$.components.schemas.Sku', SKU].map((place) => does(set(place, { description: 'What to order.' }))) },
@@ -584,6 +592,13 @@ describe('story: every hint takes its issue away when it is followed to the lett
         expect(compareScores(after, before).new.map((issue) => issue.code)).toContain(code);
       }
     }
+  });
+});
+
+describe('story: a description next to a $ref', () => {
+  it.each([['3.0.3', ['undescribed-inputs']], ['3.1.0', []], ['3.2.0', []]])('in OpenAPI %s: %j', async (openapi, issues) => {
+    const { tools } = await scoreWith(does(set('$', { openapi })), DESCRIBED_REFERENCE);
+    expect(tools.flatMap((tool) => tool.issues.map(({ code }) => code))).toEqual(issues);
   });
 });
 

@@ -1,4 +1,9 @@
+import { MAX_HOST_NAME, namesLongHost } from './base-uri';
 import { MAX_REPEATED_VALUES } from './json-copy';
+import { RepeatedEntries, TOO_MANY_ENTRIES } from './repeated-entries';
+import { SeenByKeys, keysBelow, type Keys } from './reference-places';
+import { referenceIn } from './reference-sites';
+import { hasMergeKey, mayHaveMergeKey, parseYamlText } from './yaml-document';
 
 /** Values `$RefParser` may copy for the references of a document: real API descriptions copy a few thousand */
 export const MAX_COPIED_VALUES = 1_000_000;
@@ -25,6 +30,12 @@ const POINTER_CHARACTERS = 500;
 /** Copies that count as one step, each made of the one before */
 const COPIES = 5;
 
+/**
+ * Entries of a list or map in the copies of an object, which a `description` beside each `$ref` to it makes: many APIs
+ * have such, and reading an entry there costs this much of reading one that a `$ref` puts in its place
+ */
+const IN_A_COPY = 1 / 5;
+
 /** Characters of an address, with those of the keys above it: real ones have a few hundred */
 const MAX_ADDRESS = 14_000;
 
@@ -34,13 +45,16 @@ const MAX_DEPTH = 500;
 /** Spaces in a row: no real `$ref`, `$id` or key holds so many */
 const SPACES = /\s{100}/;
 
+/** Characters of a YAML document with merge keys, which takes as much memory as one of the largest without them */
+const MAX_MERGED_CHARACTERS = 2_000_000;
+/** Characters of all YAML documents that may have merge keys: the time to look for them and to read them adds up */
+const MAX_ALL_MERGED_CHARACTERS = 10_000_000;
+
 /** Why `ReferenceLimits` stopped `$RefParser`, carried out as the `cause` of its error */
 export class ReferenceLimitError extends Error {
-  constructor(reason: string) {
-    super(
-      `Its references are too complex: ${reason}. ` +
-        'There is no such limit when the whole API is in one document, without a $ref to another one.',
-    );
+  constructor(reason: string, isOfSeveralDocuments = true) {
+    const inOne = '. There is no such limit when the whole API is in one document, without a $ref to another one.';
+    super(`Its references are too complex: ${reason}${isOfSeveralDocuments ? inOne : ''}`);
     this.name = 'ReferenceLimitError';
   }
 }
@@ -201,7 +215,7 @@ export class ReferenceLimits {
   /** The longest path of what has an address to resolve, and the most characters of `$id`s in one */
   private longest = 0;
   private ids = 0;
-  /** Every container of the documents, and every copy that was counted; without its content while it is walked */
+  /** Every container of the documents with its content, which it lacks while it is walked, and every copy without it */
   private readonly known = new WeakMap<object, Content | undefined>();
   /** The characters of the address it follows a reference from */
   private around = 0;
@@ -212,7 +226,15 @@ export class ReferenceLimits {
   private longestChain = 0;
   /** Values of the documents that a YAML alias repeats */
   private repeated = 0;
+  /** Those that a merge key repeats */
+  private readonly merged = { values: 0 };
+  /** The characters of the documents that have one */
+  private mergedCharacters = 0;
+  private readonly entries = new RepeatedEntries();
   private stopped: ReferenceLimitError | undefined;
+
+  /** @param readsOthers whether `$RefParser` may read other documents: only then it needs the hosts they are on */
+  constructor(private readonly readsOthers = true) {}
 
   /** Measures a document before `$RefParser` walks it */
   read(document: unknown): void {
@@ -270,6 +292,9 @@ export class ReferenceLimits {
     if (above.spaces || addresses.some((text) => SPACES.test(text))) {
       this.stop('a $ref or $id, or a key above it, holds 100 spaces in a row');
     }
+    if (this.readsOthers && addresses.some(namesLongHost)) {
+      this.stop(`a $ref or $id names a host of more than ${MAX_HOST_NAME} characters`);
+    }
     const own = lengthOf(id) + (draft4 ? lengthOf(node['id']) : 0);
     const place = { ...above, draft4, length: above.length + own, ids: above.ids + own };
     const address = place.length + lengthOf(reference);
@@ -284,22 +309,55 @@ export class ReferenceLimits {
     if (characters > MAX_ADDRESS) this.stop(`a $ref or $id has an address of more than ${MAX_ADDRESS} characters`);
   }
 
-  /** The parsers of `$RefParser`, each measuring the document it reads before it is walked */
-  parsers<T extends object>(parsers: T): T {
+  /** The parsers of `$RefParser`, each measuring the document it reads, and showing it to `visit`, before it is walked */
+  parsers<T extends object>(parsers: T, visit: (document: unknown) => void): T {
     const measured = Object.entries(parsers as Record<string, DocumentParser>).map(([name, parser]) => [
       name,
       {
         ...parser,
-        parse: async (file: unknown): Promise<unknown> => {
+        parse: async (file: { data: unknown }): Promise<unknown> => {
           // After an error the next parser is tried: none may read what was refused
           if (this.stopped !== undefined) throw this.stopped;
-          const document = await parser.parse(file);
+          const text = name === 'yaml' ? String(file.data) : '';
+          const document = this.hasMergeKeys(text) ? this.merge(text) : await parser.parse(file);
+          visit(document);
           this.read(document);
           return document;
         },
       },
     ]);
     return Object.fromEntries(measured) as T;
+  }
+
+  /** Whether a YAML document has merge keys. Each one that is searched for them counts, as that takes time too. */
+  private hasMergeKeys(text: string): boolean {
+    if (!mayHaveMergeKey(text)) return false;
+    this.mergedCharacters += text.length;
+    if (this.mergedCharacters > MAX_ALL_MERGED_CHARACTERS) {
+      this.stop(`the YAML documents with "<<" have more than ${MAX_ALL_MERGED_CHARACTERS} characters`);
+    }
+    return hasMergeKey(text);
+  }
+
+  /** What a YAML document with merge keys holds: the parser of `$RefParser` reads one as a field called `<<` */
+  private merge(text: string): unknown {
+    if (text.length > MAX_MERGED_CHARACTERS) {
+      this.stop(`a YAML document with merge keys has more than ${MAX_MERGED_CHARACTERS} characters`);
+    }
+    let document: unknown;
+    try {
+      // `%YAML 1.1` says nothing to the parser of `$RefParser`: `yes` is a text, and `2024-01-31` no date
+      document = parseYamlText(text, this.merged, { schema: 'core', resolveKnownTags: true });
+    } catch (error: unknown) {
+      const { name, message } = error as Error;
+      // A mistake of the text has an error of its own kind: any other says that a limit is passed
+      if (/^(?:Parse)?Error$/.test(name)) this.stop(message, false);
+      throw error;
+    }
+    if (this.merged.values > MAX_REPEATED_VALUES) {
+      this.stop(`the merge keys of the YAML documents repeat more than ${MAX_REPEATED_VALUES} values`, false);
+    }
+    return document;
   }
 
   /** Makes `parser` count each reference it follows, once it has read every document */
@@ -376,6 +434,34 @@ export class ReferenceLimits {
   placed(value: unknown): void {
     this.spend(PLACE);
     if (isContainer(value)) this.countNew(value);
+    if (typeof value === 'string') this.countEntries(value);
+  }
+
+  /**
+   * Counts the lists and maps by names that the references of `document`, which are replaced now, put in more than one
+   * place. An object with something beside its `$ref` is a copy, which holds those of what that leads to; its data, such
+   * as an `enum`, is read by nothing but the tools.
+   */
+  replaced(document: object): void {
+    const seen = new SeenByKeys();
+    const visits: [object, Keys][] = [[document, 'fields']];
+    for (const [holder, within] of visits) {
+      const isCopy = this.known.get(holder) === undefined;
+      for (const [key, value] of Object.entries(holder)) {
+        const keys = keysBelow(within, key, value);
+        if (!isContainer(value) || keys === 'extension') continue;
+        if (Array.isArray(value) || keys === 'names' || keys === 'maps') {
+          if (referenceIn(holder, key, value) !== undefined) this.countEntries(value);
+          else if (isCopy && keys !== 'data') this.countEntries(value, IN_A_COPY);
+        }
+        if (seen.add(value, keys)) visits.push([value, keys]);
+      }
+    }
+  }
+
+  private countEntries(value: unknown, weight = 1): void {
+    if (this.entries.add(value, weight)) return;
+    this.stop(TOO_MANY_ENTRIES, false);
   }
 
   /** Counts what `value` holds that no document has: it was copied from what the last reference led to */
@@ -426,8 +512,8 @@ export class ReferenceLimits {
     if (this.steps > allowed) this.stop(`following them takes more than ${allowed} steps`);
   }
 
-  private stop(reason: string): never {
-    this.stopped = new ReferenceLimitError(reason);
+  private stop(reason: string, isOfSeveralDocuments = true): never {
+    this.stopped = new ReferenceLimitError(reason, isOfSeveralDocuments);
     throw this.stopped;
   }
 }

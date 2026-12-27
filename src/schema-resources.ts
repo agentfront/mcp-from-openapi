@@ -13,9 +13,9 @@
  */
 import { isSpecObject, jsonPointer, ownProperty, setOwnProperty } from 'openapi-spec';
 import type { ReferenceFollower } from './base-uri';
-import { isExtensionKey, recordReferenceSite, referenceAt } from './reference-sites';
+import { isRead, keysBelow, type Keys } from './reference-places';
+import { recordReferenceSite, recordReferenceValue, referenceAt } from './reference-sites';
 import { holdsSchemaNames } from './schema-names';
-import { SCHEMA_MAP_KEYWORDS } from './types';
 
 /** A value of the document, linked to the one that holds it, so a pointer is built only when it is needed */
 export interface Place {
@@ -46,15 +46,6 @@ interface Resource {
   readonly anchors: Map<string, Place>;
 }
 
-/** Keys whose value is a map by names its author chose: `default` in one is no keyword, but what it maps to can be a schema */
-const NAME_MAPS: ReadonlySet<string> = new Set([
-  ...['properties', ...SCHEMA_MAP_KEYWORDS],
-  ...['paths', 'webhooks', 'responses', 'content', 'headers', 'encoding', 'callbacks', 'additionalOperations'],
-  ...['schemas', 'parameters', 'requestBodies', 'pathItems', 'mediaTypes'],
-]);
-/** Keys whose value is data, in which `$id` and `$anchor` name nothing */
-const DATA: ReadonlySet<string> = new Set(['default', 'const', 'enum', 'example', 'examples']);
-
 /**
  * Where each `#` reference of `document` leads that is read by a name: one to
  * an anchor, or one in a schema with an `$id` that leads to a place there. Any
@@ -72,16 +63,16 @@ export function schemaTargets(document: object, follow: ReferenceFollower): Read
   const root = rootPlace(document);
   const references: { reference: object; ref: string; resource: Resource }[] = [];
   const seen = new Set<object>();
-  const visits: { place: Place; resource: Resource; names: boolean }[] = [
-    { place: root, resource: { root, anchors: new Map() }, names: false },
+  const visits: { place: Place; resource: Resource; keys: Keys }[] = [
+    { place: root, resource: { root, anchors: new Map() }, keys: 'fields' },
   ];
-  for (const { place, resource: outer, names } of visits) {
+  for (const { place, resource: outer, keys } of visits) {
     const { value } = place;
     if (value === null || typeof value !== 'object' || seen.has(value)) continue;
     seen.add(value);
     let resource = outer;
     // The document itself is no schema
-    if (!names && place !== root && isSpecObject(value)) {
+    if (keys === 'fields' && place !== root && isSpecObject(value)) {
       const { $id, $anchor, $dynamicAnchor, $ref } = value;
       if (typeof $id === 'string' && !/^(#|$)/.test($id)) resource = { root: place, anchors: new Map() };
       for (const anchor of [$anchor, $dynamicAnchor]) {
@@ -90,15 +81,16 @@ export function schemaTargets(document: object, follow: ReferenceFollower): Read
       if (typeof $ref === 'string' && $ref.startsWith('#')) references.push({ reference: value, ref: $ref, resource });
     }
     for (const key of Object.keys(value)) {
-      if (!names && (DATA.has(key) || isExtensionKey(key))) continue;
-      visits.push({ place: at(place, key), resource, names: !names && NAME_MAPS.has(key) });
+      const child = at(place, key);
+      const below = keysBelow(keys, key, child.value);
+      if (isRead(below)) visits.push({ place: child, resource, keys: below });
     }
   }
 
   for (const { reference, ref, resource } of references) {
     const pointer = /^#(\/|$)/.test(ref);
     if (pointer && resource.root === root) continue;
-    const found = pointer ? follow(ref)?.reduce(at, resource.root) : resource.anchors.get(ref.slice(1));
+    const found = pointer ? follow(ref, resource.root.value)?.reduce(at, resource.root) : resource.anchors.get(ref.slice(1));
     if (found !== undefined && found.value !== undefined) targets.set(reference, found);
   }
   return targets;
@@ -165,7 +157,9 @@ export function setAside(targets: ReadonlyMap<object, Place>, scopes: boolean): 
         if (reference !== undefined) {
           setOwnProperty(holder as Record<string, unknown>, key, end);
           // `$RefParser` knows what stood here when a pointer led to the reference
-          recordReferenceSite(holder, key, referenceAt(holder, key, value) ?? reference.ref, end);
+          const ref = referenceAt(holder, key, value) ?? reference.ref;
+          recordReferenceSite(holder, key, ref, end);
+          recordReferenceValue(end, ref);
         }
         if (end !== null && typeof end === 'object') seen.add(end);
       }

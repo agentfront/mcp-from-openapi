@@ -193,6 +193,10 @@ multi-file/
 
 Three roots and 14 files they share (the files are version-neutral). Every root declares four tools (`getOwner`, `listPets`, `createPet`, `getPet`), and loading one reads 14 files, each once (15 requests when the root is fetched too). Each root is valid by the official schema of its version with its references unresolved. [`supplementary/README.md`](./supplementary/README.md) describes the tree; adding or removing a file changes the pinned list in the story on purpose.
 
+### A bundled API (`supplementary/bundled/`)
+
+A small API over six files and the one document `swagger-cli bundle` 4.0.4 makes of them (`swagger-cli.json`, unchanged): the only file under `supplementary/` that a program wrote. The story `e2e/multi-file.e2e.ts` holds that both give the same tools.
+
 ### The equivalence API (`supplementary/equivalence/`)
 
 One 10-operation API, the Lending Library, written five times with the same meaning: `swagger-2.0.yaml`, the same 2.0 API over 12 files (`swagger-2.0-split/`: shared parameters, responses and definitions in sibling files, reached by relative `$ref`s), and the hand-written OpenAPI `openapi-3.0.yaml`, `openapi-3.1.yaml` and `openapi-3.2.yaml` that a correct conversion produces. The 2.0 form uses every construct the conversion has to translate (`host`/`basePath`/`schemes`; global and operation-level `consumes` and `produces`; a JSON body parameter; a urlencoded form and a multipart upload with `type: file`; `collectionFormat` `csv`, `pipes` and `multi`; a header parameter; a path parameter at path-item level; global `parameters` and `responses`; `allOf`, an enum, a recursive schema and a string `discriminator`; response `headers` and `examples`; `basic`, `apiKey` in a header and in a query, and `oauth2` with `accessCode` and `application`). Every form is valid by the official schema of its version. [`supplementary/README.md`](./supplementary/README.md#the-equivalence-api-equivalence) has the operations, the construct-by-construct mapping and the exact list of what the five forms cannot say in the same way.

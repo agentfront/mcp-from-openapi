@@ -408,6 +408,29 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
     });
   });
 
+  it('is read once as a name of a map, however many schemas have that map', () => {
+    const patternProperties: Record<string, object> = {};
+    for (let index = 0; index < 3_000; index++) patternProperties[`(${index}`] = {};
+    const timeOf = (count: number): number => {
+      const started = process.cpuUsage();
+      for (let read = 0; read < count; read++) expect(problemsOf({ patternProperties })).toHaveLength(3_000);
+      const { user, system } = process.cpuUsage(started);
+      return user + system;
+    };
+    const first = timeOf(1);
+    expect(timeOf(60)).toBeLessThan(30 * first);
+  });
+
+  it('is read again when its map was changed', () => {
+    const patternProperties: Record<string, object> = { '(': {}, a: {} };
+    expect(convert({ patternProperties })).toEqual({ patternProperties: { a: {} } });
+    delete patternProperties['('];
+    expect(problemsOf({ patternProperties })).toEqual([]);
+    delete patternProperties['a'];
+    patternProperties['[b'] = {};
+    expect(convert({ patternProperties })).toEqual({ patternProperties: {} });
+  });
+
   it('is left out where it says what another name says', () => {
     expect(convert({ patternProperties: { '\\-\\:': {}, '\\-:': { type: 'null' } } })).toEqual({
       patternProperties: { '-:': {} },

@@ -2696,6 +2696,11 @@ describe('fromArazzo over a source whose path items are references within it', (
       ],
       ['through its operation', { paths: { [ORDER]: { get: { $ref: `${cart}/get` } }, [CART]: item } }],
       [
+        'through its operation, with a description of its own',
+        { paths: { [ORDER]: { get: { $ref: `${cart}/get`, summary: 'Read', description: 'An order' } }, [CART]: item } },
+      ],
+      ['with a description of its own', { paths: { [ORDER]: { $ref: cart, description: 'An order' }, [CART]: item } }],
+      [
         'through its operation, of another method',
         { paths: { [ORDER]: { get: { $ref: `${cart}/post` } }, [CART]: { post: item.get } } },
       ],
@@ -2830,7 +2835,8 @@ describe('fromArazzo over a source whose path items are references within it', (
       const both = /duplicated inside source "shop" \("GET \/orders\/\{orderId\}", "GET \/carts\/\{orderId\}"\)/;
       const find = { operationId: 'readOrder' };
 
-      await expectArazzoError(stepOf(find, await changed((get) => (get.parameters[0].description = 'Another'))), both);
+      // The two paths hold one operation, so a change of it is a change of both
+      expect((await stepOf(find, await changed((get) => (get.parameters[0].description = 'Another')))).path).toBe(CART);
       const other = { get: { ...operation('readOrder'), deprecated: true } };
       await expectArazzoError(stepOf(find, await changed((_get, paths) => (paths[CART] = other))), both);
       // Replaced by an operation that is the same
@@ -2838,7 +2844,8 @@ describe('fromArazzo over a source whose path items are references within it', (
         (await stepOf(find, await changed((_get, paths) => (paths[CART] = { get: operation('readOrder') })))).path,
       ).toBe(CART);
       // The path that had it has it no more
-      expect((await stepOf(find, await changed((get) => (get.operationId = 'readCart')))).path).toBe(ORDER);
+      const renamed = (get: any, paths: any) => (paths[CART] = { get: { ...get, operationId: 'readCart' } });
+      expect((await stepOf(find, await changed(renamed))).path).toBe(ORDER);
       expect((await stepOf(find, await changed((_get, paths) => delete paths[CART]))).path).toBe(ORDER);
     });
   });

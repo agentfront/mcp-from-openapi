@@ -346,6 +346,64 @@ describe('references', () => {
     expect(found(doc)).toEqual([`/components/schemas/Loop: ${containsItself('/components/schemas/Loop')}`]);
   });
 
+  it('are read as what they lead to where they stand for the value of a keyword', async () => {
+    const lists = {
+      names: { id: { type: 'string' }, name: null },
+      required: ['id', 7],
+      members: [{ type: 'string' }, null],
+      currencies: ['EUR', 'USD'],
+      text: 'EUR',
+    };
+    const schema = {
+      properties: { $ref: '#/x-lists/names' },
+      required: { $ref: '#/x-lists/required' },
+      anyOf: { $ref: '#/x-lists/members' },
+      enum: { $ref: '#/x-lists/currencies' },
+      type: { $ref: '#/x-lists/text' },
+      not: { $ref: '#/x-lists/text' },
+      items: { $ref: '#/x-lists/members' },
+      title: { $ref: '#/x-lists/nowhere' },
+      // No keyword of a schema, and data: a `$ref` in them is not looked at
+      'x-color': { $ref: '#fff' },
+      default: { $ref: '#/x-lists/nowhere' },
+    };
+    const doc = document({ '/pets': { get: answers(schema) } }, { 'x-lists': lists });
+    const at = '/paths/~1pets/get/responses/200/content/application~1json/schema';
+    const types = '"array", "boolean", "integer", "null", "number", "object", "string"';
+
+    expect(found(doc)).toEqual([
+      `${at}/title: The $ref "#/x-lists/nowhere" leads to nothing in the document; it is read as an empty object`,
+      '/x-lists/required/1: `required` must be a list of property names, each once, found 7; this entry is left out',
+      `${at}/type: \`type\` must be one of ${types}, or a list of them, each once, found "EUR"; it is left out`,
+      `${at}/not: \`not\` must be a schema (an object or a boolean), found "EUR"; it is left out`,
+      `${at}/items: \`items\` must be one schema (an object or a boolean), found an array; it is read as \`prefixItems\``,
+      `/x-lists/names/name: ${notASchema('null')}`,
+      `/x-lists/members/1: ${notASchema('null')}`,
+    ]);
+    const generator = await OpenAPIToolGenerator.fromJSON(doc);
+    const [{ outputSchema }] = await generator.generateTools();
+    const member = { type: 'string' };
+    expect(outputSchema).toMatchObject({
+      properties: { id: member, name: {} },
+      required: ['id'],
+      anyOf: [member, {}],
+      enum: ['EUR', 'USD'],
+      prefixItems: [member, {}],
+    });
+    expect(Object.keys(outputSchema as object)).toEqual(expect.not.arrayContaining(['type', 'not', 'items', 'title']));
+  });
+
+  it('are no such value in the tools made with `dereference: false`', async () => {
+    const schema = { type: 'string', enum: { $ref: '#/x-currencies' } };
+    const doc = document({ '/pets': { get: { operationId: 'a', ...answers(schema) } } }, { 'x-currencies': ['EUR'] });
+    const generator = await OpenAPIToolGenerator.fromJSON(doc, { dereference: false });
+    const [{ outputSchema }] = await generator.generateTools();
+    expect(outputSchema).not.toHaveProperty('enum');
+    expect(generator.getDiagnostics().map(({ message }) => message)).toEqual([
+      '`enum` must be a list of values, found an object; it is left out',
+    ]);
+  });
+
   it('reads what stands beside a $ref only where the version applies it', () => {
     const responses = answers({ $ref: '#/components/schemas/Pet', items: null, description: 'A pet' });
     const doc = (openapi: string) =>
@@ -411,22 +469,19 @@ describe('a reference that leads to nothing (issue #133)', () => {
     );
   });
 
-  it('says why it does not find a name written with escapes', async () => {
-    const $ref = '#/components/schemas/My%20Pet';
-    const doc = document({ '/a': { get: answers({ $ref }) } }, { components: { schemas: { 'My Pet': {} } } });
-    expect(found(doc)).toEqual([
-      `${at}: The $ref "${$ref}" leads to nothing in the document, where its percent-escapes are not decoded; any value is accepted`,
-    ]);
+  it('is not one whose name is written with escapes', async () => {
+    const schemas = { 'My Pet': {}, 'A%20Pet': {} };
+    const read = (name: string) =>
+      document({ '/a': { get: answers({ $ref: `#/components/schemas/${name}` }) } }, { components: { schemas } });
+    expect(found(read('My%20Pet'))).toEqual([]);
+    // A name that only looks written with one
+    expect(found(read('A%20Pet'))).toEqual([]);
+    const nothing = 'The $ref "#/components/schemas/No%20Pet" leads to nothing in the document';
+    expect(found(read('No%20Pet'))).toEqual([`${at}: ${nothing}; any value is accepted`]);
 
-    // Without dereferencing they are
-    const generator = await OpenAPIToolGenerator.fromJSON(
-      document({ '/a': { get: answers({ $ref: '#/components/schemas/No%20Pet' }) } }),
-      { dereference: false },
-    );
+    const generator = await OpenAPIToolGenerator.fromJSON(read('No%20Pet'), { dereference: false });
     const { warnings } = await generator.validate();
-    expect(warnings?.map(({ message }) => message)).toContain(
-      'The $ref "#/components/schemas/No%20Pet" leads to nothing in the document; the tool keeps it as written',
-    );
+    expect(warnings?.map(({ message }) => message)).toContain(`${nothing}; the tool keeps it as written`);
   });
 
   it('is found in a Swagger 2.0 document', () => {
@@ -715,6 +770,8 @@ describe('a reference that does not start with `#`, or is percent-encoded', () =
     ['its URI, without validation', `${documentUri}#`, { documentUri, validate: false }],
     ['its URI, with `dereference: false`', `${documentUri}#`, { documentUri, dereference: false }],
     ['a relative URI of it', 'shop.json#', { documentUri }],
+    ['a `#`', '#', {}],
+    ['a `#`, without validation', '#', { validate: false }],
     ['a `#`, with `dereference: false`', '#', { dereference: false }],
     ['a `#`, with `dereference: false` and no validation', '#', { dereference: false, validate: false }],
   ])('is followed: %s', async (_label, start, options) => {
@@ -722,20 +779,19 @@ describe('a reference that does not start with `#`, or is percent-encoded', () =
   });
 
   it('is not followed where the tools do not have what it names', async () => {
-    // Dereferencing does not decode a `#` reference, and finds nothing
-    expect(await reported('#', { validate: false })).toEqual([]);
     expect(
       await reported('https://specs.example.com/other.json#', { documentUri, dereference: false, validate: false }),
     ).toEqual([]);
   });
 
   it('is read by each generator of one document in its own way', async () => {
-    const shared = doc('#');
-    const decoding = await OpenAPIToolGenerator.fromJSON(shared, { dereference: false });
-    const plain = await OpenAPIToolGenerator.fromJSON(shared);
+    // Without its first slash it is no JSON Pointer, which only dereferencing reads all the same
+    const shared = JSON.parse(JSON.stringify(doc('#')).replaceAll('#/', '#')) as object;
+    const strict = await OpenAPIToolGenerator.fromJSON(shared, { dereference: false });
+    const dereferencing = await OpenAPIToolGenerator.fromJSON(shared);
     const count = async (generator: OpenAPIToolGenerator) =>
       (await generator.validate()).warnings?.filter(({ code }) => code === 'INVALID_SCHEMA').length;
-    expect([await count(decoding), await count(plain), await count(decoding)]).toEqual([3, 0, 3]);
+    expect([await count(strict), await count(dereferencing), await count(strict)]).toEqual([0, 3, 0]);
   });
 });
 
@@ -840,6 +896,52 @@ describe('limits', () => {
     );
   });
 
+  it('counts responses with a wrong description apart: they hide no mistake of a schema', () => {
+    const findings = (count: number) => {
+      const responses = Object.fromEntries(
+        Array.from({ length: count }, (_, index) => [100 + index, { description: index }]),
+      );
+      return schemaFindings(document({ '/a': { get: { responses } }, '/b': { get: answers({ type: 'objekt' }) } }));
+    };
+    const listed = findings(102);
+    expect(listed).toHaveLength(102);
+    expect(listed[0]).toMatchObject({ code: 'INVALID_SCHEMA', message: expect.stringContaining('objekt') });
+    expect(listed[1]).toMatchObject({ code: 'INVALID_FIELD_TYPE', path: '/paths/~1a/get/responses/100/description' });
+    const last = (count: number) => findings(count).at(-1);
+    expect(last(102)).toEqual({
+      severity: 'warning',
+      code: 'DIAGNOSTICS_TRUNCATED',
+      message: '2 more fields have a wrong type; only the first 100 are listed',
+    });
+    expect(last(101)?.message).toMatch(/^1 more field has a wrong type;/);
+    expect(last(100)?.code).toBe('INVALID_FIELD_TYPE');
+  });
+
+  it('reports a field of a parameter that says how it is written, and is a map or a list', () => {
+    const parameter = {
+      name: 'a',
+      in: 'query',
+      schema: {},
+      style: { $ref: '#/x-map' },
+      explode: [],
+      allowReserved: {},
+    };
+    const get = {
+      parameters: [{ $ref: '#/components/parameters/A' }, { ...parameter, name: 'b', style: 5, explode: 'no' }],
+    };
+    const doc = { '/a': { get }, '/b': { get } };
+    const fields = (more: object) =>
+      schemaFindings(document(doc, { components: { parameters: { A: parameter } }, 'x-map': { k: 1 }, ...more })).map(
+        ({ code, message, path }) => `${code} ${path}: ${message}`,
+      );
+    expect(fields({})).toEqual([
+      'INVALID_FIELD_TYPE /x-map: style must be a string, found an object; it is read as absent',
+      'INVALID_FIELD_TYPE /components/parameters/A/explode: explode must be a boolean, found an array; it is read as absent',
+      'INVALID_FIELD_TYPE /components/parameters/A/allowReserved: allowReserved must be a boolean, found an object; it is read as absent',
+      'INVALID_FIELD_TYPE /paths/~1a/get/parameters/1/allowReserved: allowReserved must be a boolean, found an object; it is read as absent',
+    ]);
+  });
+
   it('counts media types without a schema too', () => {
     const responses = Object.fromEntries(
       Array.from({ length: 400 }, (_, index) => [
@@ -887,6 +989,16 @@ describe('limits', () => {
       return reads;
     };
     expect(readsOf(500)).toBe(readsOf(1));
+  });
+
+  it('reads the lists that references repeat until no tool is made of the document', async () => {
+    const twice = ['a', 'a', ...Array.from({ length: 200_000 }, (_, index) => String(index))];
+    const schemas = Object.fromEntries(['A', 'B', 'C', 'D'].map((name) => [name, { required: { $ref: '#/x-names' } }]));
+    const all = { allOf: Object.keys(schemas).map((name) => ({ $ref: `#/components/schemas/${name}` })) };
+    const doc = document({ '/a': { get: answers(all) } }, { components: { schemas }, 'x-names': twice });
+    expect(paths(doc)).toEqual(['/x-names/1']);
+    const generator = await OpenAPIToolGenerator.fromJSON(doc);
+    await expect(generator.generateTools()).rejects.toMatchObject({ context: { rule: 'too-complex' } });
   });
 
   it('does not walk below a thousand levels, whatever the nesting', () => {

@@ -38,7 +38,8 @@ import { readParameterContent, refusesBody, requestBodyMediaType } from './param
 import { readStatusKey, responseMediaType } from './response-builder';
 import { referenceFollower } from './base-uri';
 import { writtenDocument, type WrittenDocument } from './reference-sites';
-import { readKeywords } from './schema-keywords';
+import { RepeatedEntries } from './repeated-entries';
+import { hasRule, readKeywords } from './schema-keywords';
 import { recursiveSchemas, type SchemaNode } from './schema-recursion';
 import { at, pointerOf, rootPlace, schemaTargets, type Place } from './schema-resources';
 
@@ -82,8 +83,11 @@ const SIMPLE_KEYWORDS = [
   ...['minLength', 'pattern', 'maxItems', 'minItems', 'uniqueItems', 'enum', 'multipleOf'],
 ];
 
-/** The keywords of a `$ref` object that only describe: dereferencing drops them (`wrapReferenceSiblings`) */
+/** The keywords of a `$ref` object that only describe: none of them limits a value (`wrapReferenceSiblings`) */
 const DESCRIPTIVE_SIBLINGS: ReadonlySet<string> = new Set(['$ref', 'summary', 'description', 'title', '$comment']);
+
+/** The fields of a parameter that say how its value is written (OpenAPI 3.x) */
+const SERIALIZATION_FIELDS = { style: 'a string', explode: 'a boolean', allowReserved: 'a boolean' };
 
 const ANY_VALUE = 'any value is accepted';
 
@@ -101,8 +105,9 @@ function keysOf(place: Place): string[] {
 /**
  * The findings of `document`, each once, in the order of the operations: the
  * first `MAX_SCHEMA_FINDINGS`, and then one that says how many more there are.
- * After the mistakes, and counted apart, the schemas that contain themselves:
- * each is an `info`, as nothing is wrong with the document.
+ * After those of the schemas, and counted apart, come the fields of a parameter
+ * or a response that have a wrong type, and then one `info` for each schema that
+ * contains itself, as nothing is wrong with that.
  *
  * A dereferenced document is read as it was written, when that is known
  * (`writtenDocument`): a component used by a hundred operations then has one
@@ -118,6 +123,12 @@ export function workflowInputFindings(document: object): SpecDiagnostic[] {
   return new SchemaWalk({ document, follow: referenceFollower() }).runWorkflows();
 }
 
+/** What is found of one kind: the first `MAX_SCHEMA_FINDINGS`, and how many more there are */
+interface Findings {
+  readonly listed: SpecDiagnostic[];
+  omitted: number;
+}
+
 /** What an object is read as. An object can be read as two of them, when a YAML alias puts it in both places */
 type Role =
   | ('path item' | 'parameters' | 'parameter' | 'parameter content' | 'body' | 'body of GET or HEAD')
@@ -128,9 +139,9 @@ type Role =
  * a document of N operations sharing one part of size N would else cost N * N.
  */
 class SchemaWalk {
-  private readonly findings: SpecDiagnostic[] = [];
-  /** How many findings are not listed */
-  private omitted = 0;
+  private readonly mistakes: Findings = { listed: [], omitted: 0 };
+  /** The fields of a wrong type, apart: many responses can have the same mistake, and none of it hides one of a schema */
+  private readonly fields: Findings = { listed: [], omitted: 0 };
   /** What was found, by the object that holds it: a value that is no object, and so cannot be remembered, is still reported once */
   private readonly reported = new Map<unknown, Set<string>>();
   private readonly root: Place;
@@ -143,6 +154,8 @@ class SchemaWalk {
   private readonly seen = new Map<Role, Set<object>>();
   /** Where each Reference Object leads in the end */
   private readonly ends = new Map<object, Place>();
+  /** What the references to values repeat */
+  private readonly repeated = new RepeatedEntries();
   /** Where the references lead that are read by a name of a schema */
   private readonly targets: ReadonlyMap<object, Place>;
   /** The schemas still to read, as they are found */
@@ -192,21 +205,29 @@ class SchemaWalk {
   }
 
   private listed(): SpecDiagnostic[] {
-    if (this.omitted > 0) {
-      const more = `${this.omitted} more ${this.omitted === 1 ? 'mistake' : 'mistakes'}`;
-      const message = `The schemas hold ${more}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
-      this.findings.push({ severity: 'warning', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
-    }
-    this.reportRecursion();
-    return this.findings;
+    const { mistakes, fields } = this;
+    const omittedOf = ({ omitted }: Findings, more: string): SpecDiagnostic[] => {
+      const message = `${more}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
+      return omitted > 0 ? [{ severity: 'warning', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message }] : [];
+    };
+    const mistake = mistakes.omitted === 1 ? 'mistake' : 'mistakes';
+    const field = fields.omitted === 1 ? 'field has' : 'fields have';
+    return [
+      ...mistakes.listed,
+      ...omittedOf(mistakes, `The schemas hold ${mistakes.omitted} more ${mistake}`),
+      ...fields.listed,
+      ...omittedOf(fields, `${fields.omitted} more ${field} a wrong type`),
+      ...this.recursion(),
+    ];
   }
 
   /** One `RECURSIVE_SCHEMA` info for each schema that contains itself, at its own place: the document is correct */
-  private reportRecursion(): void {
+  private recursion(): SpecDiagnostic[] {
+    const findings: SpecDiagnostic[] = [];
     const recursive = recursiveSchemas(this.inner, this.starts);
     for (const schema of recursive.slice(0, MAX_SCHEMA_FINDINGS)) {
       const again = describeValue(pointerOf(schema.again()), MAX_POINTER_LENGTH);
-      this.findings.push({
+      findings.push({
         severity: 'info',
         code: DIAGNOSTIC_CODES.RECURSIVE_SCHEMA,
         message: `The schema contains itself (at ${again}); a tool describes it once, and accepts any value where it comes again`,
@@ -217,12 +238,13 @@ class SchemaWalk {
     if (more > 0) {
       const what = more === 1 ? 'schema contains itself' : 'schemas contain themselves';
       const message = `${more} more ${what}; only the first ${MAX_SCHEMA_FINDINGS} are listed`;
-      this.findings.push({ severity: 'info', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
+      findings.push({ severity: 'info', code: DIAGNOSTIC_CODES.DIAGNOSTICS_TRUNCATED, message });
     }
+    return findings;
   }
 
-  /** `place[key]`, or what it refers to in this document */
-  private child(place: Place, key: string | number): Place {
+  /** `place[key]`, or what it refers to in this document. A reference that leads to nothing is reported if `isRead`. */
+  private child(place: Place, key: string | number, isRead = true): Place {
     let found = at(place, key);
     const passed: object[] = [];
     while (isReferenceObject(found.value)) {
@@ -230,7 +252,7 @@ class SchemaWalk {
       const next = known ?? this.target(found.value);
       if (next === undefined) break;
       // Without dereferencing, generation reports it itself, and what it costs the tool
-      if (next.value === undefined && !this.written.keepsReferences)
+      if (next.value === undefined && isRead && !this.written.keepsReferences)
         this.reportNothing(found, 'it is read as an empty object');
       passed.push(found.value);
       // One that leads back here stays a reference
@@ -242,13 +264,32 @@ class SchemaWalk {
     return found;
   }
 
+  /**
+   * The keywords of the schema at `place` whose value is a `$ref` to it (`enum: { $ref }`): the tool has what that
+   * leads to. A `$ref` to a schema, where the keyword holds one, is not among them: it is read as a schema. Once they
+   * repeat so much that no tool is made of the document, a value is left out.
+   */
+  private referredValues(place: Place, schema: Record<string, unknown>): ReadonlyMap<string, Place> {
+    const values = new Map<string, Place>();
+    if (this.written.keepsReferences) return values;
+    for (const keyword of Object.keys(schema)) {
+      if (!isReferenceObject(schema[keyword]) || !hasRule(keyword)) continue;
+      const holdsSchema = OPEN_KEYWORDS.has(keyword) || SINGLE_KEYWORDS.has(keyword);
+      const found = this.child(place, keyword, !holdsSchema);
+      const isSchema = found.value === undefined || typeof found.value === 'boolean' || isSpecObject(found.value);
+      if (holdsSchema && isSchema) continue;
+      values.set(keyword, this.repeated.add(found.value) ? found : { ...found, value: undefined });
+    }
+    return values;
+  }
+
   /** The place in this document that `reference` leads to; one without a value when there is nothing */
   private target(reference: ReferenceObject): Place | undefined {
     const named = this.targets.get(reference);
     if (named !== undefined) return named;
     const { $ref: ref } = reference;
     // A `#name` that no schema has is a key the document does not have either
-    const tokens = this.written.follow(ref) ?? (ref.startsWith('#') ? [ref] : undefined);
+    const tokens = this.written.follow(ref, this.root.value) ?? (ref.startsWith('#') ? [ref] : undefined);
     return tokens?.reduce(at, this.root);
   }
 
@@ -265,17 +306,19 @@ class SchemaWalk {
     return true;
   }
 
-  private report(place: Place, message: string, code: DiagnosticCode = DIAGNOSTIC_CODES.INVALID_SCHEMA): void {
+  private report(
+    place: Place,
+    message: string,
+    code: DiagnosticCode = DIAGNOSTIC_CODES.INVALID_SCHEMA,
+    among = this.mistakes,
+  ): void {
     const holder = place.within?.value;
     const reported = this.reported.get(holder) ?? new Set();
     const text = `${place.key} ${message}`;
     if (reported.has(text)) return;
     this.reported.set(holder, reported.add(text));
-    if (this.findings.length >= MAX_SCHEMA_FINDINGS) {
-      this.omitted++;
-      return;
-    }
-    this.findings.push({ severity: 'warning', code, message, path: pointerOf(place) });
+    if (among.listed.length >= MAX_SCHEMA_FINDINGS) among.omitted++;
+    else among.listed.push({ severity: 'warning', code, message, path: pointerOf(place) });
   }
 
   private readParameters(owner: Place): void {
@@ -288,6 +331,11 @@ class SchemaWalk {
       if (this.swagger) {
         this.pending.push(parameter.value['in'] === 'body' ? schema : simpleSchema(parameter));
         continue;
+      }
+      for (const [field, type] of Object.entries(SERIALIZATION_FIELDS)) {
+        const found = this.child(parameter, field, false);
+        // Any other value is passed on as it is
+        if (found.value !== null && typeof found.value === 'object') this.reportField(found, field, type);
       }
       // As `ParameterResolver` reads it: `content` when there is no schema, and always for a querystring
       const content = this.child(parameter, 'content');
@@ -314,6 +362,7 @@ class SchemaWalk {
       if (status !== 'default' && readStatusKey(status) === undefined) continue;
       const response = this.child(responses, status);
       if (!this.first(response.value, 'response')) continue;
+      this.readDescription(this.child(response, 'description'));
       if (this.swagger) {
         const schema = at(response, 'schema');
         // The conversion to OpenAPI 3.0 leaves this one out, and so the output is the one of an empty response
@@ -329,6 +378,18 @@ class SchemaWalk {
       const stream = streams.find(({ value }) => typeof value === 'boolean' || isSpecObject(value));
       if (stream) this.pending.push(stream);
     }
+  }
+
+  /** The text the output schema of a tool has when its own says nothing: `null` is an empty one in YAML */
+  private readDescription(place: Place): void {
+    const { value } = place;
+    if ((value ?? undefined) === undefined || typeof value === 'string') return;
+    this.reportField(place, 'description', 'a string');
+  }
+
+  private reportField(place: Place, field: string, type: string): void {
+    const message = `${field} must be ${type}, found ${describeValue(place.value)}; it is read as absent`;
+    this.report(place, message, DIAGNOSTIC_CODES.INVALID_FIELD_TYPE, this.fields);
   }
 
   /** A `content` map with the media types it refers to in place, as generation reads it */
@@ -375,12 +436,9 @@ class SchemaWalk {
   /** The reference at `place` leads to nothing in its document, and what is made of it */
   private reportNothing(place: Place, consequence: string): void {
     const { $ref } = place.value as ReferenceObject;
-    // `#/components/schemas/My%20Pet` finds no `My Pet`: dereferencing has never decoded it (`undecodedTokens`)
-    const escaped = $ref.startsWith('#') && $ref.includes('%') && !this.written.keepsReferences;
-    const reading = escaped ? ', where its percent-escapes are not decoded' : '';
     this.report(
       place,
-      `The $ref ${describeValue($ref)} leads to nothing in the document${reading}; ${consequence}`,
+      `The $ref ${describeValue($ref)} leads to nothing in the document; ${consequence}`,
       DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
     );
   }
@@ -394,16 +452,22 @@ class SchemaWalk {
       } else if (target !== undefined) this.pending.push(target);
       if (!this.siblings || keywords.every((key) => DESCRIPTIVE_SIBLINGS.has(key))) return;
     }
-    for (const { path, message } of readKeywords(schema, this.tuples)?.problems ?? []) {
+    const referred = this.referredValues(place, schema);
+    const valueOf = (keyword: string): Place => referred.get(keyword) ?? at(place, keyword);
+    const read =
+      referred.size === 0 ? schema : Object.fromEntries(keywords.map((keyword) => [keyword, valueOf(keyword).value]));
+    for (const { path, message } of readKeywords(read, this.tuples)?.problems ?? []) {
+      const [keyword, ...inValue] = path;
       // The Swagger 2.0 conversion leaves a list of `items` out, and says so (`SWAGGER_NOT_CONVERTED`)
-      if (this.swagger && path[0] === 'items') continue;
-      this.report(path.reduce(at, place), message);
+      if (this.swagger && keyword === 'items') continue;
+      this.report(inValue.length === 0 ? at(place, keyword) : inValue.reduce(at, valueOf(keyword)), message);
     }
-    for (const keyword of keywords) if (SCHEMA_KEYWORDS.has(keyword)) this.readKeyword(at(place, keyword));
+    for (const keyword of keywords) if (SCHEMA_KEYWORDS.has(keyword)) this.readKeyword(keyword, valueOf(keyword));
   }
 
-  private readKeyword(place: Place): void {
-    const { key: keyword, value } = place;
+  /** Has the schemas read that are in `place`, the value of `keyword` */
+  private readKeyword(keyword: string, place: Place): void {
+    const { value } = place;
     if (MAP_KEYWORDS.has(keyword)) {
       for (const name of keysOf(place)) {
         const member = at(place, name);

@@ -15,32 +15,11 @@
  * @module
  */
 import { ownProperty } from 'openapi-spec';
-import { normalizeEscapes } from './base-uri';
 import { once } from './once';
-import { heldBy, type Holder } from './schema-names';
+import { LONGEST_READ, heldBy, nameReader, type Holder } from './schema-names';
 
 /** The URI of a schema without an `$id` */
 const ROOT = 'schema://tool/';
-
-/**
- * A longer name or reference is not read, and counts as one that leads
- * somewhere: relative ones add up, each under the `$id` above it.
- */
-const LONGEST_READ = 1000;
-
-/** The same for one with a letter outside ASCII: a host of 1,000 of them takes milliseconds to read. No host has more than 253. */
-const LONGEST_INTERNATIONAL = 255;
-
-/**
- * The URI an `$id` or a `#name` gives a schema, or a `$ref` names;
- * `undefined` when it is too long. `#%73ize` is `#size`, as in Ajv.
- */
-function resolveName(name: string, base: string): string | undefined {
-  if (name.length > (/[^\0-\x7f]/.test(name.slice(0, LONGEST_READ)) ? LONGEST_INTERNATIONAL : LONGEST_READ)) return undefined;
-  // Not every URI is a base for relative ones: `urn:pet`
-  const uri = URL.canParse(name, base) ? new URL(name, base).href.replace(/#$/, '') : name;
-  return uri.length > LONGEST_READ ? undefined : normalizeEscapes(uri);
-}
 
 /** What a segment of a pointer names. A `%` that starts no escape stays as it is. */
 function propertyOf(segment: string): string {
@@ -67,7 +46,7 @@ function follow(segments: string[], schema: unknown): unknown {
   return target;
 }
 
-/** What names and pointers say */
+/** What names and pointers say. A name that is too long to read counts as one that leads somewhere */
 export interface ReferenceTexts {
   uriOf: (name: string, base: string) => string | undefined;
   segmentsOf: (pointer: string) => string[];
@@ -75,8 +54,7 @@ export interface ReferenceTexts {
 
 /** Reads each name and pointer once: a document can use a few that are slow to read in every tool */
 export function referenceTexts(): ReferenceTexts {
-  const under = once((base: string) => once((name: string) => resolveName(name, base)));
-  return { uriOf: (name, base) => under(base)(name), segmentsOf: once(segmentsOf) };
+  return { uriOf: nameReader(), segmentsOf: once(segmentsOf) };
 }
 
 /** Whether `ref` leads to one of the schemas in `names`, or to a place in one */

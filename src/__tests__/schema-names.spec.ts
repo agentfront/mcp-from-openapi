@@ -99,6 +99,26 @@ describe('dropSchemaNames', () => {
     ).toEqual({ $id: ID, $anchor: 'a', allOf: [inner, {}], not: { $ref: '#a' } });
   });
 
+  it('takes out an $id that is too long to read, and reads what is in the schema without it', () => {
+    const letters = 'x'.repeat(1_000);
+    const schema = (id: string) => ({
+      $defs: { a: { $id: id, $defs: { b: { $anchor: 'here', type: 'string' } } } },
+      $ref: '#here',
+    });
+    const { $defs, $ref } = dropped(schema(`https://a.example/${letters}`)) as Record<string, any>;
+    expect({ $defs, $ref }).toEqual({ $defs: { a: { $defs: { b: { $anchor: 'here', type: 'string' } } } }, $ref: '#here' });
+    // A letter outside ASCII takes longer
+    expect(dropped(schema(`https://a.example/${'é'.repeat(250)}`))).not.toHaveProperty('$defs.a.$id');
+    expect(dropped(schema(`https://a.example/${'é'.repeat(100)}`))).toHaveProperty('$defs.a.$id');
+    // Each is short, and they add up
+    const nested = { $id: `https://a.example/${'x'.repeat(900)}/`, $defs: { c: { $id: 'y'.repeat(200) } }, $ref: '#c' };
+    expect(dropped({ $defs: { nested } })).toEqual({ $defs: { nested: { ...nested, $defs: { c: {} } } } });
+    // Also where it would be kept as it is there once
+    expect(dropped({ 'x-form': { $id: `https://a.example/${letters}`, widget: 'map' } })).toEqual({
+      'x-form': { widget: 'map' },
+    });
+  });
+
   it('leaves a $dynamicRef next to a $ref as it is', () => {
     const both = { $ref: '#a', $dynamicRef: '#a' };
     expect(dropped({ allOf: [{ $dynamicAnchor: 'a' }, { $dynamicAnchor: 'a' }, both] })).toEqual({

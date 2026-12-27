@@ -14,19 +14,15 @@ import type {
 } from './types';
 import { isPresentSchema, isReferenceObject, toJsonSchema } from './types';
 import { MarkedValues, recordLostExamples } from './marked-values';
-import { collectExampleValues } from './parameter-resolver';
+import { collectExampleValues, textOf } from './parameter-resolver';
 import { isSpecObject, ownProperty } from 'openapi-spec';
 
 /**
  * The text describing a response: its `description`, else (OpenAPI 3.2,
- * where `description` is optional) its `summary`. `description` is returned
- * as the document holds it whenever it is present, as before.
+ * where `description` is optional) its `summary`.
  */
-export function responseDescription(response: unknown): unknown {
-  const description = ownProperty(response, 'description');
-  if (description !== undefined) return description;
-  const summary = ownProperty(response, 'summary');
-  return typeof summary === 'string' ? summary : undefined;
+export function responseDescription(response: unknown): string | undefined {
+  return textOf(ownProperty(response, 'description')) ?? textOf(ownProperty(response, 'summary'));
 }
 
 /** A response's status as the output gives it: a code, a range (`'2XX'`), or 0 for `default`. */
@@ -355,7 +351,7 @@ export class ResponseBuilder {
 
     // Add description if not already present
     if (!schema.description && description) {
-      schema.description = description as string;
+      schema.description = description;
     }
 
     // Media-type-level example(s) are more specific than schema-level ones,
