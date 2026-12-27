@@ -387,12 +387,12 @@ describe('applyOverlay', () => {
     });
 
     it('refuses an update that repeats texts to more characters than the limit', () => {
-      const update = Array.from({ length: 101 }, () => 't'.repeat(500_001));
+      const update = Array.from({ length: 101 }, () => 't'.repeat(2_500_001));
       expect(() => applyOverlay(baseDoc(), overlayWith([{ target: '$.info', update }]))).toThrow(
         expect.objectContaining({
           message:
-            'The update of overlay action #0 cannot be copied to apply the overlay: its texts are repeated to more than 50000000 characters',
-          context: { maxRepeatedCharacters: 50_000_000 },
+            'The update of overlay action #0 cannot be copied to apply the overlay: its texts are repeated to more than 250000000 characters',
+          context: { maxRepeatedCharacters: 250_000_000 },
         }),
       );
     });
