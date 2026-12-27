@@ -137,6 +137,18 @@ describe('example: score changes', () => {
     expect(stderr).toMatch(/^Failed to load OpenAPI spec from file: .+\n$/);
   });
 
+  it('fails a build for an issue that costs more than before', () => {
+    const inputs = (typed: number) => {
+      const properties = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`field${i}`, i < typed ? { type: 'string' } : {}]));
+      return shop({ '/orders': { post: createOrder({ type: 'object', properties }) } });
+    };
+    const [better, worse] = [save('better.json', inputs(9)), save('worse.json', inputs(0))];
+    const { status, stdout } = compare(better, worse);
+    expect(status).toBe(1);
+    expect(stdout).toMatch(/ 0 new, 0 solved, \d still open\n\nWorse:\n {2}untyped-inputs, createOrder \(/);
+    expect(compare(worse, better).status).toBe(0);
+  });
+
   it('prints nothing of a spec that a terminal or a CI log would obey', () => {
     const evil = '\u001b[2J\u009b2J\n::error::pwned\n##[error]pwned##vso[task.complete]';
     const operation = { operationId: evil, summary: evil, parameters: [{ name: evil, in: 'query', schema: {} }], responses: {} };

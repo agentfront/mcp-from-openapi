@@ -7,6 +7,7 @@
 import { applyTargetRules, inlineWithin, inliningBudget, type ClientTarget } from './client-targets';
 import { SchemaError } from './errors';
 import { measure } from './json-copy';
+import { once } from './once';
 import { SECURE_MAX_TOTAL_SCHEMA_NODES, positiveOr, truncateWithin, truncationBudget } from './schema-builder';
 import type { JsonSchema, McpOpenAPITool } from './types';
 
@@ -143,12 +144,27 @@ export class RunBudget {
       this.stop(`The generated tools hold more than ${this.maxNodes} schema nodes (maxTotalSchemaNodes)`);
     }
     // Its name, its texts, its mapper, and what it says of servers, security and extensions
-    const others = measure([rest, described, workflow && { ...workflow, inputSchema: undefined }]);
-    if ((this.values += schemas.nodes + others.nodes) > this.maxValues) {
-      this.stop(`The generated tools hold more than ${this.maxValues} values, which maxTotalSchemaNodes limits too`);
+    const steps = workflow?.steps.map((step) => ({ ...step, operation: undefined }));
+    const others = measure([rest, described, workflow && { ...workflow, inputSchema: undefined, steps }]);
+    this.holdValues(schemas.nodes + others.nodes);
+    let text = schemas.text + others.text;
+    // The steps of one operation share it, and each has it once the tool is JSON
+    const sizeOf = once((part: unknown) => measure([part]));
+    for (const step of workflow?.steps ?? []) {
+      if (step.kind !== 'operation') continue;
+      for (const part of Object.values(step.operation)) {
+        const size = sizeOf(part);
+        this.holdValues(size.nodes);
+        text += size.text;
+      }
     }
-    this.holdText(schemas.text + others.text);
+    this.holdText(text);
     this.next();
+  }
+
+  private holdValues(values: number): void {
+    if ((this.values += values) <= this.maxValues) return;
+    this.stop(`The generated tools hold more than ${this.maxValues} values, which maxTotalSchemaNodes limits too`);
   }
 
   private holdText(text: number): void {

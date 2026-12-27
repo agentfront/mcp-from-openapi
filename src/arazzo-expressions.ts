@@ -8,7 +8,8 @@
  * parsed, never evaluated.
  */
 import { ArazzoError } from './errors';
-import { ownProperty } from 'openapi-spec';
+import { describeValue, ownProperty } from 'openapi-spec';
+import { messageText } from './validator';
 import type { ExpressionValueIR, PayloadExpressionIR, RuntimeExpressionAST, RuntimeExpressionType } from './arazzo-types';
 
 const EXACT_ROOTS: Record<string, RuntimeExpressionType> = {
@@ -33,8 +34,30 @@ const DOTTED_ROOTS: Record<string, RuntimeExpressionType> = {
  */
 const KNOWN_ROOT = /^\$(?:(?:url|method|statusCode)$|(?:request|response|message)\.|(?:inputs|outputs|steps|workflows|sourceDescriptions|components)\.)/;
 
+/** A text of the document inside a message, cut, or what another value is. Internal. */
+export function quoted(value: unknown): string {
+  return typeof value === 'string' ? `"${messageText(value)}"` : describeValue(value);
+}
+
+/** Characters of the document's text that the `context` of an error holds at most */
+const LONGEST_CONTEXT = 256;
+/** How many values of a list it holds */
+const LONGEST_LIST = 20;
+
+/** What an error says beside its message, which is texts, lists and objects: cut, with what a terminal obeys as `\uXXXX` */
+function contextOf(value: unknown): unknown {
+  if (typeof value === 'string') return messageText(value, LONGEST_CONTEXT);
+  if (Array.isArray(value)) return value.slice(0, LONGEST_LIST).map(contextOf);
+  return Object.fromEntries(Object.entries(value as object).map(([key, child]) => [key, contextOf(child)]));
+}
+
+/** An error about the document at `path`. A message quotes the document with `quoted`. Internal. */
+export function arazzoError(message: string, path: string, extra?: Record<string, unknown>): ArazzoError {
+  return new ArazzoError(message, contextOf({ path, ...extra }) as Record<string, unknown>);
+}
+
 function fail(message: string, docPath: string, expression: string): never {
-  throw new ArazzoError(message, { path: docPath, expression });
+  throw arazzoError(message, docPath, { expression });
 }
 
 /** RFC 7230 token characters (header names). */
@@ -49,7 +72,7 @@ function parseSourceRef(
   if (rest.startsWith('header.')) {
     const name = rest.slice('header.'.length);
     if (name === '' || !TOKEN.test(name)) {
-      fail(`Invalid header name in runtime expression "${raw}"`, docPath, raw);
+      fail(`Invalid header name in runtime expression ${quoted(raw)}`, docPath, raw);
     }
     return { type: prefix, raw, path: [], source: 'header', name };
   }
@@ -57,7 +80,7 @@ function parseSourceRef(
     const source = rest.startsWith('query.') ? 'query' : 'path';
     const name = rest.slice(source.length + 1);
     if (name === '') {
-      fail(`Empty ${source} parameter name in runtime expression "${raw}"`, docPath, raw);
+      fail(`Empty ${source} parameter name in runtime expression ${quoted(raw)}`, docPath, raw);
     }
     return { type: prefix, raw, path: [], source, name };
   }
@@ -66,13 +89,13 @@ function parseSourceRef(
     if (rest.startsWith('body#')) {
       const pointer = rest.slice('body#'.length);
       if (pointer !== '' && !pointer.startsWith('/')) {
-        fail(`JSON Pointer in "${raw}" must be empty or start with "/"`, docPath, raw);
+        fail(`JSON Pointer in ${quoted(raw)} must be empty or start with "/"`, docPath, raw);
       }
       node.pointer = pointer;
     }
     return node;
   }
-  fail(`Invalid $${prefix} reference "${raw}" — expected header.<name>, query.<name>, path.<name>, or body[#<pointer>]`, docPath, raw);
+  fail(`Invalid $${prefix} reference ${quoted(raw)} — expected header.<name>, query.<name>, path.<name>, or body[#<pointer>]`, docPath, raw);
 }
 
 /**
@@ -87,7 +110,7 @@ export function parseRuntimeExpression(raw: string, docPath = ''): RuntimeExpres
   }
   for (const key of Object.keys(EXACT_ROOTS)) {
     if (raw.startsWith(key) && raw !== key) {
-      fail(`Unexpected characters after "${key}" in runtime expression "${raw}"`, docPath, raw);
+      fail(`Unexpected characters after "${key}" in runtime expression ${quoted(raw)}`, docPath, raw);
     }
   }
 
@@ -103,16 +126,16 @@ export function parseRuntimeExpression(raw: string, docPath = ''): RuntimeExpres
   if (root) {
     const rest = dot === -1 ? '' : raw.slice(dot + 1);
     if (rest === '') {
-      fail(`Runtime expression "${raw}" is missing a name after "${rootToken}."`, docPath, raw);
+      fail(`Runtime expression ${quoted(raw)} is missing a name after "${rootToken}."`, docPath, raw);
     }
     const path = rest.split('.');
     if (path.some((segment) => segment === '' || /\s/.test(segment))) {
-      fail(`Runtime expression "${raw}" contains an empty or whitespace path segment`, docPath, raw);
+      fail(`Runtime expression ${quoted(raw)} contains an empty or whitespace path segment`, docPath, raw);
     }
     return { type: root, raw, path };
   }
 
-  fail(`Invalid runtime expression "${raw}"`, docPath, raw);
+  fail(`Invalid runtime expression ${quoted(raw)}`, docPath, raw);
 }
 
 /**
@@ -149,7 +172,7 @@ export function parseExpressionValue(value: unknown, docPath = ''): ExpressionVa
     }
     const close = value.indexOf('}', open);
     if (close === -1) {
-      fail(`Unterminated "{$" template expression in "${value}"`, docPath, value);
+      fail(`Unterminated "{$" template expression in ${quoted(value)}`, docPath, value);
     }
     parts.push(parseRuntimeExpression(value.slice(open + 1, close), docPath));
     cursor = close + 1;

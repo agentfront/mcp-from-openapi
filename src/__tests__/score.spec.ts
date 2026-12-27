@@ -1772,10 +1772,13 @@ describe('generator.score()', () => {
         Array.from({ length: 5 }, (_, i) => [`/p${i}`, { post: good({ operationId: `p${i}`, summary: `Create an order of the kind ${i}.`, parameters, requestBody }) }]),
       );
       const generator = await OpenAPIToolGenerator.fromJSON(documentOf(paths, { components }));
-      const { length } = await generator.generateTools();
+      // The tools hold 1.2 billion characters, more than a run may by default
+      const options = { maxTotalSchemaNodes: Infinity };
+      await expect(generator.score()).rejects.toThrow('more than 500000000 characters of text');
+      const { length } = await generator.generateTools(options);
 
       const started = Date.now();
-      const report = await generator.score();
+      const report = await generator.score(options);
       expect(report.toolCount).toBe(length);
       expect(report.tokens).toBeGreaterThan(1e8);
       // About 0.1 s. Read whole, the texts take 20 s, and minutes at each use
@@ -1792,8 +1795,8 @@ describe('generator.score()', () => {
           exec.mockRestore();
         }
       };
-      const ofGeneration = await patternsOfLongTexts(() => generator.generateTools());
-      expect(new Set(await patternsOfLongTexts(() => generator.score()))).toEqual(new Set(ofGeneration));
+      const ofGeneration = await patternsOfLongTexts(() => generator.generateTools(options));
+      expect(new Set(await patternsOfLongTexts(() => generator.score(options)))).toEqual(new Set(ofGeneration));
     }, 120_000);
 
     describe('of a small document made to be slow', () => {

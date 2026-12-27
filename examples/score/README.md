@@ -38,7 +38,7 @@ The tools that need it most:
 
 ## Only what a change made worse
 
-A minimum is little help for an API that is far below it. `changes.mjs` compares two versions of a spec and exits with 1 only when an issue is new, so a CI job lets the old ones wait and keeps new ones out:
+A minimum is little help for an API that is far below it. `changes.mjs` compares two versions of a spec and exits with 1 only when an issue is new or costs more points than before, so a CI job lets the old ones wait and keeps new ones out:
 
 ```bash
 git show origin/main:openapi.yaml > before.yaml

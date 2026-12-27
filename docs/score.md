@@ -139,7 +139,7 @@ changes.open.map((issue) => `${issue.name}: ${issue.code}`);
 
 `compareScores(before, after)` compares two reports, so that nobody has to read the old issues again:
 
-- `new` holds the issues only `after` has. A CI job can refuse those and let the old ones wait. [The example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) does it for two versions of a spec: `node examples/score/changes.mjs before.yaml openapi.yaml`.
+- `new` holds the issues only `after` has. A CI job can refuse those, and what `open` has with more points than before, and let the old ones wait. [The example](https://github.com/agentfront/mcp-from-openapi/tree/main/examples/score) does it for two versions of a spec: `node examples/score/changes.mjs before.yaml openapi.yaml`.
 - `solved` holds the issues only `before` has, and `open` those both have. `pointsBefore` says what an open one cost before, as it can have become better or worse.
 - An issue has the `name`, `method`, `path` and `pointer` of its tool. One without them concerns the whole document. Those come first, then most points first.
 - An operation is the same when its method and path are, or else the name of its tool, or else its path without the version and the names of its parameters. So a new `operationId`, a move from `/v1` to `/v2` or an `{id}` that is now an `{orderId}` makes no issue new. The issues of an operation that came are `new`, and `added` lists its pointer. One that went solves nothing: `removed` lists it. Nor does one that makes no tool any more, whose only issue is `no-tool`. A path whose `$ref` was not read stands for all of its operations.
@@ -213,6 +213,7 @@ It has a limit when an input pages through it (`limit`, `page[size]`, `pageToken
 | `invalid-document`     | `error`   | down to 50 | Validation finds an error |
 | `invalid-tool-schemas` | `error`   | down to 50 | A tool has an `invalid-input-schema` or `invalid-output-schema` |
 | `no-operations`        | `error`   | 100        | The document has no operation, or the options select none |
+| `unread-schemas`       | `warning` | 0          | The schemas of some tools were not read, see [What Is Not Read](#what-is-not-read) |
 | `large-tool-set`       | `warning` | 0          | More than 40 tools or 10,000 tokens |
 
 A parameter can be declared on the path instead of the operation, which is what `pointer` names. A message that lists inputs then says so: `id (declared on the path)`. The message of an `invalid-input-schema` or an `invalid-output-schema` names each `$ref` as the document writes it.
@@ -222,9 +223,9 @@ A parameter can be declared on the path instead of the operation, which is what 
 `score()` makes the tools, then reads them: for the largest real APIs that takes 1.1 to 1.4 times as long as `generateTools()` alone. So that a document made to be slow does not take minutes, a few things are taken for right, unread, and cost nothing:
 
 - a `$ref`, `$id` or `$anchor` of more than 1,000 characters (255 for a URI or a `#name` that is not ASCII);
-- the description of a schema, when it has more than 1,000 characters: one that long says something;
+- the description of a schema after its first 1,000 characters: one that long says something, unless those are blank;
 - the start of a path, before its last 1,000 characters;
-- what an input takes and what a response returns, once the document has gone past 300 responses, properties and parts of schemas for each operation, plus 300,000. The largest real APIs we know reach 14% of that.
+- what an input takes and what a response returns, once the document has gone past 300 responses, properties and parts of schemas for each operation, plus 300,000. The largest real APIs we know reach 14% of that. The report then has the issue `unread-schemas`, which names the tools: their score can be too high, and `compareScores` can call an issue solved that was only not read. In CI, treat it as a failure.
 
 And `shared-description` compares descriptions of more than 2,000 characters by their length, their first 1,000 and their last 1,000.
 
