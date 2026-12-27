@@ -8,10 +8,11 @@ import {
   type ParameterSlot,
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
-import { printable } from './errors';
+import { ParseError, printable } from './errors';
 import { readPathKey } from './request-url';
 import { operationTextDiagnostics } from './operation-fields';
 import { schemaFindings } from './schema-findings';
+import { assertBoundedOperations } from './shared-values';
 import {
   LATEST_SPEC_FAMILY,
   SPEC_DIAGNOSTIC_CODES,
@@ -526,16 +527,33 @@ export class Validator {
    * factories.
    */
   async validate(document: object): Promise<ValidationResult> {
-    return this.validateFor(document, true);
+    const refused = this.sharedValuesError(document);
+    return refused === undefined ? this.validateFor(document, true) : { valid: false, errors: [refused] };
   }
 
-  /** `validate`, for requests that go to the document's servers or not */
-  private async validateFor(document: object, usesServers: boolean): Promise<ValidationResult> {
-    // Any object is accepted; read it as an OpenAPI document
-    const doc = document as OpenAPIDocument;
-    const version = detectSpecVersion(document);
+  /**
+   * `TOO_MANY_SHARED_VALUES`: the operations of `document` share so many values that reading them for each one could
+   * take minutes, as only objects several places hold can say (a YAML alias, a `$ref` already replaced by what it
+   * names). The generator refuses the same documents (`assertBoundedOperations`), with a `ParseError`.
+   */
+  private sharedValuesError(document: unknown): ValidationErrorDetail | undefined {
+    const doc = asDocument(document);
+    const context = this.contextOf(doc, true);
+    try {
+      assertBoundedOperations(doc, context.layout, (value) => this.resolveParameterRef(value, context), false);
+      return undefined;
+    } catch (error: unknown) {
+      /* c8 ignore next -- it throws nothing else */
+      if (!(error instanceof ParseError)) throw error;
+      return { message: error.message, path: '/paths', code: 'TOO_MANY_SHARED_VALUES' };
+    }
+  }
+
+  /** What `validateFor` reads and fills for `doc` */
+  private contextOf(doc: OpenAPIDocument, usesServers: boolean): ValidationContext {
+    const version = detectSpecVersion(doc);
     const swagger = version.family === '2.0';
-    const context: ValidationContext = {
+    return {
       version,
       profile: getSpecProfile(version.family) ?? SPEC_PROFILES[LATEST_SPEC_FAMILY],
       swagger,
@@ -547,7 +565,13 @@ export class Validator {
       warnings: new FindingList('warnings'),
       operationIds: new Set(),
     };
-    const { errors, warnings } = context;
+  }
+
+  /** `validate`, for requests that go to the document's servers or not */
+  private async validateFor(document: object, usesServers: boolean): Promise<ValidationResult> {
+    const doc = asDocument(document);
+    const context = this.contextOf(doc, usesServers);
+    const { version, swagger, errors, warnings } = context;
 
     // Check OpenAPI version
     const versionProblem = versionError(version);
@@ -556,7 +580,7 @@ export class Validator {
 
     // `$self` (3.2 and later): a URI reference without a fragment. In an
     // older document it is not read, which the generator reports too
-    const self = readSelfField(document, version);
+    const self = readSelfField(doc, version);
     if (self.kind === 'invalid') errors.push(toError(self.diagnostic));
     else if (self.kind === 'not-read' && self.diagnostic !== undefined) warnings.push(toFinding(self.diagnostic));
 
@@ -659,7 +683,7 @@ export class Validator {
     }
 
     // Last, so they never take the place of another warning in a list that is cut
-    const findings = schemaFindings(document);
+    const findings = schemaFindings(doc);
     warnings.pushAll(findings.filter(({ severity }) => severity !== 'info'));
 
     const result: ValidationResult = {
@@ -1207,6 +1231,11 @@ export class Validator {
       warnings.push(toFinding(duplicateParameterDiagnostic(dropped, kept, pointer)));
     }
   }
+}
+
+/** Any value is accepted: one that is no object is read as an empty document, which declares no version */
+function asDocument(document: unknown): OpenAPIDocument {
+  return (isSpecObject(document) ? document : {}) as OpenAPIDocument;
 }
 
 /**

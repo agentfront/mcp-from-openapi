@@ -2,6 +2,7 @@
  * Tests for Validator class
  */
 
+import { OpenAPIToolGenerator } from '../generator';
 import { Validator } from '../validator';
 import { swagger2SkippedOperations } from 'openapi-spec';
 import { LEGACY_PATH_KEY_MAX_LENGTH, MAX_DIAGNOSTICS } from '../types';
@@ -1563,6 +1564,55 @@ describe('version-aware validation (issue #55)', () => {
       }
       expect(result.warnings!.map((w) => w.code)).toEqual(['INVALID_PARAMETER_CONTENT', 'DUPLICATE_PARAMETER']);
     });
+  });
+
+  describe('documents whose operations share values', () => {
+    const query = (name: string) => ({ name, in: 'query', schema: { type: 'string' } });
+    const parameters = Array.from({ length: 800 }, (_, i) => query(`q${i}`));
+    const message = 'The operations of the document share more than 500000 values';
+    const refused = {
+      valid: false,
+      errors: [{ code: 'TOO_MANY_SHARED_VALUES', path: '/paths', message: expect.stringContaining(message) }],
+    };
+    const shared = (count: number, pathItem: object) =>
+      doc('3.1.0', Object.fromEntries(Array.from({ length: count }, (_, i) => [`/p${i}`, pathItem])));
+
+    it('refuses one whose shared values are read again too often, as the generator does', async () => {
+      const pathItem = { parameters, get: { operationId: 'a', responses: ok } };
+      expect(await validate(shared(800, pathItem))).toEqual(refused);
+      expect(await validate(shared(800, { get: { operationId: 'a', responses: ok, parameters } }))).toEqual(refused);
+      const generator = await OpenAPIToolGenerator.fromJSON({
+        ...doc('3.1.0', Object.fromEntries(Array.from({ length: 800 }, (_, i) => [`/p${i}`, { $ref: '#/components/pathItems/P' }]))),
+        components: { pathItems: { P: pathItem } },
+      });
+      await expect(generator.validate()).rejects.toThrow(message);
+    });
+
+    it('validates each place of what is shared less', async () => {
+      const result = await validate(shared(3, { parameters: [query('a'), query('a')], get: { responses: ok } }));
+      expect(result.valid).toBe(true);
+      expect(result.warnings?.map(({ code, path }) => [code, path])).toEqual(
+        [0, 1, 2].flatMap((i) => [
+          ['DUPLICATE_PARAMETER', `/paths/~1p${i}/parameters/0`],
+          ['NO_OPERATION_ID', `/paths//p${i}/get/operationId`],
+        ]),
+      );
+    });
+
+    it('follows a local parameter reference, and leaves any other', async () => {
+      const refs = [{ $ref: '#/components/parameters/id' }, { $ref: 'other.yaml#/x' }];
+      const paths = { '/a/{id}': { get: { operationId: 'a', parameters: refs, responses: { 200: { $ref: '#/components/responses/R' } } } } };
+      const components = { parameters: { id: { name: 'id', in: 'path', required: true, schema: {} } }, responses: { R: ok[200] } };
+      expect(await validate(doc('3.1.0', paths, { components }))).toEqual(VALID);
+    });
+  });
+
+  it('reads a value that is no object as an empty document', async () => {
+    const empty = await validate({});
+    expect(empty.errors?.map(({ code }) => code)).toEqual(['MISSING_OPENAPI_VERSION', 'MISSING_INFO']);
+    for (const value of [null, undefined, 'openapi: 3.1.0', 3, []]) {
+      expect(await validate(value as unknown as object)).toEqual(empty);
+    }
   });
 
   describe('bounded findings on hostile documents', () => {
