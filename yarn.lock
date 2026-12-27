@@ -3490,6 +3490,13 @@ __metadata:
     zod: "npm:^4.0.0"
   peerDependencies:
     zod: ^4.0.0
+  dependenciesMeta:
+    "@swc/core":
+      built: true
+    esbuild:
+      built: true
+    unrs-resolver:
+      built: true
   languageName: unknown
   linkType: soft
 

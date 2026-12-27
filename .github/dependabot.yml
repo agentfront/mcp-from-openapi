@@ -6,6 +6,9 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    # A version published a few days ago or less can be a hijacked one. Security updates do not wait
+    cooldown:
+      default-days: 5
     groups:
       dev-dependencies:
         dependency-type: "development"
@@ -25,6 +28,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 5
     # One pull request per directory: steps of one action (codeql-action init and analyze)
     # must move together, or CodeQL refuses to run
     groups:
