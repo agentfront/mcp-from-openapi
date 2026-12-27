@@ -141,14 +141,21 @@ function sanitizeMeta(value: unknown, budget: CopyBudget): Record<string, unknow
 
 /**
  * Whether an icon source URI matches the documented `ToolIcon.src` scheme
- * contract (`https:` or `data:` only, case-insensitive). Shared by extension
+ * contract (`https:`, or `data:` that says it is an image; case-insensitive). Shared by extension
  * icon sanitization and the generator's `info['x-logo']` inheritance.
  */
 export function isAllowedIconSrc(src: string): boolean {
-  return /^(?:https|data):/i.test(src);
+  return /^(?:https:|data:image\/)/i.test(src);
 }
 
-/** Keep only well-formed icon entries: objects with an `https:`/`data:`
+/** The icons a tool may have: a client shows one, in the size and theme it needs */
+const MAX_ICONS = 32;
+
+/** A media type without parameters, and one entry of `sizes` (`48x48`, `any`): neither holds a control character */
+const MEDIA_TYPE = /^[\w.+-]{1,64}\/[\w.+-]{1,64}$/;
+const ICON_SIZE = /^[\x20-\x7e]{1,64}$/;
+
+/** Keep only well-formed icon entries, at most `MAX_ICONS`: objects with an `https:`/`data:`
  * string `src`, copying just the MCP icon fields (`src`, `mimeType`, `sizes`). */
 function sanitizeIcons(value: unknown): ToolIcon[] | undefined {
   if (!Array.isArray(value)) {
@@ -156,14 +163,15 @@ function sanitizeIcons(value: unknown): ToolIcon[] | undefined {
   }
   const icons: ToolIcon[] = [];
   for (const entry of value) {
+    if (icons.length === MAX_ICONS) break;
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const raw = entry as Record<string, unknown>;
     if (typeof raw['src'] !== 'string' || !isAllowedIconSrc(raw['src'])) continue;
     const icon: ToolIcon = { src: raw['src'] };
-    if (typeof raw['mimeType'] === 'string') {
+    if (typeof raw['mimeType'] === 'string' && MEDIA_TYPE.test(raw['mimeType'])) {
       icon.mimeType = raw['mimeType'];
     }
-    if (Array.isArray(raw['sizes']) && raw['sizes'].every((s) => typeof s === 'string')) {
+    if (Array.isArray(raw['sizes']) && raw['sizes'].length <= MAX_ICONS && raw['sizes'].every((s) => typeof s === 'string' && ICON_SIZE.test(s))) {
       icon.sizes = [...(raw['sizes'] as string[])];
     }
     icons.push(icon);

@@ -57,7 +57,7 @@ const LONGEST_NAME = 100;
  */
 const READS_PER_OPERATION = 300;
 
-/** The description of a schema of more characters is not read: one that long says something */
+/** What is read of the start of a description or a path */
 const LONGEST_READ = 1000;
 
 /** Tool count and total tokens past which agents choose worse (the defaults of `analyzeToolSet`) */
@@ -182,8 +182,8 @@ interface Run {
   isSwagger2: boolean;
   /** Whether a client target closed the objects of the tools: one that names no property then takes only `{}` */
   closesObjects: boolean;
-  /** For each tool, the names of all that have its description */
-  sameDescription: ReadonlyMap<McpOpenAPITool, string[]>;
+  /** For each tool, the start of its description and the names of all that have it */
+  descriptions: ReadonlyMap<McpOpenAPITool, { start: string; names: string[] }>;
   /** What is left to read of the document and its tools (`READS_PER_OPERATION`) */
   reads: Reads;
   /** For the schema of a body, whether a property leads back to it (`leadsBack`) */
@@ -240,6 +240,10 @@ export const CHECKS = {
   'no-operations': {
     severity: 'error',
     hint: 'Add operations under paths, or select more of them: deprecated ones are left out by default.',
+  },
+  'unread-schemas': {
+    severity: 'warning',
+    hint: 'Make large schemas smaller, above all those many operations use, or score the document in parts.',
   },
   'large-tool-set': {
     severity: 'warning',
@@ -436,23 +440,33 @@ const startOf = (text: string): string => text.slice(0, 200);
  * tool.
  */
 const copyOf = (text: string): string => ` ${text}`;
+/** `text` cut from a longer one as a text of its own: V8 keeps a cut as a view of all it was cut from */
+const ownText = (text: string): string => ['', text, ''].join(' ').slice(1, -1);
 /** Its first characters, without the blanks before them */
-const startOfShown = (text: string, length = 200): string => copyOf(text).slice(1, LONGEST_READ + 1).trimStart().slice(0, length);
+const startOfShown = (text: string, length = LONGEST_READ): string =>
+  ownText(copyOf(text).slice(1, LONGEST_READ + 1).trimStart().slice(0, length));
 
 /** The length of a short text. A character of Chinese, Japanese or Korean says at least as much as two letters. */
 const lengthOf = (text: string): number =>
   text.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu, 'xx').length;
 
-/**
- * The description of a tool as the key of a map: of a long one its length and
- * its two ends. Engines tell texts past 16,383 characters apart only by
- * comparing them.
- */
-function keyOf(text: string): string {
-  if (text.length <= 2000) return text;
+/** What a report reads of the description of a tool, which can be endless and the same in every tool */
+interface ShownText {
+  /**
+   * The key for it in a map: of a long one its length and its two ends.
+   * Engines tell texts past 16,383 characters apart only by comparing them.
+   */
+  key: string;
+  /** Its first characters, without the blanks before them */
+  start: string;
+}
+
+function readShown(text: string): ShownText {
+  if (text.length <= 2 * LONGEST_READ) return { key: text, start: startOfShown(text) };
   const copy = copyOf(text);
+  const start = copy.slice(1, LONGEST_READ + 1);
   // Not a template, which would keep the copy
-  return [text.length, copy.slice(1, 1001), copy.slice(-1000)].join(' ');
+  return { key: [text.length, start, copy.slice(-LONGEST_READ)].join(' '), start: ownText(start.trimStart()) };
 }
 
 /** `pageToken`, `page[token]` and `Page-Token` as `page_token` */
@@ -658,8 +672,9 @@ const isDetailed = (schema: unknown, reads = UNLIMITED): boolean => propertiesOf
 function takesAnything(schema: unknown, match: Run['match']): boolean {
   const description = ownProperty(schema, 'description');
   if (typeof description !== 'string') return false;
-  if (description.length > LONGEST_READ) return true;
-  const text = startOfShown(description, LONGEST_READ);
+  const text = startOfShown(description);
+  // One that long says something, unless it only looks long
+  if (description.length > LONGEST_READ) return text !== '';
   return match(TAKES_ANYTHING, text) !== null && !text.includes(TRUNCATION_NOTE);
 }
 
@@ -726,8 +741,7 @@ function isDescribed(root: unknown, name: string, run: Run): boolean {
     if (isReferenceObject(schema)) return true;
     const description = ownProperty(schema, 'description');
     if (typeof description !== 'string') continue;
-    if (description.length > LONGEST_READ) return true;
-    const letters = run.lettersOf(startOfShown(description, LONGEST_READ));
+    const letters = run.lettersOf(startOfShown(description));
     if (letters !== '' && letters !== run.lettersOf(startOf(name))) return true;
   }
   return false;
@@ -752,7 +766,7 @@ function isCredential(
   if (text.includes(`_${name}_`)) return false;
   if (run.match(AMBIGUOUS_NAME, name)) {
     const description = ownProperty(schema, 'description');
-    return typeof description === 'string' && run.match(CREDENTIAL_TEXT, startOfShown(description)) !== null;
+    return typeof description === 'string' && run.match(CREDENTIAL_TEXT, startOfShown(description, 200)) !== null;
   }
   if (match === null || match[1] !== undefined) return false;
   // An app has both. Alone it is the secret of one thing, such as a payment
@@ -791,7 +805,7 @@ interface ToolInputs {
 function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): ToolInputs {
   const isTyped = (schema: unknown): boolean => !isOpen(schema, run.closesObjects, run);
   const about = {
-    text: `_${snakeCase(startOfShown(tool.description))}_`,
+    text: `_${snakeCase(run.descriptions.get(tool)!.start)}_`,
     asksFor: once((name: string) => tool.mapper.some(({ key }) => run.namesOf(startOf(key))[0] === name)),
   };
   const holdsBody = (mapping: ParameterMapper, property: string): boolean =>
@@ -855,8 +869,9 @@ function readInputs({ tool, path, pathItem, entry }: ToolOperation, run: Run): T
 const leadsOut = (references: string[]): string =>
   `has a $ref to something outside it, which no client can follow: ${listNames(references, LONGEST_NAME)}.`;
 
-function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { options, sameDescription }: Run): ScoreIssue[] {
+function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { options, descriptions }: Run): ScoreIssue[] {
   const { operation } = entry;
+  const { start, names } = descriptions.get(tool)!;
   const issues: ScoreIssue[] = [];
   const overrides = extractExtensionSettings(operation);
 
@@ -870,7 +885,6 @@ function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { opti
       issues.push(issue('vague-description', 5, message));
     }
     // Names one: listing the others for each tool would be quadratic
-    const names = sameDescription.get(tool)!;
     const other = names.find((name) => name !== tool.name);
     if (other !== undefined) {
       const message = `${names.length - 1} other tool(s) have the same description, such as '${other}'.`;
@@ -898,10 +912,10 @@ function discoveryIssues({ tool, takenName, path, entry }: ToolOperation, { opti
 
   // An author who sets the annotation has answered the question
   const isInferred = overrides.annotations?.readOnlyHint === undefined;
-  if (tool.annotations?.readOnlyHint && isInferred && CHANGES_SOMETHING.test(startOfShown(tool.description))) {
+  if (tool.annotations?.readOnlyHint && isInferred && CHANGES_SOMETHING.test(startOf(start))) {
     const message =
       `The tool says it is read-only, as its method is ${wireMethod(entry.method)}, so a client can run it without asking. ` +
-      `Its description says it changes something: '${messageText(startOfShown(tool.description, 201), 200)}'.`;
+      `Its description says it changes something: '${messageText(start, 200)}'.`;
     issues.push(issue('unsafe-get', 10, message));
   }
   return issues;
@@ -1281,12 +1295,13 @@ export function scoreOperations(
   isSwagger2: boolean,
 ): ScoreReport {
   const namesWith = once((_description: string): string[] => []);
-  const sameDescription = new Map<McpOpenAPITool, string[]>();
+  const descriptions = new Map<McpOpenAPITool, { start: string; names: string[] }>();
   for (const { tool } of operations) {
     if (tool === undefined) continue;
-    const names = namesWith(keyOf(tool.description));
+    const { key, start } = readShown(tool.description);
+    const names = namesWith(key);
     names.push(tool.name);
-    sameDescription.set(tool, names);
+    descriptions.set(tool, { start, names });
   }
 
   // As if there were 1,000 more, so that a small document can have a large response
@@ -1298,7 +1313,7 @@ export function scoreOperations(
     options,
     isSwagger2,
     closesObjects,
-    sameDescription,
+    descriptions,
     reads,
     leadsBack: once((body) => {
       const properties = propertiesOf(body, reads);
@@ -1312,7 +1327,12 @@ export function scoreOperations(
     ...names,
     referenceTexts: referenceTexts(),
   };
-  const tools = operations.map((operation) => scoreOperation(operation, run));
+  const unread: ToolScore[] = [];
+  const tools = operations.map((operation) => {
+    const score = scoreOperation(operation, run);
+    if (operation.tool !== undefined && reads.left <= 0) unread.push(score);
+    return score;
+  });
   const sum = (value: (tool: ToolScore) => number): number => tools.reduce((total, tool) => total + value(tool), 0);
   const mean = (value: (tool: ToolScore) => number): number => sum(value) / Math.max(1, tools.length);
   const toolNames = (some: ToolScore[]): string[] => some.flatMap(({ name }) => name ?? []);
@@ -1346,6 +1366,12 @@ export function scoreOperations(
   }
   if (tools.length === 0) {
     addError(issue('no-operations', 100, 'No operation is left to make a tool of.'), 0);
+  }
+  if (unread.length > 0) {
+    const message =
+      `The inputs and responses of ${unread.length} of ${toolCount} tool(s) were not read to the end, as reading them ` +
+      `all could take minutes, so the score can be too high: ${listNames(toolNames(unread))}.`;
+    issues.push(issue('unread-schemas', 0, message));
   }
   if (toolCount > MANY_TOOLS || tokens > MANY_TOKENS) {
     const message =

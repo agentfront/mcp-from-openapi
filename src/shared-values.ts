@@ -80,13 +80,13 @@ export function assertBoundedOperations(
 ): void {
   const maxCopied = Math.max(maxSchemaNodes, DEFAULT_MAX_SCHEMA_NODES);
   let repeated = 0;
-  const repeat = (values: number, cost = 1): void => {
-    if (values > SMALL) repeated += values * cost;
+  const repeat = (values: number, cost = 1, free = SMALL): void => {
+    if (values > free) repeated += values * cost;
     if (repeated <= MAX_REPEATED_VALUES) return;
     throw new ParseError(
       `The operations of the document share more than ${MAX_REPEATED_VALUES} values, which are read again for each of ` +
-        'them: what many $refs name, such as a path item, a request body or a response, or the servers and security ' +
-        'of the document',
+        'them: what many $refs name, such as a path item, a request body or a response, or the path, parameters, servers ' +
+        'and security that operations have together',
       { maxRepeatedValues: MAX_REPEATED_VALUES },
     );
   };
@@ -99,7 +99,8 @@ export function assertBoundedOperations(
     let sizes = readings.get(reading);
     if (sizes === undefined) readings.set(reading, (sizes = new Map()));
     const known = sizes.get(object);
-    if (known !== undefined) repeat(known, reading === ITS_SERVERS ? OF_SERVERS : 1);
+    // The parameters of a path item are merged with those of each operation, also the ones that are no input of its tool
+    if (known !== undefined) repeat(known, reading === ITS_SERVERS ? OF_SERVERS : 1, reading === ITS_PARAMETERS ? 0 : SMALL);
     const size = known ?? count();
     sizes.set(object, size);
     return size;
@@ -184,6 +185,6 @@ export function assertBoundedOperations(
       return size;
     });
     // A tool also has the path in its name, and the path is the same for each of its operations
-    for (let index = 1; index < operations.length; index++) repeat(textSize(path));
+    if (operations.length > 1) repeat((operations.length - 1) * textSize(path), 1, 0);
   }
 }

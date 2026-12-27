@@ -588,7 +588,7 @@ describe('fromArazzo limits what all tools of a document hold together', () => {
       keep.mockRestore();
     }
     // The tool of the step, then the one of the workflow
-    expect(limits).toEqual([Infinity, Infinity, 10_000_000, 10_000_000, 7, 7]);
+    expect(limits).toEqual([10_000_000, 10_000_000, 10_000_000, 10_000_000, 7, 7]);
   });
 
   it('refuses text that would be written again for a declaration or a client target', async () => {

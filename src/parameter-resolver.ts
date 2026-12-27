@@ -135,6 +135,9 @@ export interface ParameterAnalysis {
   querystring?: QuerystringProblem;
 }
 
+/** A name and location up to this long are their own identity; JSON text, that of a longer one, begins with no digit */
+const LONGEST_PLAIN_IDENTITY = 200;
+
 /**
  * The identity of a parameter (`name` and `in`), bounded in length;
  * `undefined` when it has none. A header name is compared without regard to
@@ -147,6 +150,7 @@ export function parameterIdentity(parameter: unknown): string | undefined {
   const location = parameter['in'];
   if (typeof name !== 'string' || typeof location !== 'string') return undefined;
   const key = location === 'header' ? name.toLowerCase() : name;
+  if (key.length + location.length <= LONGEST_PLAIN_IDENTITY) return `${location.length} ${location}${key}`;
   // Bounded: a set of long strings of one length hashes into one bucket
   return diagnosticKey({ severity: 'info', code: '', message: JSON.stringify([location, key]) });
 }

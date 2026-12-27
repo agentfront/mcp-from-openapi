@@ -2005,9 +2005,11 @@ export interface GenerateOptions {
 
   /**
    * The most schema nodes all generated tools may hold together (input, output and stream item schemas).
-   * Past it generation stops with a `SchemaError`. Unlimited by default; `SECURE_MAX_TOTAL_SCHEMA_NODES`
-   * for a generator loaded with `secureDefaults: true`. A limit also bounds what making the schemas takes,
-   * and the text the tools hold (see `docs/configuration.md`).
+   * Past it generation stops with a `SchemaError`. It also bounds what making the schemas takes, and what
+   * else and how much text the tools hold (see `docs/configuration.md`). By default it is
+   * `SECURE_MAX_TOTAL_SCHEMA_NODES`, or 6 for each character of the document when that is more; for a
+   * generator loaded with `secureDefaults: true` it is never more. `Infinity` turns it off; any other value
+   * that is not a positive number is read as none given.
    */
   maxTotalSchemaNodes?: number;
 

@@ -17,7 +17,7 @@ import {
   normalizeToolName,
 } from './generator';
 import { ArazzoError, ParseError, SchemaError } from './errors';
-import { collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression } from './arazzo-expressions';
+import { arazzoError, collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression, quoted } from './arazzo-expressions';
 import { inferAnnotationsFromMethod } from './annotations';
 import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
 import { workflowInputFindings } from './schema-findings';
@@ -42,7 +42,9 @@ import {
 import { OTHER_DOCUMENT_REFERENCE, fragmentPointerTokens, referenceFollower } from './base-uri';
 import { MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
 import { operationOrigins, valueComparer } from './operation-origins';
+import { listNames } from './lint';
 import { runBudget, shareRunBudget, type RunBudget } from './run-budget';
+import { messageText } from './validator';
 import { parseYamlText } from './yaml-document';
 import type {
   GenerateOptions,
@@ -136,7 +138,7 @@ export interface FromArazzoOptions {
    * `fromURL`/`fromFile`) and passed in `sources` as a generator. A
    * `documentUri` here throws an `ArazzoError`.
    */
-  loadOptions?: Pick<LoadOptions, 'dereference' | 'validate' | 'baseUrl' | 'overlays'>;
+  loadOptions?: Pick<LoadOptions, 'dereference' | 'validate' | 'baseUrl' | 'overlays' | 'secureDefaults' | 'refResolution'>;
 
   /**
    * Called with each finding while the workflows are made, since
@@ -165,7 +167,7 @@ const PARAMETER_LOCATIONS: readonly string[] = ['path', 'query', 'header', 'cook
 const OUTPUT_DERIVATION_MAX_DEPTH = 8;
 
 function err(message: string, path: string, extra?: Record<string, unknown>): never {
-  throw new ArazzoError(message, { path, ...extra });
+  throw arazzoError(message, path, extra);
 }
 
 // ---------------------------------------------------------------------------
@@ -186,9 +188,7 @@ function toPlainJson(value: unknown): unknown {
   } catch (error: unknown) {
     /* c8 ignore next -- JSON.stringify only throws Error instances */
     const message = error instanceof Error ? error.message : String(error);
-    throw new ArazzoError(`Arazzo document must be JSON-serializable (acyclic, bounded depth): ${message}`, {
-      path: '',
-    });
+    throw arazzoError(`Arazzo document must be JSON-serializable (acyclic, bounded depth): ${messageText(message)}`, '');
   }
 }
 
@@ -200,7 +200,7 @@ function parseArazzoInput(input: ArazzoDocument | string): ArazzoDocument {
     } catch (error: unknown) {
       /* c8 ignore next -- yaml only throws Error instances */
       const message = error instanceof Error ? error.message : String(error);
-      throw new ArazzoError(`Failed to parse Arazzo document: ${message}`, { path: '' });
+      throw arazzoError(`Failed to parse Arazzo document: ${messageText(message)}`, '');
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       err('Arazzo document must be an object', '');
@@ -212,6 +212,16 @@ function parseArazzoInput(input: ArazzoDocument | string): ArazzoDocument {
   }
   // Never mutate caller input (components inlining edits the tree)
   return toPlainJson(input) as ArazzoDocument;
+}
+
+/** Refuses a field that is there and holds no text. An empty `description:` of YAML is `null`, and as good as none. */
+function validateTexts(owner: object, fields: readonly string[], path: string): void {
+  for (const field of fields) {
+    const value = ownProperty(owner, field);
+    if (value === undefined || typeof value === 'string') continue;
+    if (value === null && (field === 'summary' || field === 'description')) delete (owner as Record<string, unknown>)[field];
+    else err(`"${field}" must be a string, found ${quoted(value)}`, `${path}/${field}`);
+  }
 }
 
 function validateCriteria(criteria: unknown, path: string): void {
@@ -232,7 +242,7 @@ function validateCriteria(criteria: unknown, path: string): void {
     if (type !== undefined) {
       if (typeof type === 'string') {
         if (!['simple', 'regex', 'jsonpath', 'xpath'].includes(type)) {
-          err(`Unknown criterion type "${type}"`, cPath);
+          err(`Unknown criterion type ${quoted(type)}`, cPath);
         }
         effectiveType = type;
       } else if (type && typeof type === 'object') {
@@ -282,8 +292,9 @@ function validateActionObject(action: ArazzoSuccessAction | ArazzoFailureAction,
   }
   const allowed = kind === 'success' ? ['end', 'goto'] : ['end', 'retry', 'goto'];
   if (!allowed.includes(act.type)) {
-    err(`Invalid ${kind}-action type "${String(act.type)}" (allowed: ${allowed.join(', ')})`, aPath);
+    err(`Invalid ${kind}-action type ${quoted(act.type)} (allowed: ${allowed.join(', ')})`, aPath);
   }
+  validateTexts(act, ['workflowId', 'stepId'], aPath);
   const targets = [act.workflowId, act.stepId].filter((t) => t !== undefined).length;
   if (act.type === 'goto' && targets !== 1) {
     err('A "goto" action requires exactly one of "workflowId" or "stepId"', aPath);
@@ -322,7 +333,7 @@ function validateParameters(
     const param = parameter as ArazzoParameter;
     const key = `${param.name} ${param.in ?? ''}`;
     if (seen.has(key)) {
-      err(`Duplicate parameter "${param.name}"${param.in ? ` (in: ${param.in})` : ''}`, pPath);
+      err(`Duplicate parameter ${quoted(param.name)}${param.in ? ` (in: ${param.in})` : ''}`, pPath);
     }
     seen.add(key);
   });
@@ -335,16 +346,16 @@ function validateParameterObject(param: ArazzoParameter, requireIn: boolean | un
   }
   const paramName = param.name;
   if (!('value' in param)) {
-    err(`Parameter "${paramName}" requires a "value"`, pPath);
+    err(`Parameter ${quoted(paramName)} requires a "value"`, pPath);
   }
   if (param.in !== undefined && !PARAMETER_LOCATIONS.includes(param.in)) {
-    err(`Invalid parameter location "${String(param.in)}"`, pPath);
+    err(`Invalid parameter location ${quoted(param.in)}`, pPath);
   }
   if (requireIn === true && param.in === undefined) {
-    err(`Parameter "${param.name}" on an operation step requires "in"`, pPath);
+    err(`Parameter ${quoted(param.name)} on an operation step requires "in"`, pPath);
   }
   if (requireIn === false && param.in !== undefined) {
-    err(`Parameter "${param.name}" on a workflowId step must not specify "in"`, pPath);
+    err(`Parameter ${quoted(param.name)} on a workflowId step must not specify "in"`, pPath);
   }
 }
 
@@ -355,17 +366,17 @@ function validateOutputs(outputs: unknown, path: string): void {
   }
   for (const [key, value] of Object.entries(outputs)) {
     if (!OUTPUT_KEY_PATTERN.test(key)) {
-      err(`Invalid output name "${key}"`, `${path}/${key}`);
+      err(`Invalid output name ${quoted(key)}`, `${path}/${key}`);
     }
     if (typeof value !== 'string') {
-      err(`Output "${key}" must be a runtime expression string`, `${path}/${key}`);
+      err(`Output ${quoted(key)} must be a runtime expression string`, `${path}/${key}`);
     }
   }
 }
 
 function validateDocument(doc: ArazzoDocument): void {
   if (typeof doc.arazzo !== 'string' || !VERSION_PATTERN.test(doc.arazzo)) {
-    err(`Unsupported arazzo version "${String(doc.arazzo)}" (expected 1.0.x)`, '/arazzo');
+    err(`Unsupported arazzo version ${quoted(doc.arazzo)} (expected 1.0.x)`, '/arazzo');
   }
   if (!doc.info || typeof doc.info !== 'object' || typeof doc.info.title !== 'string' || typeof doc.info.version !== 'string') {
     err('"info" requires string "title" and "version"', '/info');
@@ -380,13 +391,13 @@ function validateDocument(doc: ArazzoDocument): void {
       err('Source description requires a "name" matching [A-Za-z0-9_-]+', sPath);
     }
     if (typeof source.url !== 'string' || source.url === '') {
-      err(`Source "${source.name}" requires a string "url"`, sPath);
+      err(`Source ${quoted(source.name)} requires a string "url"`, sPath);
     }
     if (source.type !== undefined && source.type !== 'openapi' && source.type !== 'arazzo') {
-      err(`Source "${source.name}" has invalid type "${String(source.type)}"`, sPath);
+      err(`Source ${quoted(source.name)} has invalid type ${quoted(source.type)}`, sPath);
     }
     if (sourceNames.has(source.name)) {
-      err(`Duplicate source description name "${source.name}"`, sPath);
+      err(`Duplicate source description name ${quoted(source.name)}`, sPath);
     }
     sourceNames.add(source.name);
   });
@@ -401,12 +412,13 @@ function validateDocument(doc: ArazzoDocument): void {
       err('Workflow requires a "workflowId" matching [A-Za-z0-9_-]+', wPath);
     }
     if (workflowIds.has(workflow.workflowId)) {
-      err(`Duplicate workflowId "${workflow.workflowId}"`, wPath);
+      err(`Duplicate workflowId ${quoted(workflow.workflowId)}`, wPath);
     }
     workflowIds.add(workflow.workflowId);
+    validateTexts(workflow, ['summary', 'description'], wPath);
 
     if (!Array.isArray(workflow.steps) || workflow.steps.length === 0) {
-      err(`Workflow "${workflow.workflowId}" requires a non-empty "steps" array`, `${wPath}/steps`);
+      err(`Workflow ${quoted(workflow.workflowId)} requires a non-empty "steps" array`, `${wPath}/steps`);
     }
     validateParameters(workflow.parameters, undefined, `${wPath}/parameters`);
     validateActions(workflow.successActions, 'success', `${wPath}/successActions`);
@@ -420,13 +432,14 @@ function validateDocument(doc: ArazzoDocument): void {
         err('Step requires a "stepId" matching [A-Za-z0-9_-]+', sPath);
       }
       if (stepIds.has(step.stepId)) {
-        err(`Duplicate stepId "${step.stepId}" in workflow "${workflow.workflowId}"`, sPath);
+        err(`Duplicate stepId ${quoted(step.stepId)} in workflow ${quoted(workflow.workflowId)}`, sPath);
       }
       stepIds.add(step.stepId);
 
+      validateTexts(step, ['operationId', 'operationPath', 'workflowId', 'description'], sPath);
       const kinds = [step.operationId, step.operationPath, step.workflowId].filter((k) => k !== undefined).length;
       if (kinds !== 1) {
-        err(`Step "${step.stepId}" requires exactly one of "operationId", "operationPath", or "workflowId"`, sPath);
+        err(`Step ${quoted(step.stepId)} requires exactly one of "operationId", "operationPath", or "workflowId"`, sPath);
       }
       validateParameters(step.parameters, step.workflowId !== undefined ? false : true, `${sPath}/parameters`);
       validateCriteria(step.successCriteria, `${sPath}/successCriteria`);
@@ -474,13 +487,13 @@ function resolveReusable<T>(
   }
   const ast = parseRuntimeExpression(reusable.reference, path);
   if (ast.type !== 'components' || ast.path.length < 2 || ast.path[0] !== expectedGroup) {
-    err(`Reference "${reusable.reference}" must point at $components.${expectedGroup}.<name>`, path);
+    err(`Reference ${quoted(reusable.reference)} must point at $components.${expectedGroup}.<name>`, path);
   }
   // Component names may legally contain dots (`my.org.petId`) — re-join
   const name = ast.path.slice(1).join('.');
   const target = ownComponent(components?.[expectedGroup], name);
   if (!target) {
-    err(`Unknown reference "$components.${expectedGroup}.${name}"`, path);
+    err(`Unknown reference "$components.${expectedGroup}.${messageText(name)}"`, path);
   }
   // Each use has a copy of its own, so a few hundred kilobytes could fill the memory
   const size = reused.sizes.get(target) ?? copySize(target);
@@ -518,17 +531,17 @@ function resolveInputRefs(
   if (typeof ref === 'string') {
     const prefix = '#/components/inputs/';
     if (!ref.startsWith(prefix)) {
-      err(`Unsupported $ref "${ref}" in workflow inputs (only ${prefix}<name> is resolvable)`, path);
+      err(`Unsupported $ref ${quoted(ref)} in workflow inputs (only ${prefix}<name> is resolvable)`, path);
     }
     const name = ref.slice(prefix.length);
     // Each input is resolved once and shared: a chain that references the previous input twice stays linear
     if (resolved.has(name)) return resolved.get(name);
     const target = ownComponent(components?.inputs, name);
     if (!target) {
-      err(`Unknown workflow inputs reference "${ref}"`, path);
+      err(`Unknown workflow inputs reference ${quoted(ref)}`, path);
     }
     if (seen.has(name)) {
-      err(`Cyclic workflow inputs reference "${ref}"`, path);
+      err(`Cyclic workflow inputs reference ${quoted(ref)}`, path);
     }
     seen.add(name);
     const value = resolveInputRefs(target, components, path, seen, resolved);
@@ -538,7 +551,7 @@ function resolveInputRefs(
   }
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
-    out[key] = resolveInputRefs(value, components, path, seen, resolved);
+    setOwnProperty(out, key, resolveInputRefs(value, components, path, seen, resolved));
   }
   return out;
 }
@@ -577,6 +590,15 @@ function operationLayout(document: object) {
 function isReference(value: unknown): value is { $ref: string } {
   return typeof ownProperty(value, '$ref') === 'string';
 }
+
+const sourcePath = (doc: ArazzoDocument, name: string): string =>
+  `/sourceDescriptions/${doc.sourceDescriptions.findIndex((source) => source.name === name)}`;
+
+/**
+ * How many operations the sources can have together: a path item that many paths name through a `$ref` has its
+ * operations at each of them. The most we know in one API are the 17,919 of Microsoft Graph.
+ */
+const MAX_SOURCE_OPERATIONS = 100_000;
 
 /**
  * The document `generator` generates from, which is where a step finds its
@@ -619,7 +641,7 @@ async function documentToIndex(
     err(
       // The name is a checked id ([A-Za-z0-9_-]+); described, so a long one is cut too
       `Failed to dereference source ${describeValue(name)}: ${unreadable.message}`,
-      `/sourceDescriptions/${doc.sourceDescriptions.findIndex((source) => source.name === name)}`,
+      sourcePath(doc, name),
       { source: name, ...(unreadable.path !== undefined && { sourcePath: unreadable.path }) },
     );
   }
@@ -665,7 +687,7 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
 
   for (const [name, source] of Object.entries(options.sources ?? {})) {
     if (!declared.has(name)) {
-      err(`options.sources contains "${name}", which is not a declared source description`, '/sourceDescriptions', {
+      err(`options.sources contains ${quoted(name)}, which is not a declared source description`, '/sourceDescriptions', {
         declared: [...declared.keys()],
       });
     }
@@ -682,6 +704,7 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
 
   const operationIndex: SourceContext['operationIndex'] = new Map();
   const unresolvedPaths: SourceContext['unresolvedPaths'] = [];
+  let indexed = 0;
   for (const [name, generator] of generators) {
     const document = await documentToIndex(doc, name, generator);
     const layout = operationLayout(document);
@@ -689,6 +712,14 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
     const isSame = operationComparer();
     for (const [pathStr, pathItem] of Object.entries(document.paths ?? {})) {
       const { operations } = listOperations(pathItem, { layout });
+      if ((indexed += operations.length) > MAX_SOURCE_OPERATIONS) {
+        err(
+          `The sources have more than ${MAX_SOURCE_OPERATIONS} operations, counted at each path that has them through a $ref: ` +
+            `source ${quoted(name)} goes past that`,
+          sourcePath(doc, name),
+          { source: name },
+        );
+      }
       const problem = problemOf(pathStr);
       if (isReference(pathItem) || (problem !== undefined && operations.length === 0)) {
         const reason = problem ?? (generator['options'].dereference ? undefined : 'dereference is false');
@@ -742,16 +773,16 @@ function unresolvedPathNote(ctx: SourceContext, of: { source?: string; path?: st
   const [{ source, path, reason }] = found;
   const more = found.length === 1 ? '' : ` (and ${found.length - 1} more)`;
   const why = reason === undefined ? '' : `: ${reason}`;
-  return `; path ${describeValue(path)} of source "${source}" is a reference that was not resolved${more}${why}`;
+  return `; path ${describeValue(path)} of source ${quoted(source)} is a reference that was not resolved${more}${why}`;
 }
 
 function requireGenerator(ctx: SourceContext, source: string, path: string): OpenAPIToolGenerator {
   if (ctx.sourceTypes.get(source) === 'arazzo') {
-    err(`Source "${source}" has type "arazzo" — nested Arazzo sources are not supported`, path);
+    err(`Source ${quoted(source)} has type "arazzo" — nested Arazzo sources are not supported`, path);
   }
   const generator = ctx.generators.get(source);
   if (!generator) {
-    err(`No document supplied for source "${source}" (add it to options.sources)`, path, {
+    err(`No document supplied for source ${quoted(source)} (add it to options.sources)`, path, {
       supplied: [...ctx.generators.keys()],
     });
   }
@@ -761,15 +792,15 @@ function requireGenerator(ctx: SourceContext, source: string, path: string): Ope
 /** Parse `{$sourceDescriptions.<name>.url}#<json-pointer>` into (source, path, method). */
 function parseOperationPath(value: string, path: string): OperationHit {
   if (!value.startsWith('{')) {
-    err(`operationPath "${value}" must start with a "{$sourceDescriptions...}" expression`, path);
+    err(`operationPath ${quoted(value)} must start with a "{$sourceDescriptions...}" expression`, path);
   }
   const close = value.indexOf('}');
   if (close === -1) {
-    err(`operationPath "${value}" is missing "}"`, path);
+    err(`operationPath ${quoted(value)} is missing "}"`, path);
   }
   const ast = parseRuntimeExpression(value.slice(1, close), path);
   if (ast.type !== 'sourceDescriptions' || ast.path.length !== 2 || ast.path[1] !== 'url') {
-    err(`operationPath "${value}" must reference $sourceDescriptions.<name>.url`, path);
+    err(`operationPath ${quoted(value)} must reference $sourceDescriptions.<name>.url`, path);
   }
   const source = ast.path[0];
   const rest = value.slice(close + 1);
@@ -779,7 +810,7 @@ function parseOperationPath(value: string, path: string): OperationHit {
   // not start a valid escape stays as written
   const segments = rest.startsWith('#') ? fragmentPointerTokens(rest.slice(1)) : undefined;
   if (segments === undefined || segments.length === 0) {
-    err(`operationPath "${value}" requires a "#/paths/..." JSON Pointer after the source expression`, path);
+    err(`operationPath ${quoted(value)} requires a "#/paths/..." JSON Pointer after the source expression`, path);
   }
   // #/paths/<path>/<method> for a fixed field, or (OpenAPI 3.2)
   // #/paths/<path>/additionalOperations/<METHOD> for an additional operation.
@@ -790,7 +821,7 @@ function parseOperationPath(value: string, path: string): OperationHit {
   const additional = segments.length === 4 && segments[2] === 'additionalOperations';
   if (segments[0] !== 'paths' || (segments.length !== 3 && !additional)) {
     err(
-      `operationPath pointer in "${value}" must have the shape #/paths/<path>/<method> or #/paths/<path>/additionalOperations/<method>`,
+      `operationPath pointer in ${quoted(value)} must have the shape #/paths/<path>/<method> or #/paths/<path>/additionalOperations/<method>`,
       path,
     );
   }
@@ -799,13 +830,13 @@ function parseOperationPath(value: string, path: string): OperationHit {
     // (not a token, CONNECT, or a fixed field's method) names no operation.
     const key = segments[3];
     if (!isHttpToken(key) || isRefusedMethod(key) || toStandardMethod(key) !== undefined) {
-      err(`operationPath "${value}" ends in unknown HTTP method ${JSON.stringify(key)} under additionalOperations`, path);
+      err(`operationPath ${quoted(value)} ends in unknown HTTP method ${describeValue(key)} under additionalOperations`, path);
     }
     return { source, path: segments[1], method: key };
   }
   const method = toStandardMethod(segments[2]);
   if (method === undefined) {
-    err(`operationPath "${value}" ends in unknown HTTP method ${JSON.stringify(segments[2])}`, path);
+    err(`operationPath ${quoted(value)} ends in unknown HTTP method ${describeValue(segments[2])}`, path);
   }
   return { source, path: segments[1], method };
 }
@@ -815,7 +846,7 @@ function duplicated(operationId: string, hits: OperationHit[], path: string): ne
   const places = hits.slice(0, 3).map((hit) => describeValue(`${wireMethod(hit.method)} ${hit.path}`));
   const more = hits.length > places.length ? `, and ${hits.length - places.length} more` : '';
   err(
-    `operationId "${operationId}" is duplicated inside source "${hits[0].source}" (${places.join(', ')}${more}); ` +
+    `operationId ${quoted(operationId)} is duplicated inside source ${quoted(hits[0].source)} (${places.join(', ')}${more}); ` +
       'name the operation with an operationPath',
     path,
     { hits },
@@ -836,27 +867,27 @@ function resolveOperationRef(
     // remainder is re-joined so dotted operationIds survive.
     const ast = parseRuntimeExpression(ref, path);
     if (ast.type !== 'sourceDescriptions' || ast.path.length < 2) {
-      err(`operationId expression "${ref}" must be $sourceDescriptions.<name>.<operationId>`, path);
+      err(`operationId expression ${quoted(ref)} must be $sourceDescriptions.<name>.<operationId>`, path);
     }
     const source = ast.path[0];
     const operationId = ast.path.slice(1).join('.');
     const hits = (ctx.operationIndex.get(operationId) ?? []).filter((h) => h.source === source);
     if (hits.length === 0) {
       requireGenerator(ctx, source, path); // surface missing-source/arazzo-type errors first
-      err(`operationId "${operationId}" not found in source "${source}"${unresolvedPathNote(ctx, { source })}`, path);
+      err(`operationId ${quoted(operationId)} not found in source ${quoted(source)}${unresolvedPathNote(ctx, { source })}`, path);
     }
     if (hits.length > 1) duplicated(operationId, hits, path);
     return { ...hits[0], operationId };
   }
   const hits = ctx.operationIndex.get(ref) ?? [];
   if (hits.length === 0) {
-    const supplied = [...ctx.generators.keys()].join(', ') || 'none';
-    err(`operationId "${ref}" not found in any supplied source (${supplied})${unresolvedPathNote(ctx)}`, path);
+    const supplied = listNames([...ctx.generators.keys()]) || 'none';
+    err(`operationId ${quoted(ref)} not found in any supplied source (${supplied})${unresolvedPathNote(ctx)}`, path);
   }
   if (hits.length > 1) {
     if (hits.every(({ source }) => source === hits[0].source)) duplicated(ref, hits, path);
     err(
-      `operationId "${ref}" is ambiguous across sources (${hits.map((h) => h.source).join(', ')}) — pin it with $sourceDescriptions.<name>.${ref}`,
+      `operationId ${quoted(ref)} is ambiguous across sources (${listNames(hits.map((h) => h.source))}) — pin it with $sourceDescriptions.<name>.${messageText(ref)}`,
       path,
       { hits },
     );
@@ -867,6 +898,9 @@ function resolveOperationRef(
 // ---------------------------------------------------------------------------
 // Cycle checks
 // ---------------------------------------------------------------------------
+
+/** How many workflows the message about a cycle names */
+const LISTED_IN_CYCLE = 10;
 
 function checkCycles(edges: Map<string, string[]>, kind: string): void {
   const state = new Map<string, 'visiting' | 'done'>();
@@ -885,8 +919,11 @@ function checkCycles(edges: Map<string, string[]>, kind: string): void {
       const target = targets[frame.next++];
       const targetState = state.get(target);
       if (targetState === 'visiting') {
-        const cycle = [...stack.map((f) => f.node), target];
-        err(`Cyclic ${kind}: ${cycle.slice(cycle.indexOf(target)).join(' -> ')}`, '/workflows');
+        const cycle = stack.map((f) => f.node);
+        const ids = cycle.slice(cycle.indexOf(target));
+        const listed = ids.slice(0, LISTED_IN_CYCLE).map((id) => messageText(id));
+        if (ids.length > listed.length) listed.push(`(${ids.length - listed.length} more)`);
+        err(`Cyclic ${kind}: ${[...listed, messageText(target)].join(' -> ')}`, '/workflows');
       }
       if (targetState !== 'done') {
         state.set(target, 'visiting');
@@ -905,6 +942,8 @@ interface BuildContext {
   sources: SourceContext;
   generateOptions: ArazzoGenerateOptions;
   workflowIds: Set<string>;
+  /** Those of the workflow at hand */
+  stepIds: ReadonlySet<string>;
   /** Cache of resolved per-operation tools, keyed by source+method+path. */
   operationCache: Map<string, Promise<McpOpenAPITool>>;
   /** The `components.inputs` resolved so far, shared by the workflows */
@@ -912,6 +951,21 @@ interface BuildContext {
   reused: ReusedComponents;
   /** What all tools together may hold, those of the steps included */
   run: RunBudget;
+}
+
+/** Refuses an action that goes to a step or a workflow that is not there */
+function checkTarget({ stepId, workflowId }: ArazzoSuccessAction | ArazzoFailureAction, ctx: BuildContext, path: string): void {
+  if (stepId !== undefined && !ctx.stepIds.has(stepId)) {
+    err(`The action goes to step ${quoted(stepId)}, which the workflow does not have`, path);
+  }
+  if (workflowId === undefined || ctx.workflowIds.has(workflowId)) return;
+  if (!workflowId.startsWith('$')) err(`The action goes to unknown workflow ${quoted(workflowId)}`, path);
+  const { type, path: names } = parseRuntimeExpression(workflowId, path);
+  if (type === 'sourceDescriptions' && names.length > 1 && ctx.sources.sourceTypes.has(names[0])) return;
+  err(
+    `The workflow ${quoted(workflowId)} an action goes to must be one of a declared source ($sourceDescriptions.<name>.<workflowId>)`,
+    path,
+  );
 }
 
 function toCriterionIR(criterion: ArazzoCriterion, path: string): CriterionIR {
@@ -962,6 +1016,7 @@ function resolveActions(
     // Reusable-sourced actions bypass the first validation pass — re-run the
     // full object validation so components can't smuggle in malformed actions
     validateActionObject(concrete, kind, aPath);
+    checkTarget(concrete, ctx, aPath);
     return toActionIR(concrete, kind, aPath);
   });
 }
@@ -981,7 +1036,7 @@ function resolveParameters(
     validateParameterObject(concrete, requireIn, pPath);
     const key = `${concrete.name} ${concrete.in ?? ''}`;
     if (seen.has(key)) {
-      err(`Duplicate parameter "${concrete.name}"${concrete.in ? ` (in: ${concrete.in})` : ''}`, pPath);
+      err(`Duplicate parameter ${quoted(concrete.name)}${concrete.in ? ` (in: ${concrete.in})` : ''}`, pPath);
     }
     seen.add(key);
     return {
@@ -1010,11 +1065,9 @@ async function resolveStepOperation(
   let cached = ctx.operationCache.get(key);
   if (!cached) {
     const generator = requireGenerator(ctx.sources, ref.source, docPath);
+    const label = messageText(`${wireMethod(ref.method)} ${ref.path}`);
     const failure = (message: string) =>
-      new ArazzoError(`Failed to resolve ${wireMethod(ref.method)} ${ref.path} from source "${ref.source}": ${message}`, {
-        path: docPath,
-        source: ref.source,
-      });
+      arazzoError(`Failed to resolve ${label} from source ${quoted(ref.source)}: ${message}`, docPath, { source: ref.source });
     // The operation must exist where the document's version puts operations
     // (an operationPath can name any method of any path) and, for an
     // additional operation, under exactly the key the pointer spells
@@ -1022,7 +1075,7 @@ async function resolveStepOperation(
     const entry = getOperation(ownProperty(document.paths, ref.path), ref.method, { layout: operationLayout(document) });
     if (entry === undefined) {
       const note = unresolvedPathNote(ctx.sources, { source: ref.source, path: ref.path });
-      throw failure(`Operation not found: ${wireMethod(ref.method)} ${ref.path}${note}`);
+      throw failure(`Operation not found: ${label}${note}`);
     }
     cached = generator.generateTool(ref.path, ref.method, ctx.generateOptions as GenerateOptions).catch((error: unknown) => {
       /* c8 ignore next -- the generator only throws Error instances */
@@ -1055,14 +1108,14 @@ async function buildStepIR(step: ArazzoStep, ctx: BuildContext, path: string): P
 
   if (step.workflowId !== undefined) {
     if (step.requestBody !== undefined) {
-      err(`Step "${step.stepId}" invokes a workflow and must not declare a requestBody`, `${path}/requestBody`);
+      err(`Step ${quoted(step.stepId)} invokes a workflow and must not declare a requestBody`, `${path}/requestBody`);
     }
     if (step.workflowId.startsWith('$')) {
       // $sourceDescriptions.<name>.<workflowId> targets another Arazzo doc
-      err(`Step "${step.stepId}" invokes a workflow in another Arazzo document — nested Arazzo sources are not supported`, path);
+      err(`Step ${quoted(step.stepId)} invokes a workflow in another Arazzo document — nested Arazzo sources are not supported`, path);
     }
     if (!ctx.workflowIds.has(step.workflowId)) {
-      err(`Step "${step.stepId}" references unknown workflow "${step.workflowId}"`, path);
+      err(`Step ${quoted(step.stepId)} references unknown workflow ${quoted(step.workflowId)}`, path);
     }
     const ir: NestedWorkflowStepIR = { kind: 'workflow', workflowId: step.workflowId, ...base };
     return ir;
@@ -1081,8 +1134,9 @@ async function buildStepIR(step: ArazzoStep, ctx: BuildContext, path: string): P
   let requestBody: StepRequestBodyIR | undefined;
   if (step.requestBody !== undefined) {
     if (!step.requestBody || typeof step.requestBody !== 'object') {
-      err(`Step "${step.stepId}" requestBody must be an object`, `${path}/requestBody`);
+      err(`Step ${quoted(step.stepId)} requestBody must be an object`, `${path}/requestBody`);
     }
+    validateTexts(step.requestBody, ['contentType'], `${path}/requestBody`);
     requestBody = {
       ...(step.requestBody.contentType !== undefined && { contentType: step.requestBody.contentType }),
       ...(step.requestBody.payload !== undefined && { payload: step.requestBody.payload }),
@@ -1093,7 +1147,7 @@ async function buildStepIR(step: ArazzoStep, ctx: BuildContext, path: string): P
     }
     if (step.requestBody.replacements !== undefined) {
       if (!Array.isArray(step.requestBody.replacements)) {
-        err(`Step "${step.stepId}" requestBody.replacements must be an array`, `${path}/requestBody/replacements`);
+        err(`Step ${quoted(step.stepId)} requestBody.replacements must be an array`, `${path}/requestBody/replacements`);
       }
       requestBody.replacements = step.requestBody.replacements.map((replacement, index) => {
         const rPath = `${path}/requestBody/replacements/${index}`;
@@ -1263,7 +1317,7 @@ function shapeSchema(
       if (properties && typeof properties === 'object') {
         const limited: Record<string, JsonSchema> = {};
         for (const [key, value] of Object.entries(properties)) {
-          limited[key] = SchemaBuilder.limitProperties(value as JsonSchema, options.maxProperties);
+          setOwnProperty(limited, key, SchemaBuilder.limitProperties(value as JsonSchema, options.maxProperties));
         }
         resolved = { ...resolved, properties: limited };
       }
@@ -1383,14 +1437,12 @@ function buildWorkflowTool(
   // Deduped union of every step's security requirements
   const security: SecurityRequirement[] = [];
   const seenSecurity = new Set<string>();
-  for (const step of operationSteps) {
-    for (const requirement of step.operation.security ?? []) {
-      const key = JSON.stringify(requirement);
-      if (!seenSecurity.has(key)) {
-        seenSecurity.add(key);
-        security.push(requirement);
-      }
-    }
+  // The steps of one operation share its requirements, and a scope can be endless
+  for (const requirement of new Set(operationSteps.flatMap((step) => step.operation.security ?? []))) {
+    const key = JSON.stringify(requirement);
+    if (seenSecurity.has(key)) continue;
+    seenSecurity.add(key);
+    security.push(requirement);
   }
 
   const ir: WorkflowIR = {
@@ -1470,12 +1522,12 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
   const declaredSources = new Set(doc.sourceDescriptions.map((s) => s.name));
   doc.workflows.forEach((workflow, index) => {
     if (workflow.dependsOn !== undefined && !Array.isArray(workflow.dependsOn)) {
-      err(`Workflow "${workflow.workflowId}" dependsOn must be an array of workflowIds`, `/workflows/${index}/dependsOn`);
+      err(`Workflow ${quoted(workflow.workflowId)} dependsOn must be an array of workflowIds`, `/workflows/${index}/dependsOn`);
     }
     const localTargets: string[] = [];
     for (const target of workflow.dependsOn ?? []) {
       if (typeof target !== 'string') {
-        err(`Workflow "${workflow.workflowId}" dependsOn entries must be strings`, `/workflows/${index}/dependsOn`);
+        err(`Workflow ${quoted(workflow.workflowId)} dependsOn entries must be strings`, `/workflows/${index}/dependsOn`);
       }
       if (target.startsWith('$')) {
         // Cross-document form (spec-mandated for external workflows):
@@ -1484,14 +1536,14 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
         const ast = parseRuntimeExpression(target, `/workflows/${index}/dependsOn`);
         if (ast.type !== 'sourceDescriptions' || ast.path.length < 2 || !declaredSources.has(ast.path[0])) {
           err(
-            `Workflow "${workflow.workflowId}" dependsOn "${target}" must reference a declared source ($sourceDescriptions.<name>.<workflowId>)`,
+            `Workflow ${quoted(workflow.workflowId)} dependsOn ${quoted(target)} must reference a declared source ($sourceDescriptions.<name>.<workflowId>)`,
             `/workflows/${index}/dependsOn`,
           );
         }
         continue;
       }
       if (!workflowIds.has(target)) {
-        err(`Workflow "${workflow.workflowId}" dependsOn unknown workflow "${target}"`, `/workflows/${index}/dependsOn`);
+        err(`Workflow ${quoted(workflow.workflowId)} dependsOn unknown workflow ${quoted(target)}`, `/workflows/${index}/dependsOn`);
       }
       localTargets.push(target);
     }
@@ -1505,18 +1557,24 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
   });
   checkCycles(dependsEdges, 'dependsOn chain');
   checkCycles(nestedEdges, 'workflow invocation');
+  // One that waits for a workflow which runs it never starts
+  const allEdges = new Map([...dependsEdges].map(([id, targets]) => [id, [...targets, ...nestedEdges.get(id)!]]));
+  checkCycles(allEdges, 'dependsOn and workflow steps');
 
   // One source loaded with `secureDefaults` is enough to have its limit. The generators count what they make for the
   // steps against the same budget
-  const secureDefaults = [...sources.generators.values()].some((generator) => generator['options'].secureDefaults);
+  const generators = [...sources.generators.values()];
+  const secureDefaults = generators.some((generator) => generator['options'].secureDefaults);
   const generateOptions = { ...options.generateOptions };
-  const run = runBudget(generateOptions, secureDefaults);
+  const documents = [doc, ...generators.map((generator) => generator['declaredDocument']())];
+  const run = runBudget(generateOptions, secureDefaults, documents);
   shareRunBudget(generateOptions, run);
-  const ctx: BuildContext = {
+  const shared: BuildContext = {
     doc,
     sources,
     generateOptions,
     workflowIds,
+    stepIds: new Set(),
     operationCache: new Map(),
     resolvedInputs: new Map(),
     reused: { sizes: new Map(), values: 0 },
@@ -1529,6 +1587,7 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
   for (let wIndex = 0; wIndex < doc.workflows.length; wIndex++) {
     const workflow = doc.workflows[wIndex];
     const wPath = `/workflows/${wIndex}`;
+    const ctx: BuildContext = { ...shared, stepIds: new Set(workflow.steps.map(({ stepId }) => stepId)) };
     const stepIRs: WorkflowStepIR[] = [];
     for (let sIndex = 0; sIndex < workflow.steps.length; sIndex++) {
       stepIRs.push(await buildStepIR(workflow.steps[sIndex], ctx, `${wPath}/steps/${sIndex}`));
@@ -1543,7 +1602,7 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
       if (error instanceof ArazzoError) throw error;
       /* c8 ignore next -- workflow assembly only throws Error instances */
       const message = error instanceof Error ? error.message : String(error);
-      throw new ArazzoError(`Failed to build workflow "${workflow.workflowId}": ${message}`, { path: wPath });
+      throw arazzoError(`Failed to build workflow ${quoted(workflow.workflowId)}: ${message}`, wPath);
     }
     // Distinct workflowIds can still normalize to the same name (`_flow` and
     // `flow` both become `flow`) — dedupe with the generator's hash pattern.
@@ -1552,7 +1611,7 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
       const deduped = dedupedToolName(tool.name, workflow.workflowId, maxLength, usedNames);
       if (deduped === undefined) {
         err(
-          `Unable to find a unique tool name for "${tool.name}" within ${MAX_NAME_DEDUP_ATTEMPTS} attempts: the name ` +
+          `Unable to find a unique tool name for ${quoted(tool.name)} within ${MAX_NAME_DEDUP_ATTEMPTS} attempts: the name ` +
             `space under maxToolNameLength=${maxLength} is exhausted`,
           wPath,
         );

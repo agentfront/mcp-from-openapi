@@ -431,11 +431,10 @@ describe('a security field of another type than the specification gives it', () 
     const { tool, findings } = await generate(document);
     expect(tool.mapper.find(({ security }) => security?.scheme === 'token')?.security?.httpScheme).toBe('bearer');
     const rule = 'The scheme of security scheme "token" must be a string, found';
-    expect(findings).toEqual(
-      scheme === 0 || scheme === false
-        ? [wrongType('/components/securitySchemes/token/scheme', `${rule} ${scheme}; it is read as absent, which is bearer`)]
-        : [],
-    );
+    const found = scheme === '' ? '""' : scheme;
+    expect(findings).toEqual([
+      wrongType('/components/securitySchemes/token/scheme', `${rule} ${found}; it is read as absent, which is bearer`),
+    ]);
   });
 });
 

@@ -237,6 +237,12 @@ const unread = (holder: string, name: string): Case[] => {
 };
 
 const SHOWN = 'in the text it shows: the summary';
+const manyNames = Array.from({ length: 8_000 }, (_, i) => `field${i}`);
+/** An answer of its own around one large schema */
+const shopOf = (index: number) => ({
+  description: 'ok',
+  content: { 'application/json': { schema: { description: `Shop ${index}`, allOf: [{ $ref: '#/components/schemas/Shop' }] } } },
+});
 /** For every check, one case or more. The type asks for an entry when a check is added. */
 const HINTS: Record<keyof typeof CHECKS, Case[]> = {
   'invalid-document': [
@@ -260,6 +266,18 @@ const HINTS: Record<keyof typeof CHECKS, Case[]> = {
       {
         'Add operations under paths': does(set('$.paths', { '/shops': { get: { responses: { '200': answer } } } })),
         'select more of them: deprecated ones are left out by default': generatesWith({ includeDeprecated: true }),
+      },
+    ],
+  ],
+  'unread-schemas': [
+    [
+      does(
+        set('$.components', { schemas: { Shop: { type: 'object', properties: Object.fromEntries(manyNames.map((name) => [name, { type: 'string' }])) } } }),
+        set('$.paths', Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`/shops/${i}`, { get: { tags: ['shops'], responses: { '200': shopOf(i) } } }]))),
+      ),
+      {
+        'Make large schemas smaller': does(drop('$.components.schemas.Shop.properties'), set('$.components.schemas.Shop', { properties: { name: { type: 'string' } } })),
+        'score the document in parts': generatesWith({ includeTags: ['orders', 'checkout'] }),
       },
     ],
   ],

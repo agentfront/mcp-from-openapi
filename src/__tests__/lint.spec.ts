@@ -1129,7 +1129,8 @@ describe('returnsList within a limit, as the score reads all responses of a docu
   it('lists what several parts share no more once the limit is reached', () => {
     let listed = 0;
     const properties = { ...page.properties, get id() { listed++; return {}; } };
-    const parts = { allOf: Array.from({ length: 10 }, () => ({ properties })) };
+    const copy = () => Object.defineProperties({}, Object.getOwnPropertyDescriptors(properties));
+    const parts = { allOf: Array.from({ length: 10 }, () => ({ properties: copy() })) };
 
     returnsList(parts, { left: 100 });
     expect(listed).toBe(10);
@@ -1137,6 +1138,19 @@ describe('returnsList within a limit, as the score reads all responses of a docu
     // The parts take 11 reads, and their properties 3 each time
     returnsList(parts, { left: 11 + 3 });
     expect(listed).toBe(2);
+  });
+
+  it('reads the properties that several answers wrap once', () => {
+    const known = new Map();
+    const count = (schema: object) => {
+      const reads = { left: 100 };
+      return [returnsList(schema, reads, known), 100 - reads.left];
+    };
+    // The wrapper, the page with its two parts, its two properties, the schema of each, and the items with two alternatives
+    expect(count({ allOf: [page] })).toEqual([true, 2 + 2 + 2 + 2 + 3]);
+    expect(count({ description: 'Another wrapper', allOf: [page] })).toEqual([true, 2 + 2]);
+    // With properties of its own beside them it is another object
+    expect(count({ allOf: [page], properties: { id: {} } })).toEqual([false, 2 + 2 + 1 + 2]);
   });
 });
 
