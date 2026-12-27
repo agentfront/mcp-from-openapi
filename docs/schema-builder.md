@@ -171,7 +171,7 @@ SchemaBuilder.withLength(schema, undefined, 100); // max only
 
 ### clone
 
-Deep clones a schema (JSON serialize/deserialize). A schema that has one object or text in many places is refused with a `SchemaError` when the clone would repeat more than 500,000 values or 50,000,000 characters. `removeRefs`, `flatten` and `simplify` clone first:
+Deep clones a schema (JSON serialize/deserialize). A schema that has one object or text in many places is refused with a `SchemaError` when the clone would repeat more than 500,000 values or 250,000,000 characters. `removeRefs`, `flatten` and `simplify` clone first:
 
 ```typescript
 const copy = SchemaBuilder.clone(schema);

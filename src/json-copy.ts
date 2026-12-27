@@ -74,10 +74,10 @@ export const MAX_REPEATED_VALUES = 500_000;
 
 /**
  * Characters of texts and names a document may repeat, beyond the ones it holds. A text that is in several places looks
- * the same as several equal texts, which real API descriptions have too: up to a quarter of their JSON. So this allows
- * for one of 200 MB.
+ * the same as several equal texts, which a document may well have: 100,000 `$ref`s with an address of 2,048 characters
+ * (`MAX_BASE_URI_LENGTH`) are 205,000,000. In real API descriptions they are up to a quarter of the JSON.
  */
-export const MAX_REPEATED_TEXT = 50_000_000;
+export const MAX_REPEATED_TEXT = 250_000_000;
 
 /** A text up to this length takes little more than what it takes to name it again, so it is not looked for */
 const SHORT_TEXT = 32;

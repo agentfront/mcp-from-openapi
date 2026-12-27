@@ -256,7 +256,7 @@ export class SchemaBuilder {
   /**
    * Deep clone a schema
    *
-   * @throws SchemaError when the parts it shares would be repeated to more than 500,000 values or 50,000,000 characters
+   * @throws SchemaError when the parts it shares would be repeated to more than 500,000 values or 250,000,000 characters
    */
   static clone(schema: JsonSchema): JsonSchema {
     try {
