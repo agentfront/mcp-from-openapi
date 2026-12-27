@@ -174,8 +174,9 @@ const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[
  * UTF-8 encoding. A lone surrogate has none: `encodeURIComponent` throws a
  * bare `URIError` on it and `URLSearchParams` silently replaces it with
  * U+FFFD, so both encoders check here first and refuse it the same way.
+ * Internal.
  */
-function assertWellFormed(text: string, param: string, location: string): void {
+export function assertWellFormed(text: string, param: string, location: string): void {
   if (LONE_SURROGATE.test(text)) {
     throw new RequestBuildError(
       `${location} parameter '${shown(param)}' contains a lone surrogate (an unpaired UTF-16 code unit), which has no UTF-8 encoding`,
@@ -356,13 +357,13 @@ function isBytes(value: unknown): boolean {
  */
 type ErrorContext = { inputKey?: string };
 
-/** Whether a value is sent as its text: a function and a symbol have one too, which is no value */
-function isPrimitive(value: unknown): value is string | number | boolean | bigint {
+/** Whether a value is sent as its text: a function and a symbol have one too, which is no value. Internal. */
+export function isPrimitive(value: unknown): value is string | number | boolean | bigint {
   return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint';
 }
 
-/** What an input value is, as a message names it: never the value, which can be a credential */
-function kindOf(value: unknown): string {
+/** What an input value is, as a message names it: never the value, which can be a credential. Internal. */
+export function kindOf(value: unknown): string {
   if (value === null || value === undefined) return String(value);
   if (isBytes(value)) return 'a file or bytes';
   if (Array.isArray(value)) return 'an array';
@@ -1591,6 +1592,55 @@ interface ReservedNames {
   body: ParameterMapper[];
 }
 
+/** What keeps the security data of a mapper entry from being read, if anything */
+function securityProblem(security: unknown): string | undefined {
+  if (!isPlainObject(security)) return `must have an object as its security; received ${describeValue(security)}`;
+  for (const field of ['scheme', 'type', 'httpScheme', 'apiKeyName']) {
+    const value = security[field];
+    if (typeof value === 'string' || (value === undefined && field !== 'scheme')) continue;
+    return `must have a string as its security.${field}; received ${describeValue(value)}`;
+  }
+  const { alternatives, alternativeScopes, clientCertificates } = security;
+  const isIndexes = (value: unknown): boolean => Array.isArray(value) && value.every((index) => typeof index === 'number');
+  if (alternatives !== undefined && !isIndexes(alternatives)) return 'must have a list of numbers as its security.alternatives';
+  if (alternativeScopes !== undefined && !(Array.isArray(alternativeScopes) && alternativeScopes.every(Array.isArray))) {
+    return 'must have a list of lists as its security.alternativeScopes';
+  }
+  const isCertificate = (value: unknown): boolean =>
+    isPlainObject(value) && typeof value['scheme'] === 'string' && isIndexes(value['alternatives']);
+  if (clientCertificates !== undefined && !(Array.isArray(clientCertificates) && clientCertificates.every(isCertificate))) {
+    return 'must have a list of schemes and their alternatives as its security.clientCertificates';
+  }
+  return undefined;
+}
+
+/** Refuses a mapper that is no list of entries `buildHttpRequest` and `SecurityResolver` can read. Internal. */
+export function assertMapper(mapper: unknown): asserts mapper is ParameterMapper[] {
+  if (!Array.isArray(mapper)) {
+    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
+  }
+  // The entries of a tool have one list of certificates between them
+  const certificates = new Set<unknown>();
+  for (const [index, entry] of (mapper as unknown[]).entries()) {
+    const fail = (problem: string): never => {
+      throw new RequestBuildError(`Mapper entry ${index} ${problem}`, { index }, 'INVALID_TOOL');
+    };
+    if (entry === null || typeof entry !== 'object') return fail(`must be an object; received ${describeValue(entry)}`);
+    const { key, inputKey, security } = entry as Record<string, unknown>;
+    if (typeof key !== 'string' || typeof inputKey !== 'string') {
+      fail(
+        `must have a string key and inputKey; received key ${describeValue(key)} and inputKey ${describeValue(inputKey)}`,
+      );
+    }
+    if (security === undefined) continue;
+    const list = isPlainObject(security) ? security['clientCertificates'] : undefined;
+    const isRead = list !== undefined && certificates.has(list);
+    const problem = securityProblem(isRead ? { ...(security as object), clientCertificates: undefined } : security);
+    if (problem !== undefined) fail(problem);
+    certificates.add(list);
+  }
+}
+
 /**
  * Check the mapper's shape before any value is read (a tool may be hand-made
  * or tampered with): an array of objects with string `key` and `inputKey`,
@@ -1606,30 +1656,13 @@ function checkMapper(mapper: unknown): {
   reserved: ReservedNames;
   credentialNames: Set<string>;
 } {
-  if (!Array.isArray(mapper)) {
-    throw new RequestBuildError(`Tool mapper must be an array; received ${describeValue(mapper)}`, {}, 'INVALID_TOOL');
-  }
+  assertMapper(mapper);
   let wholeQuery: ParameterMapper | undefined;
   let otherQuery: ParameterMapper | undefined;
   const reserved: ReservedNames = { query: [], cookie: [], body: [] };
   const credentialNames = new Set<string>();
-  for (const [index, entry] of (mapper as unknown[]).entries()) {
-    if (entry === null || typeof entry !== 'object') {
-      throw new RequestBuildError(
-        `Mapper entry ${index} must be an object; received ${describeValue(entry)}`,
-        { index },
-        'INVALID_TOOL',
-      );
-    }
-    const typed = entry as ParameterMapper;
+  for (const typed of mapper) {
     const { key, inputKey, type } = typed;
-    if (typeof key !== 'string' || typeof inputKey !== 'string') {
-      throw new RequestBuildError(
-        `Mapper entry ${index} must have a string key and inputKey; received key ${describeValue(key)} and inputKey ${describeValue(inputKey)}`,
-        { index },
-        'INVALID_TOOL',
-      );
-    }
     if (type === 'query' || type === 'cookie' || (type === 'body' && !typed.wholeBody)) reserved[type].push(typed);
     if (typed.security) credentialNames.add(wireName(typed));
     if (typed.wholeQuery) {
