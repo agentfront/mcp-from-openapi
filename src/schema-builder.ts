@@ -5,7 +5,7 @@ import { jsonLength } from './json-length';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
-import { DEFINITION_KEYWORDS, keepAccepting } from './types';
+import { appliedSubschemas, DEFINITION_KEYWORDS, keepAccepting } from './types';
 
 /** JSON Schema type from Zod v4 */
 type JsonSchema = JSONSchema.JSONSchema;
@@ -293,6 +293,23 @@ function flattenList(
     }
   }
   return flat;
+}
+
+/** `keepAccepting` for every one of `schemas` above one of `loosened`, which accept more than they did */
+function keepAcceptingAbove(loosened: JsonSchema[], schemas: Iterable<JsonSchema>): void {
+  if (loosened.length === 0) return;
+  const holders = new Map<unknown, JsonSchema[]>();
+  for (const schema of schemas) {
+    for (const subschema of appliedSubschemas(schema)) {
+      const known = holders.get(subschema);
+      if (known) known.push(schema);
+      else holders.set(subschema, [schema]);
+    }
+  }
+  const above = new Set<unknown>(loosened);
+  // A set goes on to what is added to it meanwhile
+  for (const schema of above) for (const holder of holders.get(schema) ?? []) above.add(holder);
+  for (const schema of above) keepAccepting(schema as Record<string, unknown>, (value) => above.has(value));
 }
 
 /**
@@ -780,16 +797,15 @@ export class SchemaBuilder {
   // truncateDepth): `visit` transforms each node top-down and must return a
   // new node when it changes anything. The subschema of a `kept` keyword (of
   // TRUNCATE_SCHEMA_KEYS) is left as it is. A node that is there several
-  // times has one copy: a dereferenced document
+  // times has one copy, in `copies` by the node: a dereferenced document
   // shares its schemas, and they can contain themselves.
   private static walkCopy(
     root: JsonSchema,
     visit: (node: JsonSchema) => JsonSchema,
-    kept: ReadonlySet<string> = new Set(),
+    { kept = new Set(), copies = new Map() }: { kept?: ReadonlySet<string>; copies?: Map<unknown, JsonSchema> } = {},
   ): JsonSchema {
     // The schemas still to copy, each where its copy goes. The last one is next
     const places: { container: Record<string, unknown>; key: string }[] = [];
-    const copies = new Map<unknown, JsonSchema>();
     const result: Record<string, unknown> = { root };
     places.push({ container: result, key: 'root' });
     for (let place = places.pop(); place; place = places.pop()) {
@@ -820,11 +836,18 @@ export class SchemaBuilder {
   /**
    * Limit every object node to its first `max` properties (declaration
    * order). Dropped properties are pruned from `required` and counted in a
-   * note appended to the node's description.
+   * note appended to the node's description. The result accepts every value
+   * `schema` accepts: with the properties of a node goes what would refuse
+   * them, an `additionalProperties` or `unevaluatedProperties` that is `false`
+   * or a schema, and above it what would refuse more once it accepts more, as
+   * when a depth is cut: a `not`, an `if`, a `maxContains`, `unevaluated*`, and
+   * a `oneOf` is read as `anyOf`.
    */
   static limitProperties(schema: JsonSchema, max: number): JsonSchema {
     const bound = Number.isFinite(max) ? Math.max(1, Math.floor(max)) : Number.MAX_SAFE_INTEGER;
-    return this.walkCopy(schema, (node) => {
+    const limited: JsonSchema[] = [];
+    const copies = new Map<unknown, JsonSchema>();
+    const limit = (node: JsonSchema): JsonSchema => {
       const properties = node.properties;
       if (!properties || typeof properties !== 'object') return node;
       const entries = Object.entries(properties);
@@ -845,11 +868,17 @@ export class SchemaBuilder {
         }
       }
       next.description = node.description ? `${node.description} ${note}` : note;
-      // The omitted properties stay allowed
-      if (next.additionalProperties === false) delete next.additionalProperties;
-      if (next.unevaluatedProperties === false) delete next.unevaluatedProperties;
+      // The omitted properties stay allowed, whatever their values
+      for (const key of ['additionalProperties', 'unevaluatedProperties'] as const) {
+        const rest = next[key];
+        if (rest === false || (isObject(rest) && Object.keys(rest).length > 0)) delete next[key];
+      }
+      limited.push(next);
       return next;
-    });
+    };
+    const result = this.walkCopy(schema, limit, { copies });
+    keepAcceptingAbove(limited, copies.values());
+    return result;
   }
 
   /**
@@ -888,7 +917,7 @@ export class SchemaBuilder {
       else delete next.required;
       return next;
     };
-    const result = this.walkCopy(schema, omitMarked, NEGATED_OR_CONDITIONAL_KEYWORDS);
+    const result = this.walkCopy(schema, omitMarked, { kept: NEGATED_OR_CONDITIONAL_KEYWORDS });
     if (marks.lost) recordLostExamples(result);
     return result;
   }

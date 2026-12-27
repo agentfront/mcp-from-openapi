@@ -215,6 +215,17 @@ A schema whose first `maxDepth` levels are too many for the call stack (thousand
 
 This powers the `maxSchemaDepth` and `maxSchemaNodes` generate options (defaults `10` and `25000`). The generator does not fail a tool at the first `SchemaError` from it: it cuts that schema at the deepest depth that fits (see [maxSchemaNodes](./configuration.md#maxschemanodes)).
 
+### limitProperties
+
+Keeps the first `max` properties of every object, drops the others from `required`, and says so in the description (the `maxProperties` generate option):
+
+```typescript
+SchemaBuilder.limitProperties(schema, 20);
+// description: "... [4 additional properties omitted: exceeds maxProperties]"
+```
+
+The result accepts every value the schema accepts, so a response with the omitted properties still is valid. With them goes the `additionalProperties` or `unevaluatedProperties` that would refuse them (`false`, or a schema for others), and above such an object what refuses more once it accepts more, as for a [depth cut](#truncatedepth): a `not`, an `if` with its `then` and `else`, a `maxContains`, an `unevaluatedProperties` or `unevaluatedItems` next to an `allOf` that holds it, and a `oneOf` becomes `anyOf`.
+
 ### simplify
 
 Removes empty arrays/objects and deduplicates matching title/description:

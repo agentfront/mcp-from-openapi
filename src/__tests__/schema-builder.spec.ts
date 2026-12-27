@@ -1010,6 +1010,55 @@ describe('SchemaBuilder trimming transforms', () => {
 
       expect(SchemaBuilder.limitProperties(schema, 1)).toEqual(schema);
     });
+
+    describe('keeps accepting the properties it leaves out', () => {
+      const note = '[1 additional property omitted: exceeds maxProperties]';
+      const ab = { properties: { a: {}, b: {} } };
+      const a = { properties: { a: {} }, description: note };
+      const limit = (schema: object) => SchemaBuilder.limitProperties(schema as any, 1);
+
+      it.each([
+        [false, undefined],
+        [{ type: 'boolean' }, undefined],
+        [true, true],
+        [{}, {}],
+      ])('beside %j for the others', (rest, kept) => {
+        for (const key of ['additionalProperties', 'unevaluatedProperties']) {
+          expect(limit({ ...ab, [key]: rest })).toEqual({ ...a, ...(kept !== undefined && { [key]: kept }) });
+          expect(limit({ properties: { a: {} }, [key]: rest })).toEqual({ properties: { a: {} }, [key]: rest });
+        }
+      });
+
+      it.each<[string, object, object]>([
+        ['`not`', { not: ab }, {}],
+        ['`oneOf`', { oneOf: [ab, { type: 'null' }] }, { anyOf: [a, { type: 'null' }] }],
+        ['`if`', { if: ab, then: { type: 'object' }, else: {}, title: 't' }, { title: 't' }],
+        ['`contains`', { contains: ab, maxContains: 2 }, { contains: a }],
+        ['`unevaluatedProperties`', { allOf: [ab], unevaluatedProperties: false }, { allOf: [a] }],
+        ['`not`, further down', { not: { items: { anyOf: [ab] } } }, {}],
+      ])('below %s', (_, schema, expected) => {
+        expect(limit(schema)).toEqual(expected);
+        expect(limit({ properties: { p: schema } })).toEqual({ properties: { p: expected } });
+      });
+
+      it('but not below a definition, or beside one', () => {
+        const schema = { $defs: { ab }, not: { type: 'null' }, oneOf: [{ $ref: '#/$defs/ab' }] };
+        expect(limit(schema)).toEqual({ ...schema, $defs: { ab: a } });
+      });
+
+      it('for every schema that shares them', () => {
+        const all = { anyOf: [{ not: ab }, { contains: ab, maxContains: 1 }] };
+        expect(limit(all)).toEqual({ anyOf: [{}, { contains: a }] });
+      });
+
+      it('in a schema that contains itself', () => {
+        const node: any = { properties: { self: {}, b: {} }, additionalProperties: false };
+        node.properties.self = { oneOf: [node, { type: 'null' }] };
+        const result = limit(node) as any;
+        expect(Object.keys(result)).toEqual(['properties', 'description']);
+        expect(result.properties.self.anyOf[0]).toBe(result);
+      });
+    });
   });
 
   describe('capDescriptions', () => {

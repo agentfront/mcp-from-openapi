@@ -181,6 +181,20 @@ const ANNOTATING_APPLICATORS = [
   'dependencies',
 ] as const;
 
+/** The subschemas that `keyword` of `schema` applies to the instance. The value of any other keyword holds none */
+function appliedUnder(schema: Readonly<Record<string, unknown>>, keyword: string): unknown[] {
+  const value = schema[keyword];
+  // The entries of any other value, such as an `enum`, are counted by no budget
+  if (!APPLIED_SCHEMA_KEYWORDS.has(keyword) || value === null || typeof value !== 'object') return [];
+  if (Array.isArray(value)) return value;
+  return APPLIED_SCHEMA_MAP_KEYWORDS.has(keyword) ? Object.values(value) : [value];
+}
+
+/** Every subschema that applies to the instance of `schema`, or to a part of it. Internal */
+export function appliedSubschemas(schema: Readonly<Record<string, unknown>>): unknown[] {
+  return Object.keys(schema).flatMap((keyword) => appliedUnder(schema, keyword));
+}
+
 /**
  * Keeps `schema` accepting every value the document's accepts when some of its subschemas accept more
  * (`isLoosened`: cut at a depth, or a cycle cut with `{}`), and returns whether one does, which makes
@@ -196,17 +210,7 @@ export function keepAccepting(
   isLoosened: (value: unknown) => boolean,
   converted: Readonly<Record<string, unknown>> = schema,
 ): boolean {
-  const loosenedUnder = (keyword: string): boolean => {
-    const value = converted[keyword];
-    // The entries of any other value, such as an `enum`, are counted by no budget
-    if (!APPLIED_SCHEMA_KEYWORDS.has(keyword) || value === null || typeof value !== 'object') return false;
-    const members = Array.isArray(value)
-      ? value
-      : APPLIED_SCHEMA_MAP_KEYWORDS.has(keyword)
-        ? Object.values(value)
-        : [value];
-    return members.some(isLoosened);
-  };
+  const loosenedUnder = (keyword: string): boolean => appliedUnder(converted, keyword).some(isLoosened);
   if (!Object.keys(converted).some(loosenedUnder)) return false;
   if (ANNOTATING_APPLICATORS.some(loosenedUnder)) {
     delete schema['unevaluatedProperties'];
@@ -2083,7 +2087,8 @@ export interface GenerateOptions {
   /**
    * Limit object nodes in generated schemas to their first N properties
    * (declaration order). Dropped properties are pruned from `required` and
-   * counted in a description note. The ROOT of `inputSchema` is exempt: its
+   * counted in a description note, and stay allowed, whatever their values:
+   * what would refuse them is left out (`SchemaBuilder.limitProperties`). The ROOT of `inputSchema` is exempt: its
    * properties are mapper-backed parameters, so the cap applies inside each
    * parameter subtree (and throughout output schemas). Unset = no limit.
    */
