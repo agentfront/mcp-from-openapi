@@ -51,6 +51,11 @@ describe('estimateJsonTokens', () => {
   });
 });
 
+/** The fields of a tool that a client shows a model */
+const advertisedOf = ({ name, title, description, annotations, inputSchema, outputSchema }: McpOpenAPITool) => ({
+  ...{ name, title, description, annotations, inputSchema, outputSchema },
+});
+
 describe('estimateToolTokens', () => {
   it('estimates ceil(chars / 4) of the advertised definition', () => {
     const tool = makeTool('t');
@@ -63,18 +68,39 @@ describe('estimateToolTokens', () => {
     expect(estimateToolTokens(tool)).toBe(Math.ceil(JSON.stringify(advertised).length / 4));
   });
 
-  it('counts a tool too long to write as one string by its parts', () => {
-    const tool = makeTool('t');
-    const tokens = estimateToolTokens(tool);
-    // As it does past 512 MB, for one long text that hundreds of properties share
-    const stringify = jest.spyOn(JSON, 'stringify').mockImplementation(() => {
-      throw new RangeError('Invalid string length');
-    });
-    try {
-      expect(estimateToolTokens(tool)).toBe(tokens);
-    } finally {
-      stringify.mockRestore();
+  it('counts a tool too long to write as one string, whose properties share one long text', () => {
+    const described = (count: number, description: string) =>
+      makeTool('t', {
+        inputSchema: { properties: Object.fromEntries(Array.from({ length: count }, (_, i) => [`p${1000 + i}`, { description }])) } as any,
+      });
+    const text = 'any '.repeat(250_000);
+    const [none, one] = [0, 1].map((count) => JSON.stringify(described(count, text).inputSchema).length);
+    // Each property after the first has a comma before it
+    const characters = JSON.stringify(advertisedOf(described(0, text))).length - none + one + 599 * (one - none + 1);
+    expect(characters).toBeGreaterThan(2 ** 29);
+    expect(estimateToolTokens(described(600, text))).toBe(Math.ceil(characters / 4));
+  });
+
+  it('counts what JSON.stringify writes, escapes included', () => {
+    const shared = { description: 'a "quoted" \\ text\n', 'a "name"': ['\u0000', '\ud83d', '\u2028', '\u{1f600}'], default: new Date(0) };
+    const odd = { undefined, call: () => 1, list: [undefined, , NaN, -0, 1e21], boolean: [true, false], none: null };
+    const inputSchema = { type: 'object', properties: { a: shared, b: shared, c: { allOf: [shared, odd] } } } as any;
+    const tool = makeTool('t', { title: 'The "tool"', inputSchema, outputSchema: { anyOf: [shared, {}] } as any });
+    for (const padding of ['', '.', '..', '...']) {
+      const padded = { ...tool, description: padding };
+      expect(estimateToolTokens(padded)).toBe(Math.ceil(JSON.stringify(advertisedOf(padded)).length / 4));
     }
+  });
+
+  it('counts the escapes of long texts up to a limit, and each text by its length from there on', () => {
+    const lines = '\n'.repeat(400_000);
+    const tokens = (count: number) =>
+      estimateToolTokens(makeTool('t', { description: '', inputSchema: { enum: Array.from({ length: count }, () => lines) } as any }));
+    const [none, one, two, three] = [0, 1, 2, 3].map(tokens);
+    expect(one - none).toBeGreaterThanOrEqual(200_000);
+    expect(two - one).toBeGreaterThanOrEqual(200_000);
+    expect(three - two).toBeLessThan(100_010);
+    expect(tokens(4) - three).toBeLessThan(100_010);
   });
 
   it('does not take another failure for a long string', () => {
@@ -205,6 +231,12 @@ describe('analyzeToolSet', () => {
 
     expect(report.warnings).toHaveLength(1);
     expect(report.warnings[0]).toContain('3 tools');
+  });
+
+  it('estimates each tool as estimateToolTokens does', () => {
+    const text = 'one "text"\n'.repeat(2000);
+    const tools = ['a', 'b', 'c'].map((name) => makeTool(name, { description: 'x "y"', inputSchema: { description: text, title: 'x "y"' } as any }));
+    expect(analyzeToolSet(tools).perTool).toEqual(tools.map((tool) => ({ name: tool.name, tokens: estimateToolTokens(tool) })));
   });
 
   it('handles an empty tool set', () => {

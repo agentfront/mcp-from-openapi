@@ -20,7 +20,7 @@ report.perTool[0]; // { name: 'searchOrders', tokens: 2140 }  (heaviest first)
 report.warnings; // actionable strings, empty when comfortably sized
 ```
 
-Warnings fire when the set crosses the thresholds where agent accuracy is known to degrade (defaults: 40 tools, 10K total tokens, 2K per tool — all overridable via `AnalyzeToolSetOptions`). The estimate is `chars / 4` over the advertised definition — a sizing signal for curation, not a tokenizer (real counts vary ~±20% by model).
+Warnings fire when the set crosses the thresholds where agent accuracy is known to degrade (defaults: 40 tools, 10K total tokens, 2K per tool — all overridable via `AnalyzeToolSetOptions`). The estimate is `chars / 4` over the advertised definition — a sizing signal for curation, not a tokenizer (real counts vary ~±20% by model). The definition is measured, not written, so a tool that is far too long to write is sized as fast as any other. Of texts over 10,000 characters, one call reads the first 10 million characters for what JSON escapes add (`estimateToolTokens` 1 million) and takes the others by their length.
 
 ## Overlays
 

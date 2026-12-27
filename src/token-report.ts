@@ -1,3 +1,4 @@
+import { jsonLength } from './json-length';
 import type { McpOpenAPITool } from './types';
 
 /**
@@ -48,46 +49,45 @@ export interface AnalyzeToolSetOptions {
   perToolWarning?: number;
 }
 
-/** Before an object on the stack of `estimateJsonTokens`: all it holds has been read */
-const END = Symbol('end');
+/** Up to how many characters the length a text has as JSON is remembered: V8 tells longer ones of one length apart by reading them */
+const REMEMBERED_TEXT = 10_000;
+
+/** The characters of longer texts read for one tool, and for one tool set. Past it the escapes of the rest are not counted */
+const READ_FOR_TOOL = 1_000_000;
+const READ_FOR_SET = 10_000_000;
+
+/** The length of a text as JSON, quotes and escapes included, each text read once: one can be in every property of every tool */
+function writtenLength(allowance: number): (text: string) => number {
+  const known = new Map<string, number>();
+  let unread = allowance;
+  return (text) => {
+    if (text.length > REMEMBERED_TEXT) {
+      unread -= text.length;
+      return unread < 0 ? text.length + 2 : JSON.stringify(text).length;
+    }
+    let length = known.get(text);
+    if (length === undefined) known.set(text, (length = JSON.stringify(text).length));
+    return length;
+  };
+}
+
+/** `ceil(chars / 4)`: the common average for JSON-heavy English text */
+const tokensOf = (characters: number): number => Math.ceil(characters / 4);
 
 /**
- * `ceil(chars / 4)` of a value as JSON, without what escapes add: under 1%
- * for all tools of a real API. It asks a text for its length and does not read
- * it: one endless text of a document can be in every property of every tool,
- * and takes minutes to read. For a tree of any depth; a value that holds
- * itself is a `TypeError`, as for `JSON.stringify`. Internal.
+ * The tokens of a value as JSON, without what escapes add: under 1% for all tools of a real API. It asks a text for its
+ * length and does not read it: one endless text of a document can be in every property of every tool, and takes minutes
+ * to read. For a value of any depth; one that holds itself is a `TypeError`, as for `JSON.stringify`. Internal.
  */
 export function estimateJsonTokens(root: unknown): number {
-  let length = 0;
-  const pending: unknown[] = [root];
-  /** The objects that hold the value read now */
-  const holders = new Set<unknown>();
-  while (pending.length > 0) {
-    const value = pending.pop();
-    if (value === END) {
-      holders.delete(pending.pop());
-    } else if (typeof value === 'string') {
-      length += value.length + 2;
-    } else if (typeof value !== 'object' || value === null) {
-      length += String(value).length;
-    } else {
-      if (holders.has(value)) throw new TypeError('A value that holds itself cannot be written as JSON');
-      holders.add(value);
-      pending.push(value, END);
-      // `[1,2]` and `{"a":1}`: one character to open, and one after each part
-      const isList = Array.isArray(value);
-      let parts = 0;
-      for (const [key, part] of isList ? value.entries() : Object.entries(value)) {
-        if (part === undefined) continue;
-        parts++;
-        if (!isList) length += (key as string).length + 3;
-        pending.push(part);
-      }
-      length += Math.max(2, parts + 1);
-    }
-  }
-  return Math.ceil(length / 4);
+  return tokensOf(jsonLength(root, (text) => text.length + 2));
+}
+
+/** `estimateToolTokens`, with `textLength` for the texts of the tool */
+function toolTokens(tool: McpOpenAPITool, textLength: (text: string) => number): number {
+  const { name, title, description, annotations, inputSchema, outputSchema } = tool;
+  // One that is `undefined` is left out, as JSON leaves it out
+  return tokensOf(jsonLength({ name, title, description, annotations, inputSchema, outputSchema }, textLength));
 }
 
 /**
@@ -97,24 +97,12 @@ export function estimateJsonTokens(root: unknown): number {
  *
  * The estimate is `ceil(chars / 4)` — the common BPE average for JSON-heavy
  * English text. It is a sizing signal for curation decisions, not a
- * tokenizer: real counts vary by model within roughly ±20%.
+ * tokenizer: real counts vary by model within roughly ±20%. The tool is not
+ * written: a text or a part it holds in many places is read once, and of texts
+ * over 10,000 characters only the first million is read for escapes.
  */
 export function estimateToolTokens(tool: McpOpenAPITool): number {
-  const advertised = {
-    name: tool.name,
-    ...(tool.title !== undefined && { title: tool.title }),
-    description: tool.description,
-    ...(tool.annotations !== undefined && { annotations: tool.annotations }),
-    inputSchema: tool.inputSchema,
-    ...(tool.outputSchema !== undefined && { outputSchema: tool.outputSchema }),
-  };
-  try {
-    return Math.ceil(JSON.stringify(advertised).length / 4);
-  } catch (error) {
-    // Longer than a string can be: one long text that many properties share
-    if (error instanceof RangeError) return estimateJsonTokens(advertised);
-    throw error;
-  }
+  return toolTokens(tool, writtenLength(READ_FOR_TOOL));
 }
 
 /**
@@ -132,8 +120,9 @@ export function analyzeToolSet(tools: McpOpenAPITool[], options: AnalyzeToolSetO
   const maxRecommendedTools = options.maxRecommendedTools ?? 40;
   const perToolWarning = options.perToolWarning ?? 2000;
 
+  const textLength = writtenLength(READ_FOR_SET);
   const perTool = tools
-    .map((tool) => ({ name: tool.name, tokens: estimateToolTokens(tool) }))
+    .map((tool) => ({ name: tool.name, tokens: toolTokens(tool, textLength) }))
     .sort((a, b) => b.tokens - a.tokens || (a.name < b.name ? -1 : 1));
 
   const estimatedTokens = perTool.reduce((sum, entry) => sum + entry.tokens, 0);
