@@ -536,6 +536,9 @@ describe('resolveDocumentBase', () => {
   it(`refuses a $self, or what it resolves to, longer than ${MAX_BASE_URI_LENGTH} characters`, () => {
     const long = `https://example.com/${'a'.repeat(MAX_BASE_URI_LENGTH)}`;
     expect(resolve(long).diagnostics).toEqual(refused(`is longer than ${MAX_BASE_URI_LENGTH} characters`));
+    expect(resolve(`https://example.com/${'a'.repeat(9_000_000)}`).diagnostics).toEqual(
+      refused(`is longer than ${MAX_BASE_URI_LENGTH} characters`),
+    );
     const atLimit = `https://example.com/${'a'.repeat(MAX_BASE_URI_LENGTH - 'https://example.com/'.length)}`;
     expect(resolve(atLimit).base?.href).toBe(atLimit);
     // A relative $self within the limit can resolve past it
