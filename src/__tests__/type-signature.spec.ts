@@ -196,6 +196,26 @@ describe('emitToolTypeScript text', () => {
     emitToolTypeScript('t', undefined, { type: 'object', properties: { a: property } } as JsonSchema, undefined, options)
       .declaration.split('\n\ntype TOutput')[0];
 
+  it('writes characters no one sees as their escapes, in comments, names and literals', () => {
+    const text = 'a\u200b\u202eb\u0085\ud83d\ud83d\ude00';
+    const escaped = 'a\\u200b\\u202eb\\u0085\\ud83d\ud83d\ude00';
+    expect(sig({ type: 'object', properties: { [text]: { enum: [text, 'é "x"'] } } })).toBe(
+      `(input?: { "${escaped}"?: "${escaped}" | "é \\"x\\"" }) => Promise<unknown>`,
+    );
+    expect(declared({ type: 'string', description: text, format: text, default: text })).toBe(
+      ['interface TInput {', '  /**', `   * ${escaped}`, `   * @format ${escaped}`, `   * @default "${escaped}"`, '   */', '  a?: string;', '}'].join('\n'),
+    );
+    const { declaration } = emitToolTypeScript('t', text, {}, { anyOf: [{ 'x-status-code': 200, 'x-content-type': 'a\nb' }] } as any);
+    expect(declaration.split('\n')[0]).toBe(`/** ${escaped} */`);
+    expect(declaration).toContain('  | /** status 200 (a\\u000ab) */ unknown;');
+  });
+
+  it('starts a line of a comment at every line break, and keeps tabs', () => {
+    expect(declared({ type: 'string', description: 'one\r\n\ttwo\rthree\nfour' })).toBe(
+      ['interface TInput {', '  /**', '   * one', '   * \ttwo', '   * three', '   * four', '   */', '  a?: string;', '}'].join('\n'),
+    );
+  });
+
   it('leaves out a default JSON has no form for, or that there is no room for', () => {
     const own: any = {};
     own.own = own;

@@ -76,6 +76,8 @@ toPascalIdentifier('3d.scan'); // "T3dScan"
 
 | more than 10 million characters | `unknown`, without comments, for what is left of the input or output |
 
+Characters that no one sees, or that reorder the text around them, are written as their `\uXXXX` escapes, in comments as in names and literals: control characters, bidirectional formatting, zero-width characters, line and paragraph separators, and half a surrogate pair. A literal is still the same text. A comment has a line for each line of the description, whatever its line breaks (`\n`, `\r\n`, `\r`), and keeps tabs.
+
 A schema nested too deeply for a large `maxDepth` (thousands of levels) is a `SchemaError`.
 
 All `x-` annotation keywords (`x-parameter-location`, `x-status-code`, `x-mcp-header`, …) are ignored for typing.

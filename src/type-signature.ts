@@ -8,6 +8,7 @@
  * type — consumers that wrap results (e.g. `{status, ok, data, error}`) must
  * wrap the type themselves.
  */
+import { printable } from './errors';
 import { jsonLength } from './json-length';
 import { withinCallStack } from './schema-builder';
 import type { JsonSchema } from './types';
@@ -108,8 +109,13 @@ function dedupe(parts: string[]): string[] {
   return [...new Set(parts)];
 }
 
+/** `value` as a literal: a character that a reader cannot see, or that moves others, is written as its escape */
+function literalText(value: unknown): string {
+  return printable(JSON.stringify(value));
+}
+
 function quoteKey(name: string): string {
-  return IDENTIFIER.test(name) ? name : JSON.stringify(name);
+  return IDENTIFIER.test(name) ? name : literalText(name);
 }
 
 function literalOf(value: unknown): string {
@@ -122,7 +128,7 @@ function literalOf(value: unknown): string {
     return Number.isFinite(value) ? JSON.stringify(value) : 'number';
   }
   if (t === 'string' || t === 'boolean') {
-    return JSON.stringify(value);
+    return literalText(value);
   }
   return 'unknown';
 }
@@ -135,13 +141,14 @@ const RESERVED_WORDS = new Set([
   'implements', 'interface', 'let', 'package', 'private', 'protected', 'public', 'static', 'yield', 'await',
 ]);
 
-function escapeJsdoc(text: string): string {
-  return text.replace(/\*\//g, '*\\/');
+/** A line of a comment: it cannot end the comment, and characters are written as in a literal, a tab as it is */
+function escapeJsdoc(line: string): string {
+  return line.replace(/\*\//g, '*\\/').split('\t').map(printable).join('\t');
 }
 
 /** `text` as the lines of a comment */
 function commentLines(text: string): string[] {
-  return escapeJsdoc(text).split('\n');
+  return text.split(/\r\n|[\r\n]/).map(escapeJsdoc);
 }
 
 /** `value` as JSON, or `undefined` when it has no such form or one longer than `maxLength` */
