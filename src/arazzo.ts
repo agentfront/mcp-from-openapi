@@ -1508,9 +1508,11 @@ export async function fromArazzo(document: ArazzoDocument | string, options: Fro
 
   // One source loaded with `secureDefaults` is enough to have its limit. The generators count what they make for the
   // steps against the same budget
-  const secureDefaults = [...sources.generators.values()].some((generator) => generator['options'].secureDefaults);
+  const generators = [...sources.generators.values()];
+  const secureDefaults = generators.some((generator) => generator['options'].secureDefaults);
   const generateOptions = { ...options.generateOptions };
-  const run = runBudget(generateOptions, secureDefaults);
+  const documents = [doc, ...generators.map((generator) => generator['declaredDocument']())];
+  const run = runBudget(generateOptions, secureDefaults, documents);
   shareRunBudget(generateOptions, run);
   const ctx: BuildContext = {
     doc,

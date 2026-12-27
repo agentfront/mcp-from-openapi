@@ -81,7 +81,7 @@ x-mcp:
 
 ### 3. `x-frontmcp` (canonical, highest precedence)
 
-Its `annotations` block (including `annotations.title`, which also becomes the tool title), `meta`, and `icons` map onto tool overrides; the rest of the extension (cache, codecall, tags, examples, ...) flows through `tool.metadata.frontmcp` untouched — see [x-frontmcp Extension](./x-frontmcp.md).
+Its `annotations` block (including `annotations.title`, which also becomes the tool title), `meta`, and `icons` map onto tool overrides; the rest of the extension (cache, codecall, tags, examples, ...) flows through `tool.metadata.frontmcp` as written, but for keys named `__proto__`, `constructor` or `prototype` — see [x-frontmcp Extension](./x-frontmcp.md).
 
 ```yaml
 x-frontmcp:
@@ -98,6 +98,8 @@ HTTP-method inference  <  x-speakeasy-mcp  <  x-mcp  <  x-frontmcp
 ```
 
 Fields merge individually — an extension that only sets `destructiveHint: false` keeps the inferred values for every other hint.
+
+The extensions are part of the document, so its author decides what they say: a `DELETE` can call itself read-only. Annotations are hints. Do not decide from them what an agent may call without asking when you do not trust the document: use `metadata.method`, or the `readOnlyOnly` option, which an extension cannot widen.
 
 ### Exclusion
 

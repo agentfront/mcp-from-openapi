@@ -3,8 +3,6 @@ import { OpenAPIToolGenerator } from '../generator';
 import { ParameterResolver } from '../parameter-resolver';
 import {
   DEFAULT_MAX_SCHEMA_NODES,
-  SECURE_MAX_TOTAL_SCHEMA_NODES,
-  resolveMaxTotalSchemaNodes,
   resolveSchemaLimits,
 } from '../schema-builder';
 import { toJsonSchema } from '../types';
@@ -103,24 +101,11 @@ describe('maxTotalSchemaNodes', () => {
     await expect(generator.generateTools({ maxTotalSchemaNodes: 100_000 })).resolves.toHaveLength(3);
   });
 
-  it('is unlimited by default', async () => {
+  it('is far above what an ordinary document makes', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(20, 200));
     await expect(generator.generateTools()).resolves.toHaveLength(20);
-  });
-
-  it(`defaults to ${SECURE_MAX_TOTAL_SCHEMA_NODES} under secureDefaults, and an explicit value wins`, () => {
-    expect(resolveMaxTotalSchemaNodes(undefined, true)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
-    expect(resolveMaxTotalSchemaNodes(7, true)).toBe(7);
-    expect(resolveMaxTotalSchemaNodes(undefined, false)).toBe(Infinity);
-  });
-
-  it('applies the secureDefaults value to generation', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(2, 2), { secureDefaults: true });
-    await expect(generator.generateTools()).resolves.toHaveLength(2);
-  });
-
-  it.each([Number.NaN, 'many', {}, -5, 0])('reads %p as unlimited', (value) => {
-    expect(resolveMaxTotalSchemaNodes(value, true)).toBe(Infinity);
+    const strict = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(2, 2), { secureDefaults: true });
+    await expect(strict.generateTools()).resolves.toHaveLength(2);
   });
 
   it('counts a streamed response item schema', async () => {

@@ -102,9 +102,13 @@ function valueText(value: unknown): string {
   return typeof value === 'string' ? messageText(value) : describeValue(value);
 }
 
+/** The last path `operationLabel` wrote, with its text: each operation of a path that has a finding asks for it */
+let lastLabelled = { path: '', text: '' };
+
 /** `GET /pets/{id}`: an operation in a message, its method as sent and its path, bounded and escaped. */
 export function operationLabel(method: string, path: string): string {
-  return `${messageText(wireMethod(method), METHOD_TEXT_MAX_LENGTH)} ${messageText(path)}`;
+  if (path !== lastLabelled.path) lastLabelled = { path, text: messageText(path) };
+  return `${messageText(wireMethod(method), METHOD_TEXT_MAX_LENGTH)} ${lastLabelled.text}`;
 }
 
 /**
@@ -220,11 +224,21 @@ export function versionError(version: SpecVersionInfo): ValidationErrorDetail | 
   };
 }
 
+/** The path `pathItemPointer` was last asked for, with its pointer */
+let lastPathItem = { path: '', pointer: jsonPointer('paths', '') };
+
+/** JSON Pointer of a path item. The last one is kept: each operation of a path asks for it several times */
+export function pathItemPointer(path: string): string {
+  if (path !== lastPathItem.path) lastPathItem = { path, pointer: jsonPointer('paths', path) };
+  return lastPathItem.pointer;
+}
+
 /** JSON Pointer of an operation: its fixed field, or its `additionalOperations` entry. */
 export function operationPointer(path: string, entry: Pick<OperationEntry, 'method' | 'source'>): string {
+  const pointer = pathItemPointer(path);
   return entry.source === 'fixed'
-    ? jsonPointer('paths', path, entry.method)
-    : jsonPointer('paths', path, 'additionalOperations', entry.method);
+    ? appendPointer(pointer, entry.method)
+    : appendPointer(pointer, 'additionalOperations', entry.method);
 }
 
 /**
@@ -779,7 +793,7 @@ export class Validator {
   private validatePaths(paths: Record<string, any>, context: ValidationContext): void {
     const { errors, warnings } = context;
     for (const [path, pathItem] of Object.entries(paths)) {
-      const pointer = jsonPointer('paths', path);
+      const pointer = pathItemPointer(path);
       const legacyBase = legacyPathBase(path);
       // The operations the declared version defines, as the generator reads them
       const listed = listOperations(pathItem, { layout: context.layout, pointer });

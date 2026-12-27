@@ -202,9 +202,9 @@ describe('assertBoundedOperations', () => {
     const at = (length: number, operations: number) =>
       check({ servers: list(length, () => ({})), paths: { '/a': additional(operations) } });
     expect(() => at(100, 30_000)).not.toThrow();
-    // 500,000 is 24,752 times a fifth of 101
-    expect(() => at(101, 1 + 24_752)).not.toThrow();
-    expect(() => at(101, 1 + 24_753)).toThrow(ParseError);
+    // 500,000 is 24,691 times a fifth of 101, with the path at 0.05
+    expect(() => at(101, 1 + 24_691)).not.toThrow();
+    expect(() => at(101, 1 + 24_692)).toThrow(ParseError);
   });
 
   it.each<[string, Values, Values]>([
@@ -263,11 +263,21 @@ describe('assertBoundedOperations', () => {
     const path = `/${'p'.repeat(99_996)}`;
     expect(() => check({ paths: { [path]: additional(501) } })).not.toThrow();
     expect(() => check({ paths: { [path]: additional(502) } })).toThrow(ParseError);
-    // A name too short to count, however many operations the path has, and one that is not
-    expect(() => check({ paths: { ['p'.repeat(9_997)]: additional(6000) } })).not.toThrow();
-    expect(() => check({ paths: { ['p'.repeat(9_998)]: additional(6000) } })).toThrow(ParseError);
+    // A shorter one counts for as much, by the number of the operations
+    expect(() => check({ paths: { ['p'.repeat(9_997)]: additional(5001) } })).not.toThrow();
+    expect(() => check({ paths: { ['p'.repeat(9_997)]: additional(5002) } })).toThrow(ParseError);
     // Paths without operations take nothing off the count
     expect(() => check({ paths: { ...map(600, () => ({}), path), [path]: additional(502) } })).toThrow(ParseError);
+  });
+
+  it('counts every parameter that the operations of a path item take from it', () => {
+    // A name and a location: two values, and their text
+    const at = (operations: number) =>
+      check({ paths: { '/': { parameters: list(10, () => ({ name: 'q'.repeat(7), in: 'query' })), ...additional(operations) } } });
+    // Ten times 1 + 0.1 + 0.08, and the path at 0.04
+    const each = 10 * 1.18 + 0.04;
+    expect(() => at(Math.floor(500_000 / each))).not.toThrow();
+    expect(() => at(Math.ceil(500_000 / each) + 2)).toThrow(ParseError);
   });
 
   it.each([
