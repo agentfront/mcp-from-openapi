@@ -136,18 +136,21 @@ class FindingList {
 
   constructor(private readonly noun: 'errors' | 'warnings') {}
 
-  push(...findings: ValidationErrorDetail[]): void {
-    for (const finding of findings) {
-      if (this.items.length < MAX_DIAGNOSTICS) {
-        this.items.push(finding);
-      } else if (!this.truncated) {
-        this.truncated = true;
-        this.items.push({
-          message: `Only the first ${MAX_DIAGNOSTICS} ${this.noun} are listed; the document has more`,
-          code: 'DIAGNOSTICS_TRUNCATED',
-        });
-      }
+  push(finding: ValidationErrorDetail): void {
+    if (this.items.length < MAX_DIAGNOSTICS) {
+      this.items.push(finding);
+    } else if (!this.truncated) {
+      this.truncated = true;
+      this.items.push({
+        message: `Only the first ${MAX_DIAGNOSTICS} ${this.noun} are listed; the document has more`,
+        code: 'DIAGNOSTICS_TRUNCATED',
+      });
     }
+  }
+
+  /** Each of `diagnostics`, which can be as many as a document has entries: too many for the arguments of a call */
+  pushAll(diagnostics: Iterable<SpecDiagnostic>): void {
+    for (const diagnostic of diagnostics) this.push(toFinding(diagnostic));
   }
 }
 
@@ -545,7 +548,7 @@ export class Validator {
     // Check OpenAPI version
     const versionProblem = versionError(version);
     if (versionProblem !== undefined) errors.push(versionProblem);
-    warnings.push(...version.diagnostics.map(toFinding));
+    warnings.pushAll(version.diagnostics);
 
     // `$self` (3.2 and later): a URI reference without a fragment. In an
     // older document it is not read, which the generator reports too
@@ -653,7 +656,7 @@ export class Validator {
 
     // Last, so they never take the place of another warning in a list that is cut
     const findings = schemaFindings(document);
-    warnings.push(...findings.filter(({ severity }) => severity !== 'info').map(toFinding));
+    warnings.pushAll(findings.filter(({ severity }) => severity !== 'info'));
 
     const result: ValidationResult = {
       valid: errors.items.length === 0,
@@ -718,7 +721,7 @@ export class Validator {
     const servers = ownProperty(owner, 'servers');
     const listPointer = appendPointer(pointer, 'servers');
     this.validateEntries(servers, listPointer, context, SERVER_FIELD_TYPES, describeServer);
-    if (context.usesServers) context.warnings.push(...serverUrlDiagnostics(servers, listPointer).map(toFinding));
+    if (context.usesServers) context.warnings.pushAll(serverUrlDiagnostics(servers, listPointer));
   }
 
   /**
@@ -803,10 +806,10 @@ export class Validator {
 
       this.validateFieldTypes(pathItem, PATH_ITEM_FIELD_TYPES, pointer, context);
       this.validateServers(pathItem, pointer, context);
-      warnings.push(...pathFragmentDiagnostics(path, pointer).map(toFinding));
+      warnings.pushAll(pathFragmentDiagnostics(path, pointer));
 
       // Operation fields the declared version does not define: not read, reported
-      warnings.push(...skippedOperationDiagnostics(pathItem, context.layout, context.version, pointer).map(toFinding));
+      warnings.pushAll(skippedOperationDiagnostics(pathItem, context.layout, context.version, pointer));
 
       // Path-item-level parameters apply to every operation (OpenAPI 4.8.9).
       // They get their own validation pass (their location is the path item,
@@ -864,9 +867,9 @@ export class Validator {
     const pointer = operationPointer(path, entry);
     const label = operationLabel(method, path);
     this.validateFieldTypes(operation, OPERATION_FIELD_TYPES, pointer, context);
-    warnings.push(...operationTextDiagnostics(operation, pointer).map(toFinding));
+    warnings.pushAll(operationTextDiagnostics(operation, pointer));
     this.validateServers(operation, pointer, context);
-    if (!context.swagger) warnings.push(...requestBodyTypeDiagnostics(operation, pointer).map(toFinding));
+    if (!context.swagger) warnings.pushAll(requestBodyTypeDiagnostics(operation, pointer));
     for (const field of ['security', 'responses']) {
       this.validateEntries(ownProperty(operation, field), appendPointer(pointer, field), context);
     }
@@ -1190,7 +1193,7 @@ export class Validator {
       }
 
       // `content`: one usable media type, and not together with `schema`
-      warnings.push(...parameterContentDiagnostics(param, appendPointer(pointer, i)).map(toFinding));
+      warnings.pushAll(parameterContentDiagnostics(param, appendPointer(pointer, i)));
     }
 
     // A list must not repeat a parameter (`name` and `in`)
@@ -1218,7 +1221,10 @@ function pathTemplateProblem(path: string): string | undefined {
   const sent = readPathKey(path).path;
   const problem = segmentProblem(sent);
   if (problem !== undefined) return `is sent as ${messageText(sent)}, which ${problem}`;
-  if (!/^(?:[^{}]|\{[^{}]+\})*$/.test(path)) return 'has a `{` or `}` that is not part of a `{name}` template expression';
+  // Taken out one by one: an expression for the whole key would need the more stack the longer the key is
+  if (/[{}]/.test(path.replace(/\{[^{}]+\}/g, ''))) {
+    return 'has a `{` or `}` that is not part of a `{name}` template expression';
+  }
   return undefined;
 }
 

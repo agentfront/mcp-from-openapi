@@ -4799,6 +4799,15 @@ describe('Response-shaping metadata hints', () => {
       properties: { results: { type: 'array', items: { type: 'string' } } },
     });
     expect(nested).toEqual({ unboundedArray: true, largeResponseRisk: true });
+
+    const list = { type: 'array', items: { type: 'string' } };
+    for (const schema of [
+      { type: 'array', items: list, maxItems: 5 },
+      { type: 'object', additionalProperties: list },
+      { anyOf: [{ type: 'string' }, list] },
+    ]) {
+      expect(await hintsFor([], schema)).toEqual({ unboundedArray: true, largeResponseRisk: true });
+    }
   });
 
   it('reports pagination params even for bounded responses', async () => {

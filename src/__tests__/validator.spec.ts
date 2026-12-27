@@ -1593,6 +1593,16 @@ describe('version-aware validation (issue #55)', () => {
       expect(escaped.warnings![0].message).toBe('Operation missing operationId: GET /a\\u001b[31m\\u000a');
     });
 
+    it('reads a list and a path key of any length', async () => {
+      const servers = Array.from({ length: 200_000 }, () => ({ url: '/?' }));
+      const listed = await validate({ ...doc('3.0.3', { '/a': { get: { operationId: 'a', responses: ok } } }), servers });
+      expect([listed.valid, listed.warnings!.length]).toEqual([true, MAX_DIAGNOSTICS + 1]);
+      expect(listed.warnings![0]).toMatchObject({ code: 'INVALID_SERVER_URL', path: '/servers/0/url' });
+
+      const long = await validate(doc('3.0.3', { [`/${'p'.repeat(8_500_000)}`]: { get: { operationId: 'a', responses: ok } } }));
+      expect(long).toMatchObject({ valid: true, errors: undefined, warnings: undefined });
+    });
+
     it('caps warnings the same way', async () => {
       const paths = Object.fromEntries(Array.from({ length: 1500 }, (_, i) => [`/p${i}`, { get: { responses: ok } }]));
       const result = await validate(doc('3.0.3', paths));

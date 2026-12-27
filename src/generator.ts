@@ -898,17 +898,14 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
   const isArray = type === 'array' || (Array.isArray(type) && type.includes('array'));
   if (isArray && record['maxItems'] === undefined) return true;
 
-  const children: unknown[] = [];
+  const holds = (child: unknown): boolean => hasUnboundedArray(child, seen);
   const properties = record['properties'];
-  if (properties && typeof properties === 'object') children.push(...Object.values(properties));
-  for (const key of ['items', 'additionalProperties', 'contentSchema']) {
-    const value = record[key];
-    if (value && typeof value === 'object') children.push(value);
-  }
-  for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
-    if (Array.isArray(record[key])) children.push(...(record[key] as unknown[]));
-  }
-  return children.some((child) => hasUnboundedArray(child, seen));
+  if (properties && typeof properties === 'object' && Object.values(properties).some(holds)) return true;
+  if (['items', 'additionalProperties', 'contentSchema'].some((key) => holds(record[key]))) return true;
+  return ['allOf', 'anyOf', 'oneOf', 'prefixItems'].some((key) => {
+    const members = record[key];
+    return Array.isArray(members) && members.some(holds);
+  });
 }
 
 /**
