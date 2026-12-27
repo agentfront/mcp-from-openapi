@@ -9245,6 +9245,12 @@ describe('Base URI, $self and references to other documents', () => {
       expect(other.message).toContain('at "#/a%b~1c"');
       expect(other.context).toMatchObject({ rule: 'protocol' });
       expect(other.context).not.toHaveProperty('path');
+      // A file that is nothing but a $ref has no place to name
+      routes['/other.json'] = { $ref: 'ftp://a.example/a.json' };
+      const whole = await rejection(
+        (await OpenAPIToolGenerator.fromJSON(entry(`${origin}/other.json`), { refResolution: internal })).generateTools(),
+      );
+      expect(whole.message).toContain('Cannot read $ref "ftp://a.example/a.json" resolved against');
     });
   });
 

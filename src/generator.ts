@@ -694,7 +694,7 @@ class ExternalRefError extends Error {
     // A relative reference of a document that has no base URI resolves against the working directory
     const relative = !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference);
     const hint =
-      !documentHasBase && relative && (base?.startsWith(WORKING_DIRECTORY) ?? true)
+      !documentHasBase && relative && base?.startsWith(WORKING_DIRECTORY)
         ? ' (the document has no base URI, so its relative references resolve against the working directory: ' +
           'load it with fromFile or fromURL, or pass LoadOptions.documentUri)'
         : '';
