@@ -210,6 +210,23 @@ describe('ReferencedDocuments', () => {
       expect(documents.routeOf(root.b).value).toBe(root);
     });
 
+    it('takes one from the document of the reference only, in whatever order the documents are read', async () => {
+      const ids = 'https://ids.example/pet.json';
+      const named = { openapi: '3.1.0', pet: { $id: ids, title: 'named' }, use: { $ref: ids } };
+      const other = { use: { $ref: `${ids}#/title` } };
+      const files = { '/api/named.json': named, '/api/other.json': other, [ids]: { title: 'read' } };
+      for (const names of [['named.json', 'other.json'], ['other.json', 'named.json']]) {
+        const { documents, visited } = await load(names.map(($ref) => ({ $ref })), files);
+        const uses = visited.flatMap((document) => ('use' in (document as Values) ? [(document as typeof other).use] : []));
+        expect(uses).toHaveLength(2);
+        const [ofNamed, ofOther] = names[0] === 'named.json' ? uses : uses.reverse();
+        expect(documents.routeOf(ofNamed)).toMatchObject({ value: { title: 'named' }, address: `/api/named.json ${ids}` });
+        expect(documents.routeOf(ofOther)).toMatchObject({ value: { title: 'read' }, address: `${ids}#/title` });
+      }
+      const alone = await load({ $ref: 'named.json' }, files);
+      expect(alone.urls()).toEqual(['/api/named.json']);
+    });
+
     it('ignores one that is empty or no text', async () => {
       const root = { openapi: '3.1.0', a: { $id: '', x: { $ref: 'a.json' } }, b: { $id: 5, x: { $ref: 'b.json' } } };
       expect((await load(root, { '/api/a.json': {}, '/api/b.json': {} })).urls()).toEqual(['/api/a.json', '/api/b.json']);
