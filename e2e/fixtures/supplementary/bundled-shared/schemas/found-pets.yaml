@@ -1,0 +1,2 @@
+type: array
+items: { $ref: found-pet.yaml }

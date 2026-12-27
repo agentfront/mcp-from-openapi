@@ -36,12 +36,14 @@ import {
 } from './types';
 import { readParameterContent, refusesBody, requestBodyMediaType } from './parameter-resolver';
 import { readStatusKey, responseMediaType } from './response-builder';
-import { referenceFollower } from './base-uri';
+import { localReadings, referenceFollower } from './base-uri';
+import { PointerTargets, throughReferences, type Route } from './pointer-targets';
 import { writtenDocument, type WrittenDocument } from './reference-sites';
 import { RepeatedEntries } from './repeated-entries';
 import { hasRule, readKeywords } from './schema-keywords';
 import { recursiveSchemas, type SchemaNode } from './schema-recursion';
-import { at, pointerOf, rootPlace, schemaTargets, type Place } from './schema-resources';
+import { at, pointerOf, rootPlace, type Place } from './places';
+import { schemaTargets } from './schema-resources';
 
 /**
  * How many levels deep a place can be. A tool keeps 10 levels of a schema
@@ -158,6 +160,8 @@ class SchemaWalk {
   private readonly repeated = new RepeatedEntries();
   /** Where the references lead that are read by a name of a schema */
   private readonly targets: ReadonlyMap<object, Place>;
+  /** Where every reference leads. A pointer goes through another one only where dereferencing has it do so. */
+  private readonly pointers: PointerTargets;
   /** The schemas still to read, as they are found */
   private pending: Place[] = [];
   /** The schemas read that hold or refer to others, in the order read */
@@ -173,7 +177,9 @@ class SchemaWalk {
     this.siblings = getSpecProfile(version.family)?.schemaReferenceSiblings === true;
     const dialect = ownProperty(document, 'jsonSchemaDialect');
     this.tuples = this.siblings && typeof dialect === 'string' && TUPLE_DIALECT.test(dialect);
-    this.targets = this.siblings ? schemaTargets(document, follow) : new Map();
+    const through = written.keepsReferences ? () => undefined : throughReferences();
+    this.targets = this.siblings ? schemaTargets(document, follow, through) : new Map();
+    this.pointers = new PointerTargets((reference) => this.routesOf(reference as ReferenceObject), through);
   }
 
   run(): SpecDiagnostic[] {
@@ -283,14 +289,28 @@ class SchemaWalk {
     return values;
   }
 
-  /** The place in this document that `reference` leads to; one without a value when there is nothing */
+  /**
+   * The place in this document that `reference` leads to; one without a value when there is nothing, and none when it
+   * names another document
+   */
   private target(reference: ReferenceObject): Place | undefined {
+    const place = this.pointers.of(reference);
+    return place.value === undefined && this.routesOf(reference).length === 0 ? undefined : place;
+  }
+
+  /** The ways to read `reference` in this document; none when it names another one */
+  private routesOf(reference: ReferenceObject): Route[] {
     const named = this.targets.get(reference);
-    if (named !== undefined) return named;
+    if (named !== undefined) return [{ from: named, tokens: [] }];
     const { $ref: ref } = reference;
+    const { follow, keepsReferences } = this.written;
+    const isLocal = ref.startsWith('#');
+    if (isLocal && !keepsReferences) {
+      return localReadings(this.root.value, ref).map((tokens) => ({ from: this.root, tokens }));
+    }
     // A `#name` that no schema has is a key the document does not have either
-    const tokens = this.written.follow(ref, this.root.value) ?? (ref.startsWith('#') ? [ref] : undefined);
-    return tokens?.reduce(at, this.root);
+    const tokens = follow(ref, this.root.value) ?? (isLocal ? [ref] : undefined);
+    return tokens === undefined ? [] : [{ from: this.root, tokens }];
   }
 
   /** Whether `value` is an object, read as `role` for the first time */

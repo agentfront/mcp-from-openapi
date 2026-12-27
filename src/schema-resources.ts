@@ -11,34 +11,13 @@
  *
  * @module
  */
-import { isSpecObject, jsonPointer, ownProperty, setOwnProperty } from 'openapi-spec';
+import { isSpecObject, ownProperty, setOwnProperty } from 'openapi-spec';
 import type { ReferenceFollower } from './base-uri';
+import { at, rootPlace, type Place } from './places';
+import { PointerTargets, type Route } from './pointer-targets';
 import { isRead, keysBelow, type Keys } from './reference-places';
 import { recordReferenceSite, recordReferenceValue, referenceAt } from './reference-sites';
 import { holdsSchemaNames } from './schema-names';
-
-/** A value of the document, linked to the one that holds it, so a pointer is built only when it is needed */
-export interface Place {
-  readonly value: unknown;
-  readonly within: Place | null;
-  readonly key: string;
-  readonly depth: number;
-}
-
-export function rootPlace(document: object): Place {
-  return { value: document, within: null, key: '', depth: 0 };
-}
-
-export function at(place: Place, key: string | number): Place {
-  return { value: ownProperty(place.value, String(key)), within: place, key: String(key), depth: place.depth + 1 };
-}
-
-/** The JSON Pointer of `place`, for a message */
-export function pointerOf(place: Place): string {
-  const tokens: string[] = [];
-  for (let from = place; from.within !== null; from = from.within) tokens.push(jsonPointer(from.key));
-  return tokens.reverse().join('');
-}
 
 /** A schema with an `$id`, or the document */
 interface Resource {
@@ -55,8 +34,16 @@ interface Resource {
  *
  * Every object is read once. Two schemas with one name do not fail: the
  * outermost has it.
+ *
+ * A pointer that finds nothing in a value goes on in what the `$ref` object
+ * that `through` gives for it leads to (`PointerTargets`); without `through`,
+ * no pointer does.
  */
-export function schemaTargets(document: object, follow: ReferenceFollower): ReadonlyMap<object, Place> {
+export function schemaTargets(
+  document: object,
+  follow: ReferenceFollower,
+  through: (value: unknown) => object | undefined = () => undefined,
+): ReadonlyMap<object, Place> {
   const targets = new Map<object, Place>();
   if (!holdsSchemaNames(document)) return targets;
 
@@ -87,11 +74,29 @@ export function schemaTargets(document: object, follow: ReferenceFollower): Read
     }
   }
 
+  /** The way to read a reference by a name, if there is one */
+  const byName = new Map<object, Route>();
   for (const { reference, ref, resource } of references) {
-    const pointer = /^#(\/|$)/.test(ref);
-    if (pointer && resource.root === root) continue;
-    const found = pointer ? follow(ref, resource.root.value)?.reduce(at, resource.root) : resource.anchors.get(ref.slice(1));
-    if (found !== undefined && found.value !== undefined) targets.set(reference, found);
+    if (!/^#(\/|$)/.test(ref)) {
+      const anchored = resource.anchors.get(ref.slice(1));
+      if (anchored !== undefined) byName.set(reference, { from: anchored, tokens: [] });
+    } else if (resource.root !== root) {
+      const tokens = follow(ref, resource.root.value);
+      if (tokens !== undefined) byName.set(reference, { from: resource.root, tokens });
+    }
+  }
+  // One stands for each of them that is followed by its name alone: a pointer goes through the others in both ways
+  const alone = new Map([...byName].map(([reference, route]) => [{}, { reference, route }]));
+  const pointers = new PointerTargets((node) => {
+    const one = alone.get(node);
+    if (one !== undefined) return [one.route];
+    const named = byName.get(node);
+    const tokens = follow((node as { $ref: string }).$ref, document);
+    return [...(named ? [named] : []), ...(tokens ? [{ from: root, tokens }] : [])];
+  }, through);
+  for (const [node, { reference }] of alone) {
+    const found = pointers.of(node);
+    if (found.value !== undefined) targets.set(reference, found);
   }
   return targets;
 }
