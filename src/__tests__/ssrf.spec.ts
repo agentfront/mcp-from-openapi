@@ -20,6 +20,7 @@ import {
   type ResolvedSsrfOptions,
   type ResolvedAddress,
   type NodeHttpModules,
+  type SafeFetchOptions,
 } from '../ssrf';
 import { SsrfError } from '../errors';
 
@@ -565,6 +566,47 @@ describe('ssrf: safeFetch (fetch-transport path via injected fetchImpl)', () => 
       'https://api.example.com/openapi.json',
       expect.objectContaining({ redirect: 'manual', headers: { 'X-Custom': 'v' } }),
     );
+  });
+
+  describe('the body of the response', () => {
+    const get = (response: unknown, options: Partial<SafeFetchOptions> = {}) => {
+      const fetchImpl = (async () => response) as unknown as typeof fetch;
+      return safeFetch('https://93.184.216.34/openapi.json', { ssrf: OPEN, fetchImpl, ...options });
+    };
+
+    it('is read up to maxResponseBytes', async () => {
+      const response = new Response('{"ok":true}', { status: 404, statusText: 'None', headers: { 'x-a': 'b' } });
+      Object.defineProperty(response, 'url', { value: 'https://93.184.216.34/openapi.json' });
+      const read = await get(response, { maxResponseBytes: 11 });
+      expect([read.status, read.statusText, read.ok, read.headers.get('x-a')]).toEqual([404, 'None', false, 'b']);
+      expect(read.url).toBe('https://93.184.216.34/openapi.json');
+      expect(await read.text()).toBe('{"ok":true}');
+      const large = new Response('{"ok":true}');
+      await expect(get(large, { maxResponseBytes: 10 })).rejects.toMatchObject({
+        name: 'SsrfError',
+        message: 'Response body exceeds 10 bytes',
+        context: { reason: 'too-large', url: 'https://93.184.216.34/openapi.json' },
+      });
+    });
+
+    it('has the time of the request, and is given up on after it', async () => {
+      const cancel = jest.fn(async () => {
+        throw new Error('cannot stop');
+      });
+      const pull = () => new Promise<void>(() => undefined);
+      const body = new ReadableStream<Uint8Array>({ pull, cancel });
+      await expect(get(new Response(body), { timeoutMs: 20 })).rejects.toMatchObject({ name: 'AbortError' });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      const neverAnswers = (() => new Promise(() => undefined)) as typeof fetch;
+      await expect(get(null, { timeoutMs: 20, fetchImpl: neverAnswers })).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('stays as it is if there is none, or it is no web stream', async () => {
+      const empty = new Response(null, { status: 204 });
+      expect(await get(empty)).toBe(empty);
+      const other = { status: 200, body: { pipe: () => undefined } };
+      expect(await get(other)).toBe(other);
+    });
   });
 
   it('follows redirects and re-validates each hop', async () => {

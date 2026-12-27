@@ -461,12 +461,13 @@ export interface SafeFetchOptions {
    * (scheme, host, or port), they are dropped for every remaining hop.
    */
   headers?: Record<string, string>;
+  /** Time for each hop, from the name lookup to the end of the body. @default 30000 */
   timeoutMs?: number;
   /** Follow 3xx redirects (re-validating each hop). @default true */
   followRedirects?: boolean;
   /** Max redirect hops before failing. @default 5 */
   maxRedirects?: number;
-  /** Max response body bytes before the request is aborted (Node transport). @default 10 MiB */
+  /** Max response body bytes before the request is aborted. @default 10 MiB */
   maxResponseBytes?: number;
   ssrf: ResolvedSsrfOptions;
   /** Injectable DNS resolver (tests). */
@@ -474,7 +475,8 @@ export interface SafeFetchOptions {
   /**
    * Injectable fetch implementation (tests / custom runtimes). Providing this
    * bypasses the Node connection-pinning transport, so the implementation is
-   * responsible for connecting to the validated address itself.
+   * responsible for connecting to the validated address itself. The body of its
+   * response is read here, so `timeoutMs` and `maxResponseBytes` hold for it.
    */
   fetchImpl?: typeof fetch;
 }
@@ -640,9 +642,41 @@ export function nodePinnedTransport(modules: NodeHttpModules): SsrfTransport {
     });
 }
 
-/** Fetch-based transport (injected impl or platform fetch). Cannot pin. */
+/** The bytes of the body of a fetch response, within the limit and the time of the request as over the Node transport */
+async function readBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  url: string,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = body.getReader();
+  const received = new ReceivedBytes(limit);
+  const readAll = async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return received.joined();
+      if (!received.add(value)) throw bodyTooLarge(limit, url);
+    }
+  };
+  try {
+    return await untilAborted(readAll(), signal);
+  } catch (error) {
+    // Nothing waits for the rest of the body, nor for what giving it up says
+    reader.cancel(error).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Fetch-based transport (injected impl or platform fetch). Cannot pin. A body that is no web stream is not read here. */
 function fetchTransport(fetchImpl: typeof fetch): SsrfTransport {
-  return (url, { headers, signal }) => fetchImpl(url, { headers, signal, redirect: 'manual' });
+  return async (url, { headers, signal, maxBytes }) => {
+    const response = await untilAborted(fetchImpl(url, { headers, signal, redirect: 'manual' }), signal);
+    if (typeof response.body?.getReader !== 'function') return response;
+    const body = await readBody(response.body, maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES, url, signal);
+    const { status, statusText } = response;
+    const read = new Response(body, { status, statusText, headers: response.headers });
+    return Object.defineProperty(read, 'url', { value: response.url });
+  };
 }
 
 /** Choose the transport: injected fetch, else Node pinned, else platform fetch. */
