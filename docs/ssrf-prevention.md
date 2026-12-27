@@ -411,26 +411,28 @@ What it can do is make the library fetch public `http` and `https` URLs of its c
 
 **A relative reference adds no new reach.** Resolving a reference against a base produces an absolute URL that passes the same checks as an absolute `$ref`, and any absolute `$ref` in the document could already name that URL. One thing behaves differently than before because a base now exists: **a document read with `fromURL` has its relative references fetched from its own location under the default options**, where they used to fail (they were read as local files and refused). A document with no retrieval URI and an absolute `$self` (a `fromJSON` document, say) now resolves its relative references against that `$self` too, where it used to resolve them against the working directory. Both are requests the document could already have caused with an absolute `$ref`, through every gate above. A `$self` does not change anything for a document read with `fromFile` or `fromURL`, or one given a `documentUri`.
 
-### Residual risk: `file` and a document from the network
+### Residual risk: `file` and a document you pass as text
 
-With `file` allowed, **a document fetched from the network can read local files through an absolute `file:` reference**. The base only decides what a relative reference means, so it does not help: an absolute reference ignores it.
+A document that came over the network reads no local file, whatever `allowedProtocols` holds: one read with `fromURL`, one given an http(s) `documentUri`, and one that a `$ref` led to. An absolute `file:` reference in it fails the load (`Cannot resolve local file "file:///..." from remote schema "https://..."`).
+
+The library cannot know where the text or the object came from that you pass to `fromYAML` or `fromJSON`. With `file` allowed, **such a document can read local files through an absolute `file:` reference**. The base only decides what a relative reference means, so it does not help: an absolute reference ignores it.
 
 ```typescript
-// The document served at https://specs.example.com/openapi.json contains:
+// The text was uploaded by a user, and contains:
 //   { "$ref": "file:///home/dev/.config/app/secrets.json" }
-const generator = await OpenAPIToolGenerator.fromURL("https://specs.example.com/openapi.json", {
+const generator = await OpenAPIToolGenerator.fromYAML(uploaded, {
   refResolution: { allowedProtocols: ["https", "file"] },
 });
 const [tool] = await generator.generateTools();
 tool.outputSchema; // holds the contents of /home/dev/.config/app/secrets.json
 ```
 
-The same happens with `fromJSON` and `fromYAML`. The contents of a JSON or YAML file become part of the dereferenced document and so of the generated tools, and a file that is neither (a text file) becomes a character-indexed object. This predates base URIs: `file` has always been a global switch, not scoped to documents read from disk.
+The contents of a JSON or YAML file become part of the dereferenced document and so of the generated tools. So does the text of any other text file, as a string (`"description": { "$ref": "intro.md" }` is a way to use one): what can be read this way is every text file that the process can read.
 
 What to do:
 
 - **Do not allow `file` for documents you do not control.** The default options and `secureDefaults` never read a local file.
-- Use one generator configuration per kind of source: allow `file` only for documents you read yourself with `fromFile` from a directory you trust, and load documents that come from the network or from users with the options you would use for any untrusted spec.
+- Use one generator configuration per kind of source: allow `file` only for documents you read yourself with `fromFile` from a directory you trust, and load documents that come from the network or from users with the options you would use for any untrusted spec. Pass the URL of a document you fetched yourself as `documentUri`.
 - If you must process an untrusted multi-file spec, bundle it into one document in a step that cannot see your filesystem, and give the library that one document.
 
 A `fromJSON` or `fromYAML` document with `file` allowed reads files relative to the working directory, as before (or next to a `file:` `documentUri`, or `file:` `$self`, when it has one), so apply the same rule to documents you assemble from user input.

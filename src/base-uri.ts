@@ -97,6 +97,8 @@ export interface DocumentBase {
    * refused rather than resolved against anything else.
    */
   readonly retrievalTooLong: boolean;
+  /** Whether the document was retrieved over the network, also when that URI is too long to be used */
+  readonly isRemote: boolean;
 }
 
 /** `%7e` becomes `~` (unreserved, RFC 3986 section 6.2.2.2) and `%2f` becomes `%2F` (section 6.2.2.1). */
@@ -477,12 +479,13 @@ export function resolveDocumentBase(
     });
   }
   const retrieval = retrievalUri === undefined || retrievalTooLong ? undefined : new URL(retrievalUri);
+  const isRemote = retrievalUri !== undefined && !retrievalUri.startsWith('file:');
   let self: URL | undefined;
   const field = readSelfField(document, version);
   if (field.kind === 'not-read' || field.kind === 'invalid') {
     if (field.diagnostic !== undefined) diagnostics.push(field.diagnostic);
   } else if (field.kind === 'reference') {
-    self = usableSelf(field.value, retrieval, retrievalTooLong, diagnostics);
+    self = usableSelf(field.value, retrieval, { retrievalTooLong, isRemote }, diagnostics);
   }
 
   if (retrieval === undefined && self === undefined && !retrievalTooLong) return { diagnostics };
@@ -500,6 +503,7 @@ export function resolveDocumentBase(
       ...(self === undefined ? {} : { selfUri: self.href }),
       identities,
       retrievalTooLong,
+      isRemote,
     },
     diagnostics,
   };
@@ -509,7 +513,7 @@ export function resolveDocumentBase(
 function usableSelf(
   value: string,
   retrieval: URL | undefined,
-  retrievalTooLong: boolean,
+  { retrievalTooLong, isRemote }: Pick<DocumentBase, 'retrievalTooLong' | 'isRemote'>,
   diagnostics: SpecDiagnostic[],
 ): URL | undefined {
   const refuse = (problem: string): undefined => {
@@ -543,9 +547,10 @@ function usableSelf(
     );
   }
   if (resolved.protocol === 'file:') {
-    if (retrieval !== undefined && retrieval.protocol !== 'file:') {
+    if (isRemote) {
+      const over = retrieval?.protocol.slice(0, -1) ?? 'the network';
       return refuse(
-        `is a file URI, but the document was retrieved over ${retrieval.protocol.slice(0, -1)}: a document read ` +
+        `is a file URI, but the document was retrieved over ${over}: a document read ` +
           'from the network cannot name itself with a local file',
       );
     }

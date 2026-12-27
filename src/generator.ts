@@ -2268,7 +2268,7 @@ export class OpenAPIToolGenerator {
     });
     try {
       const documents = new ReferencedDocuments(this.documentReader(reads), (document) => examples.takeOut(document, true));
-      await documents.load(copy, entryAddress(await this.entryRoot()));
+      await documents.load(copy, entryAddress(await this.entryRoot()), this.documentBase?.isRemote);
       const references = new MergedReferences(documents, namedReferences(copy, targets));
       const document = documentOf(references.replaceIn(copy)) as OpenAPIDocument;
       examples.putBack(document);

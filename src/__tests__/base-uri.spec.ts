@@ -406,6 +406,7 @@ describe('resolveDocumentBase', () => {
       retrievalUri: 'https://example.com/api/openapi.yaml',
       identities: new Set(['https://example.com/api/openapi.yaml']),
       retrievalTooLong: false,
+      isRemote: true,
     });
   });
 
@@ -419,6 +420,7 @@ describe('resolveDocumentBase', () => {
       selfUri: 'https://example.com/api/openapi',
       identities: new Set(['file:///home/someone/src/api/openapi.yaml', 'https://example.com/api/openapi']),
       retrievalTooLong: false,
+      isRemote: false,
     });
   });
 
@@ -441,6 +443,7 @@ describe('resolveDocumentBase', () => {
       selfUri: 'https://example.com/api/openapi',
       identities: new Set(['https://example.com/api/openapi']),
       retrievalTooLong: false,
+      isRemote: false,
     });
     expect(baseOf(undefined, 'file:///srv/api/openapi.yaml').href).toBe('file:///srv/api/openapi.yaml');
   });
@@ -553,7 +556,7 @@ describe('resolveDocumentBase', () => {
         'document cannot be resolved',
     };
     expect(resolveDocumentBase({ openapi: '3.2.0' }, V32, tooLong)).toEqual({
-      base: { identities: new Set(), retrievalTooLong: true },
+      base: { identities: new Set(), retrievalTooLong: true, isRemote: true },
       diagnostics: [tooLongDiagnostic],
     });
     // An absolute $self still names the document, but relative references are not read from it
@@ -562,6 +565,7 @@ describe('resolveDocumentBase', () => {
         selfUri: 'https://example.com/api/openapi',
         identities: new Set(['https://example.com/api/openapi']),
         retrievalTooLong: true,
+        isRemote: true,
       },
       diagnostics: [tooLongDiagnostic],
     });
@@ -569,6 +573,13 @@ describe('resolveDocumentBase', () => {
       code: DIAGNOSTIC_CODES.UNRESOLVABLE_SELF,
       message: expect.stringContaining('but the URI the document was retrieved from is too long to be used'),
     });
+    // It still says where the document came from
+    expect(resolve('file:///srv/openapi.yaml', tooLong).diagnostics[1]).toMatchObject({
+      code: DIAGNOSTIC_CODES.REFUSED_SELF,
+      message: expect.stringContaining('is a file URI, but the document was retrieved over the network'),
+    });
+    const file = resolveDocumentBase({ openapi: '3.2.0' }, V32, `file:///srv/${'x'.repeat(MAX_BASE_URI_LENGTH)}`);
+    expect(file.base).toMatchObject({ retrievalTooLong: true, isRemote: false });
   });
 
   it('reports an invalid $self and keeps the retrieval URI', () => {

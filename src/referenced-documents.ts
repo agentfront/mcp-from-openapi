@@ -46,6 +46,8 @@ export class MissingTargetError extends Error {}
 /** A document that a reference leads to, or stands in */
 interface ReadDocument {
   readonly address: string;
+  /** Whether it came over the network: its references to local files are refused */
+  readonly isRemote: boolean;
   /** `undefined` while it is not read */
   value?: unknown;
   /** Its schemas with an `$id`, by the address that gives them */
@@ -175,9 +177,12 @@ export class ReferencedDocuments {
     private readonly visit: (document: unknown) => void,
   ) {}
 
-  /** Reads every document that `root`, which is at `address`, needs. The first of them that fails counts. */
-  async load(root: object, address: string): Promise<void> {
-    const entry = this.add(address);
+  /**
+   * Reads every document that `root`, which is at `address`, needs. The first of them that fails counts. `isFromNetwork`
+   * says of a `root` whose own address cannot be used that it came over the network.
+   */
+  async load(root: object, address: string, isFromNetwork = false): Promise<void> {
+    const entry = this.add(address, isFromNetwork || isRemote(address));
     entry.value = root;
     this.crawl(entry, true);
     // The list grows while it is read
@@ -219,8 +224,8 @@ export class ReferencedDocuments {
     if (scope !== undefined) this.scopes.set(copy, scope);
   }
 
-  private add(address: string): ReadDocument {
-    const document: ReadDocument = { address, schemas: new Map() };
+  private add(address: string, isFromNetwork: boolean): ReadDocument {
+    const document: ReadDocument = { address, isRemote: isFromNetwork, schemas: new Map() };
     this.documents.set(address, document);
     return document;
   }
@@ -289,15 +294,16 @@ export class ReferencedDocuments {
     // All of it, as a space at the end of the name is read otherwise than one before a `#`
     const address = withoutFragment(this.resolve(base, ref));
     if (document.schemas.has(address)) return;
-    if (isRemote(document.address) && isLocal(address)) {
-      throw new Error(`Cannot resolve local file "${address}" from remote schema "${document.address}"`);
+    if (document.isRemote && isLocal(address)) {
+      const from = isRemote(document.address) ? `remote schema "${document.address}"` : 'a remote schema';
+      throw new Error(`Cannot resolve local file "${address}" from ${from}`);
     }
     if (this.documents.has(address)) return;
     const baseUrl = withoutFragment(base);
     const reference = withoutFragment(ref);
     const request = { url: address, reference, baseUrl, isInEntry, keys: () => keysTo(place) };
     const content = (this.read as DocumentReader)(request);
-    this.requests.push({ document: this.add(address), content });
+    this.requests.push({ document: this.add(address, isRemote(address)), content });
   }
 
   /** What a file holds: a document, or its text or bytes when its name says that it is none */

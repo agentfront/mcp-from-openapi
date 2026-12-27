@@ -101,6 +101,11 @@ describe('ReferencedDocuments', () => {
     await expect(load({ $ref: 'file:///etc/passwd' }, {}, address)).rejects.toThrow(
       `Cannot resolve local file "file:///etc/passwd" from remote schema "${address}"`,
     );
+    // Also one whose address is not used
+    const unnamed = new ReferencedDocuments(async () => '1', () => undefined);
+    await expect(unnamed.load({ $ref: 'file:///etc/passwd' }, '/api/', true)).rejects.toThrow(
+      'Cannot resolve local file "file:///etc/passwd" from a remote schema',
+    );
     const named = { openapi: '3.1.0', a: { $ref: 'file:///named.json' }, b: { $id: 'file:///named.json' } };
     const { urls } = await load(named, {}, address);
     expect(urls()).toEqual([]);
