@@ -155,6 +155,15 @@ class RepeatedText {
       'UNSUPPORTED_VALUE',
     );
   }
+
+  /**
+   * The items of a list, each written with a text of `length` characters and a separator, counted before one is read. A
+   * place without an item is `undefined`, as `JSON.stringify` reads it, and is not skipped.
+   */
+  itemsOf(list: readonly unknown[], length: number, param: string, location: string, context?: ErrorContext): unknown[] {
+    this.take(length + 1, list.length, param, location, context);
+    return Array.from(list);
+  }
 }
 
 /** A UTF-16 surrogate without its pair: it has no UTF-8 encoding */
@@ -347,16 +356,33 @@ function isBytes(value: unknown): boolean {
  */
 type ErrorContext = { inputKey?: string };
 
+/** Whether a value is sent as its text: a function and a symbol have one too, which is no value */
+function isPrimitive(value: unknown): value is string | number | boolean | bigint {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint';
+}
+
+/** What an input value is, as a message names it: never the value, which can be a credential */
+function kindOf(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (isBytes(value)) return 'a file or bytes';
+  if (Array.isArray(value)) return 'an array';
+  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
+}
+
+/** The first line of what an error says. What a getter or a proxy of the input throws can be anything. */
+function reasonOf(error: unknown): string {
+  try {
+    const text = error instanceof Error ? String(error.message) : describeValue(error);
+    return shown(text.split('\n', 1)[0]);
+  } catch {
+    return 'it throws an error without a message';
+  }
+}
+
 function primitiveString(value: unknown, paramName: string, location: string, context: ErrorContext = {}): string {
-  if (value === null || value === undefined || typeof value === 'object') {
+  if (!isPrimitive(value)) {
     const isFile = isBytes(value);
-    const received = isFile
-      ? 'a file or bytes'
-      : Array.isArray(value)
-        ? 'an array'
-        : value === null
-          ? 'null'
-          : typeof value;
+    const received = isFile || Array.isArray(value) || value === null ? kindOf(value) : typeof value;
     throw new RequestBuildError(
       `${location} parameter '${shown(paramName)}' must serialize to a primitive; received ${received}`,
       { param: paramName, location, ...context },
@@ -498,15 +524,11 @@ function serializePathValue(
   const enc = (v: unknown) => encKey(primitiveString(v, mapper.key, 'path'));
 
   if (Array.isArray(value)) {
-    if (style === 'label') {
-      return `.${value.map(enc).join(explode ? '.' : ',')}`;
-    }
-    if (style === 'matrix') {
-      if (!explode) return `;${matrixName}=${value.map(enc).join(',')}`;
-      repeated.take(matrixName.length, value.length, mapper.key, 'path');
-      return value.map((v) => `;${matrixName}=${enc(v)}`).join('');
-    }
-    return value.map(enc).join(',');
+    const repeatsName = style === 'matrix' && explode;
+    const texts = repeated.itemsOf(value, repeatsName ? matrixName.length : 0, mapper.key, 'path').map(enc);
+    if (style === 'label') return `.${texts.join(explode ? '.' : ',')}`;
+    if (repeatsName) return texts.map((text) => `;${matrixName}=${text}`).join('');
+    return `${style === 'matrix' ? `;${matrixName}=` : ''}${texts.join(',')}`;
   }
 
   if (isPlainObject(value)) {
@@ -600,10 +622,10 @@ function serializeQueryPairs(
   if (Array.isArray(value)) {
     // deepObject applies to objects; arrays fall back to form semantics
     if ((style === 'deepObject' ? mapper.explode ?? true : explode) || value.length === 0) {
-      repeated.take(name.length, value.length, name, location, context);
-      return value.map((v) => [name, item(v)] as [string, string]);
+      const items = repeated.itemsOf(value, name.length, name, location, context);
+      return items.map((v) => [name, item(v)] as [string, string]);
     }
-    const texts = value.map(item);
+    const texts = repeated.itemsOf(value, 0, name, location, context).map(item);
     return [[name, texts.join(delimiter), delimiter === ',' ? texts : undefined]];
   }
 
@@ -617,8 +639,7 @@ function serializeQueryPairs(
       const walk = (prefix: string, node: Record<string, unknown>): void => {
         for (const [k, v] of Object.entries(node)) {
           if (v === undefined) continue;
-          const items = Array.isArray(v) ? v : [v];
-          repeated.take(prefix.length + k.length + 2, items.length, name, location, context);
+          const items = repeated.itemsOf(Array.isArray(v) ? v : [v], prefix.length + k.length + 2, name, location, context);
           const pairName = `${prefix}[${k}]`;
           if (isPlainObject(v)) {
             walk(pairName, v);
@@ -648,13 +669,13 @@ function serializeQueryPairs(
 }
 
 /** Serialize a HEADER parameter (style `simple`). */
-function serializeHeaderValue(mapper: ParameterMapper, value: unknown): string {
+function serializeHeaderValue(mapper: ParameterMapper, value: unknown, repeated: RepeatedText): string {
   const explode = mapper.explode ?? false;
   const name = mapper.key;
   const str = (v: unknown) => primitiveString(v, name, 'header');
 
   if (Array.isArray(value)) {
-    return value.map(str).join(',');
+    return repeated.itemsOf(value, 0, name, 'header').map(str).join(',');
   }
   if (isPlainObject(value)) {
     const entries = Object.entries(value);
@@ -698,9 +719,7 @@ function serializeCookieStyle(
     );
   }
   if (Array.isArray(value)) {
-    repeated.take(name.length, value.length, name, 'cookie');
-    const values: string[] = [];
-    for (const item of value) values.push(str(item));
+    const values = repeated.itemsOf(value, name.length, name, 'cookie').map(str);
     return values.length > 0 ? [[name, values]] : [];
   }
   const groups: Array<[string, string[]]> = [];
@@ -802,11 +821,25 @@ export function assertCookieValue(name: string, value: string, strict = false): 
  * is sent as it is. Any other is percent-encoded (OpenAPI 3.2.0 Appendix D.1: "If automatic percent-encoding is desired,
  * `style: "form"` ... provides this behavior"), each item of a list by itself, a `%` as `%25`: decoded once, it is the
  * value that was given. In a value sent as it is a `%` stays one, so a server that decodes its cookies reads `%41` as `A`.
+ *
+ * Some servers split the Cookie header at a comma too. A value in which one of `credentials`, the names of the tool's
+ * credential cookies in lower case, stands behind a comma (`x,session=1`) is percent-encoded for them.
  */
-function formCookieValue(name: string, value: unknown): string {
-  const texts = (Array.isArray(value) ? value : [value]).map((item) => primitiveString(item, name, 'cookie'));
+function formCookieValue(
+  name: string,
+  value: unknown,
+  credentials: ReadonlySet<string>,
+  repeated: RepeatedText,
+): string {
+  const items = Array.isArray(value) ? repeated.itemsOf(value, 0, name, 'cookie') : [value];
+  const texts = items.map((item) => primitiveString(item, name, 'cookie'));
   const plain = texts.join(',');
-  return BREAKS_COOKIE.test(plain) ? texts.map((text) => percentEncode(text, name, 'cookie')).join(',') : plain;
+  const namesCredential = (text: string): boolean => {
+    const end = text.indexOf('=');
+    return end !== -1 && end <= MAX_NAME_LENGTH && credentials.has(text.slice(0, end).trim().toLowerCase());
+  };
+  const isPlain = !BREAKS_COOKIE.test(plain) && !(credentials.size > 0 && plain.split(',').slice(1).some(namesCredential));
+  return isPlain ? plain : texts.map((text) => percentEncode(text, name, 'cookie')).join(',');
 }
 
 /**
@@ -903,6 +936,8 @@ function assertJsonTree(
     if (typeof (node as { toJSON?: unknown }).toJSON === 'function') canHoldBytes = true;
     const keys = Array.isArray(node) ? undefined : Object.keys(node);
     const slots = keys === undefined ? (node as unknown[]).length : keys.length;
+    // Each has a character and a comma at least, a place without an item too
+    if (slots > MAX_JSON_TEXT_LENGTH / 2) fail(tooLong);
     stack.push({ node, keys, slots, next: 0, members: 0, height: 1, length: 2 });
   };
   enter(root);
@@ -983,16 +1018,15 @@ function jsonText(
     text = write(value, assertJsonTree(value, param, location, context) ? refuseBytes : undefined);
   } catch (error) {
     if (error instanceof RequestBuildError) throw error;
-    const reason = error instanceof Error ? error.message.split('\n', 1)[0] : describeValue(error);
     throw new RequestBuildError(
-      `${location} parameter '${shown(param)}' cannot be serialized as JSON: ${reason}`,
+      `${location} parameter '${shown(param)}' cannot be serialized as JSON: ${reasonOf(error)}`,
       { param, location, ...context },
       'INVALID_JSON',
     );
   }
   if (text === undefined) {
     throw new RequestBuildError(
-      `${location} parameter '${shown(param)}' has no JSON representation; received ${describeValue(value)}`,
+      `${location} parameter '${shown(param)}' has no JSON representation; received ${kindOf(value)}`,
       { param, location, ...context },
       'INVALID_JSON',
     );
@@ -1170,9 +1204,7 @@ function formPairs(value: Record<string, unknown>, location: string, context: Fo
         fieldPairs.push([name, text, encoding.allowReserved, joined]);
       }
     } else {
-      const items = Array.isArray(v) ? v : [v];
-      context.repeated.take(k.length, items.length - 1, k, location, errorContext);
-      for (const item of items) {
+      for (const item of Array.isArray(v) ? context.repeated.itemsOf(v, k.length, k, location, errorContext) : [v]) {
         const text =
           encoding === undefined
             ? defaultText(item, k, location)
@@ -1231,9 +1263,7 @@ function serializeContent(
     }
     return formEncode(formPairs(value, location, form), location);
   }
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-    return String(value);
-  }
+  if (isPrimitive(value)) return String(value);
   const [received, code] = refusedValue(value);
   throw new RequestBuildError(
     `${location} parameter '${shown(param)}' is sent as ${shown(contentType)}, which needs a string or another primitive; received ${received}`,
@@ -1244,7 +1274,7 @@ function serializeContent(
 
 /** A value its media type has no form for, as the message names it, and the code of the refusal */
 function refusedValue(value: unknown): [received: string, code: RequestBuildErrorCode] {
-  return isBytes(value) ? ['a file or bytes', 'UNSUPPORTED_FILE'] : [describeValue(value), 'UNSUPPORTED_VALUE'];
+  return [kindOf(value), isBytes(value) ? 'UNSUPPORTED_FILE' : 'UNSUPPORTED_VALUE'];
 }
 
 /** The form context of a parameter whose value is one form: every field is its own */
@@ -1402,17 +1432,17 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
     if (value === undefined) continue;
     const owner = form.ownerFor!(field);
     const encoding = fieldEncoding(owner, field);
-    const items = Array.isArray(value) ? value : [value];
+    const itemsWith = (length: number, context?: ErrorContext): unknown[] =>
+      Array.isArray(value) ? form.repeated.itemsOf(value, length, field, 'body', context) : [value];
     if (encoding === undefined) {
-      form.repeated.take(field.length, items.length - 1, field, 'body');
-      for (const item of items) {
+      for (const item of itemsWith(field.length)) {
         if (item === undefined) continue;
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, undefined), headers: [] });
         } else if (item !== null && typeof item === 'object') {
           parts.push({ name: field, value: jsonText(item, field, 'body'), contentType: 'application/json', headers: [] });
         } else {
-          parts.push({ name: field, value: String(item), headers: [] });
+          parts.push({ name: field, value: item === null ? 'null' : primitiveString(item, field, 'body'), headers: [] });
         }
       }
       continue;
@@ -1435,8 +1465,7 @@ function multipartParts(body: Record<string, unknown>, form: FormContext): Multi
         parts.push({ name, value: text, headers });
       }
     } else {
-      form.repeated.take(field.length + headLength, items.length - 1, field, 'body', context);
-      for (const item of items) {
+      for (const item of itemsWith(field.length + headLength, context)) {
         if (isBinary(item)) {
           parts.push({ name: field, value: fileBlob(item, declared), headers });
           continue;
@@ -1855,19 +1884,50 @@ function nameClaimer(
   };
 }
 
-/**
- * Whether a schema says that no object is a value: by its `type`, `const` or `enum`, by one of `allOf`, or by all of
- * `anyOf` or `oneOf` (`anyOf: [{ type: 'string' }, { type: 'null' }]`). One without any of them says nothing about it.
- */
-function refusesObjects(schema: unknown): boolean {
-  if (!isPlainObject(schema)) return schema === false;
+/** The list a schema has under a keyword, empty where it has none */
+function listOf(schema: Record<string, unknown>, keyword: string): unknown[] {
+  const list = schema[keyword];
+  return Array.isArray(list) ? list : [];
+}
+
+/** Whether a schema says by its own `type`, `const` or `enum` that no object is a value */
+function refusesObjectsItself(schema: Record<string, unknown>): boolean {
   const { type } = schema;
   if (Array.isArray(type) ? !type.includes('object') : typeof type === 'string' && type !== 'object') return true;
   if (Object.hasOwn(schema, 'const') && !isPlainObject(schema['const'])) return true;
-  const members = (keyword: string): unknown[] => (Array.isArray(schema[keyword]) ? schema[keyword] : []);
-  if (members('enum').length > 0 && !members('enum').some(isPlainObject)) return true;
-  if (members('allOf').some(refusesObjects)) return true;
-  return ['anyOf', 'oneOf'].some((keyword) => members(keyword).length > 0 && members(keyword).every(refusesObjects));
+  const values = listOf(schema, 'enum');
+  return values.length > 0 && !values.some(isPlainObject);
+}
+
+/**
+ * Whether a schema says that no object is a value: by itself, by one of `allOf`, or by all of `anyOf` or `oneOf`
+ * (`anyOf: [{ type: 'string' }, { type: 'null' }]`). One without any of them says nothing about it, and neither does one
+ * that comes back to itself. `known` has what each schema of the tool says, so that one used in many places is read
+ * once; they are read with a list of their own, so they can nest as deep as they are given.
+ */
+function refusesObjects(root: unknown, known: Map<object, boolean>): boolean {
+  const refuses = (schema: unknown): boolean => (isPlainObject(schema) ? known.get(schema) === true : schema === false);
+  const open = new Set<object>();
+  const reading: unknown[] = [root];
+  while (reading.length > 0) {
+    const schema = reading[reading.length - 1];
+    if (isPlainObject(schema) && open.has(schema)) {
+      // Its members are read
+      const byAll = ['anyOf', 'oneOf'].map((keyword) => listOf(schema, keyword));
+      known.set(schema, listOf(schema, 'allOf').some(refuses) || byAll.some((list) => list.length > 0 && list.every(refuses)));
+      open.delete(schema);
+    } else if (isPlainObject(schema) && !known.has(schema)) {
+      const refusesItself = refusesObjectsItself(schema);
+      known.set(schema, refusesItself);
+      if (!refusesItself) {
+        open.add(schema);
+        for (const keyword of ['allOf', 'anyOf', 'oneOf']) for (const member of listOf(schema, keyword)) reading.push(member);
+        continue;
+      }
+    }
+    reading.pop();
+  }
+  return refuses(root);
 }
 
 /**
@@ -1875,12 +1935,17 @@ function refusesObjects(schema: unknown): boolean {
  * is `_method=DELETE`), which are the caller's to choose only where the document asks for an object. An empty one makes
  * no names: a host that fills in defaults gives one where a description says `type: integer, default: {}` (GitLab's).
  */
-function assertTakesObject(tool: McpOpenAPITool, mapper: ParameterMapper, value: unknown): void {
+function assertTakesObject(
+  tool: McpOpenAPITool,
+  mapper: ParameterMapper,
+  value: unknown,
+  known: Map<object, boolean>,
+): void {
   const inputs: unknown = tool.inputSchema?.properties;
   if (!isPlainObject(value) || Object.keys(value).length === 0) return;
-  if (!isPlainObject(inputs) || !refusesObjects(ownValue(inputs, mapper.inputKey))) return;
+  if (!isPlainObject(inputs) || !refusesObjects(ownValue(inputs, mapper.inputKey), known)) return;
   throw new RequestBuildError(
-    `${mapper.type} parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') takes no object; received ${describeValue(value)}`,
+    `${mapper.type} parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}') takes no object; received an object`,
     { param: mapper.key, inputKey: mapper.inputKey, location: mapper.type },
     'UNSUPPORTED_VALUE',
   );
@@ -1922,6 +1987,11 @@ function sentMediaType(declared: string, value: unknown, isBinaryBody: boolean):
   if (typeof value !== 'string') return 'application/json';
   if (/^(\*|text)\/\*$/.test(essence)) return 'text/plain';
   return /^(\*|text|application)\//.test(essence) ? 'application/json' : 'application/octet-stream';
+}
+
+/** Whether a body in this media type is a form: its fields are written one by one */
+function isFormType(mediaType: string): boolean {
+  return classifyMediaType(mediaType) === 'form' || mediaTypeEssence(mediaType) === 'multipart/form-data';
 }
 
 /** A request body as it is sent */
@@ -1980,7 +2050,12 @@ function writeBody(value: unknown, declared: string, form: FormContext, isBinary
   // text/plain, application/xml, ... : caller-provided string content
   return {
     ...written,
-    body: typeof value === 'object' && value !== null ? jsonText(value, 'body', 'body') : String(value),
+    body:
+      typeof value === 'object' && value !== null
+        ? jsonText(value, 'body', 'body')
+        : value === null
+          ? 'null'
+          : primitiveString(value, 'body', 'body'),
   };
 }
 
@@ -2089,12 +2164,40 @@ function assertPathNamesTemplateResource(
  * as `toString` is never a value. `input` may be `undefined` or `null` (no
  * values); any other non-object is a {@link RequestBuildError}.
  *
- * @throws RequestBuildError when no request can be built; its `code` says why
+ * @throws RequestBuildError when no request can be built; its `code` says why. So does a value that throws while it is
+ * read (a getter, a proxy): `INVALID_INPUT`
  */
 export function buildHttpRequest(
   tool: McpOpenAPITool,
   input: Record<string, unknown>,
   options: BuildHttpRequestOptions = {},
+): BuiltHttpRequest {
+  const progress: BuildProgress = {};
+  try {
+    return composeRequest(tool, input, options, progress);
+  } catch (error) {
+    if (error instanceof RequestBuildError) throw error;
+    const { reading } = progress;
+    throw new RequestBuildError(
+      reading === undefined
+        ? `The request cannot be built: ${reasonOf(error)}`
+        : `The value of ${reading.type} parameter '${shown(reading.key)}' (input key '${shown(reading.inputKey)}') cannot be read: ${reasonOf(error)}`,
+      reading && { param: reading.key, inputKey: reading.inputKey, location: reading.type },
+      'INVALID_INPUT',
+    );
+  }
+}
+
+/** How far a request is built: the entry whose value is being read */
+interface BuildProgress {
+  reading?: ParameterMapper;
+}
+
+function composeRequest(
+  tool: McpOpenAPITool,
+  input: Record<string, unknown>,
+  options: BuildHttpRequestOptions,
+  progress: BuildProgress,
 ): BuiltHttpRequest {
   if (tool === null || typeof tool !== 'object' || tool.metadata === null || typeof tool.metadata !== 'object') {
     throw new RequestBuildError('Tool must be an object with a metadata object', {}, 'INVALID_TOOL');
@@ -2112,7 +2215,7 @@ export function buildHttpRequest(
   const template = readPathKey(tool.metadata.path);
   const { wholeQuery: wholeQueryEntry, reserved, credentialNames } = checkMapper(tool.mapper);
   if (input !== undefined && input !== null && typeof input !== 'object') {
-    throw new RequestBuildError(`Tool input must be an object; received ${describeValue(input)}`, {}, 'INVALID_INPUT');
+    throw new RequestBuildError(`Tool input must be an object; received ${kindOf(input)}`, {}, 'INVALID_INPUT');
   }
   const values: object | undefined = input ?? undefined;
   const unchosen = unchosenCredentials(tool.mapper, values);
@@ -2129,12 +2232,15 @@ export function buildHttpRequest(
       reserved.cookie.push({ ...mapper, key });
     }
   }
+  const credentialCookies = new Set(reserved.cookie.filter(({ security }) => security).map(({ key }) => key.toLowerCase()));
   const tables: Partial<Record<keyof ReservedNames, NameTable>> = {};
   const namesIn = (location: keyof ReservedNames) => (): NameTable =>
     (tables[location] ??= nameTable(reserved[location]));
 
   const allowPathSlashes = options.allowPathSlashes === true;
   const repeated = new RepeatedText();
+  // What the schemas of the inputs say about an object, each once
+  const objectRefusals = new Map<object, boolean>();
   // The text each path parameter with a value puts in the path and in the query behind it
   const pathValues = new Map<string, PathValue>();
   // The query the document wrote behind the path, sent as it stands there
@@ -2187,6 +2293,7 @@ export function buildHttpRequest(
     // entry written by hand is left out the same way. A whole query's name is not sent.
     if (!mapper.security && !mapper.wholeQuery && credentialNames.has(wireName(mapper))) continue;
 
+    progress.reading = mapper;
     const value = readInput(values, mapper.inputKey);
 
     if (mapper.security) {
@@ -2226,7 +2333,9 @@ export function buildHttpRequest(
     }
 
     assertNameLength(mapper);
-    if (mapper.type !== 'body' && parameterMediaType(mapper) === undefined) assertTakesObject(tool, mapper, value);
+    if (mapper.type !== 'body' && parameterMediaType(mapper) === undefined) {
+      assertTakesObject(tool, mapper, value, objectRefusals);
+    }
 
     // every location in MAPPER_LOCATIONS has a case: none is dropped here
     switch (mapper.type) {
@@ -2289,7 +2398,7 @@ export function buildHttpRequest(
         const mediaType = parameterMediaType(mapper);
         const headerValue =
           mediaType === undefined
-            ? serializeHeaderValue(mapper, value)
+            ? serializeHeaderValue(mapper, value, repeated)
             : serializeContent(mapper.key, value, mediaType, 'header', parameterForm(mapper, repeated));
         assertHeaderOfTool(mapper);
         assertHeaderSafe(mapper.key, headerValue);
@@ -2322,13 +2431,18 @@ export function buildHttpRequest(
           }
         } else {
           assertCookieName(mapper.key);
-          cookieValues[mapper.key] = [formCookieValue(mapper.key, value)];
+          cookieValues[mapper.key] = [formCookieValue(mapper.key, value, credentialCookies, repeated)];
         }
         break;
       }
 
       case 'body': {
         const declared = bodyMediaType(mapper);
+        // The text of a JSON body would leave such a property out without a word; a form refuses it itself
+        const hasNoText = typeof value === 'function' || typeof value === 'symbol';
+        if (hasNoText && !mapper.wholeBody && !isFormType(declared)) {
+          jsonText(value, mapper.key, 'body', { inputKey: mapper.inputKey });
+        }
         hasBody = true;
         contentType = contentType ?? declared;
         // `binary` on a flattened param marks a FILE PART inside a multipart
@@ -2346,6 +2460,8 @@ export function buildHttpRequest(
       }
     }
   }
+
+  progress.reading = undefined;
 
   // A required body is sent though the input gave none of its properties: empty
   const requiredBody = hasBody
@@ -2427,7 +2543,7 @@ export function buildHttpRequest(
       const owner = bodyFields.get(field)!;
       let claim = fieldClaimers.get(owner);
       if (claim === undefined) {
-        assertTakesObject(tool, owner, bodyObject[field]);
+        assertTakesObject(tool, owner, bodyObject[field], objectRefusals);
         fieldClaimers.set(owner, (claim = nameClaimer(owner, namesIn('body'))));
       }
       claim(name);
@@ -2507,6 +2623,7 @@ export function buildHttpRequest(
   if (hasBody && rawBody !== undefined) {
     // A key of the document's `content` map: it is sent as a header value
     assertHeaderSafe(contentTypeKey, contentType!);
+    progress.reading = wholeBodyOwner;
     const written = writeBody(rawBody, contentType!, bodyForm, binaryBody);
     body = written.body;
     contentType = written.mediaType;
