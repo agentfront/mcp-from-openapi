@@ -48,6 +48,14 @@ function serverUrlOf(tool: McpOpenAPITool): string {
   return url;
 }
 
+/** The longest name or text of a document or an input that a message quotes */
+const MAX_SHOWN_LENGTH = 256;
+
+/** A text as a message quotes it: cut after {@link MAX_SHOWN_LENGTH} characters. The error escapes what is left. */
+export function shown(text: string): string {
+  return text.length > MAX_SHOWN_LENGTH ? `${text.slice(0, MAX_SHOWN_LENGTH)}...` : text;
+}
+
 /**
  * A base URL as an error shows it: `***` for a user name and a password, and nothing of a query or a fragment, which can
  * hold a key. With an `@` elsewhere (a password with a `/` or a `?` in it, a URL without a scheme), no more than its
@@ -73,18 +81,18 @@ export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): 
       'INVALID_BASE_URL',
     );
   }
-  const shown = shownBase(url);
+  const shownUrl = shownBase(url);
   if (url.includes('{')) {
     throw new RequestBuildError(
-      `Base URL '${shown}' contains unresolved server template variables (no default value in the spec); pass an explicit baseUrl`,
-      { baseUrl: shown },
+      `Base URL '${shownUrl}' contains unresolved server template variables (no default value in the spec); pass an explicit baseUrl`,
+      { baseUrl: shownUrl },
       'UNRESOLVED_SERVER_VARIABLE',
     );
   }
   if (url !== '' && !/^https?:\/\//i.test(url)) {
     throw new RequestBuildError(
-      `Base URL must be http(s) or empty; received '${shown}'`,
-      { baseUrl: shown },
+      `Base URL must be http(s) or empty; received '${shownUrl}'`,
+      { baseUrl: shownUrl },
       'INVALID_BASE_URL',
     );
   }
@@ -94,14 +102,14 @@ export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): 
   const mark = (ofHost ? /#/ : /[?#]/).exec(url)?.[0];
   if (mark !== undefined) {
     throw new RequestBuildError(
-      `Base URL '${shown}' must not have a ${mark === '?' ? 'query' : 'fragment'}: the path of the operation is added to its end`,
-      { baseUrl: shown },
+      `Base URL '${shownUrl}' must not have a ${mark === '?' ? 'query' : 'fragment'}: the path of the operation is added to its end`,
+      { baseUrl: shownUrl },
       'INVALID_BASE_URL',
     );
   }
   // A request needs a host. A URL parser drops tabs and line breaks, and skips every slash before the host.
   if (/^https?:[\\/]*(\?|$)/i.test(url.replace(/[\t\r\n]/g, ''))) {
-    throw new RequestBuildError(`Base URL '${shown}' has no host`, { baseUrl: shown }, 'INVALID_BASE_URL');
+    throw new RequestBuildError(`Base URL '${shownUrl}' has no host`, { baseUrl: shownUrl }, 'INVALID_BASE_URL');
   }
   let base = url;
   while (base.endsWith('/')) base = base.slice(0, -1);
