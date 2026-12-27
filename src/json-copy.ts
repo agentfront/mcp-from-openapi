@@ -14,6 +14,20 @@ export interface CopyBudget {
   readonly exceeded: () => never;
 }
 
+/** A node budget that counts the text of what is made too: the names of properties, and the values that are texts */
+export interface TextBudget extends CopyBudget {
+  readonly maxText: number;
+  /** Characters copied so far */
+  text: number;
+  /** Throw the owner's error: more than `maxText` characters were copied */
+  readonly tooLong: () => never;
+}
+
+/** Charge `length` characters against `budget`, when it counts them */
+export function chargeText(budget: CopyBudget | TextBudget, length: number): void {
+  if ('text' in budget && (budget.text += length) > budget.maxText) budget.tooLong();
+}
+
 /** Charge `cost` nodes against `budget`, calling its owner once it is exceeded */
 export function chargeBudget(budget: CopyBudget, cost = 1): void {
   if ((budget.nodes += cost) > budget.maxNodes) budget.exceeded();
@@ -76,15 +90,24 @@ export const MAX_REPEATED_VALUES = 500_000;
 export function measure(roots: unknown[]): { nodes: number; text: number } {
   let nodes = 0;
   let text = 0;
-  const stack = [...roots];
-  while (stack.length > 0) {
-    const value = stack.pop();
-    if (value === undefined) continue;
+  // Only what holds values is put aside: most values hold none
+  const stack: object[] = [];
+  const count = (value: unknown): void => {
+    if (value === undefined) return;
     nodes++;
     if (typeof value === 'string') text += value.length;
-    if (value === null || typeof value !== 'object') continue;
-    for (const child of Object.values(value)) stack.push(child);
-    if (!Array.isArray(value)) for (const name of Object.keys(value)) text += name.length;
+    else if (typeof value === 'object' && value !== null) stack.push(value);
+  };
+  roots.forEach(count);
+  for (let value = stack.pop(); value !== undefined; value = stack.pop()) {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) count(value[index]);
+      continue;
+    }
+    for (const name of Object.keys(value)) {
+      text += name.length;
+      count((value as Record<string, unknown>)[name]);
+    }
   }
   return { nodes, text };
 }
@@ -164,7 +187,7 @@ interface CopyFrame {
  * per occurrence. A few `$ref`s to values that share a child can therefore
  * expand exponentially: every copied value (object, array, or primitive)
  * counts against `budget`, and so does every hole in an array, which
- * serializes as `null`. A reference back to an enclosing value (a cycle)
+ * serializes as `null`; a `TextBudget` counts its text too. A reference back to an enclosing value (a cycle)
  * is dropped, and a value nested more than `MAX_VALUE_DEPTH` levels throws a
  * `SchemaError`. The walk keeps its own stack, so depth costs no call stack.
  * With `asWritten` (a schema's extension), each resolved `$ref` is given back
@@ -173,6 +196,7 @@ interface CopyFrame {
 export function copyJsonValue(root: unknown, budget: CopyBudget, options: CopyOptions): unknown {
   if (root === null || typeof root !== 'object') {
     chargeBudget(budget);
+    if (typeof root === 'string') chargeText(budget, root.length);
     return root;
   }
   // A flat container may hold a `$ref` given back as written (one to a boolean schema)
@@ -189,22 +213,28 @@ function copyFlat(node: object, budget: CopyBudget, options: CopyOptions): objec
     // Every slot counts, a hole as the `null` it serializes as — so an array
     // longer than the budget left is rejected before it is scanned
     ensureBudget(budget, 1 + node.length);
+    let text = 0;
     for (let i = 0; i < node.length; i++) {
       if (!(i in node)) continue;
       const value: unknown = node[i];
       if (value !== null && typeof value === 'object') return undefined;
+      if (typeof value === 'string') text += value.length;
     }
     chargeBudget(budget, 1 + node.length);
+    chargeText(budget, text);
     // Holes stay holes
     return node.slice();
   }
   const record = node as Record<string, unknown>;
   const keys = keptKeys(record, options);
+  let text = 0;
   for (const key of keys) {
     const value = record[key];
     if (value !== null && typeof value === 'object') return undefined;
+    text += key.length + (typeof value === 'string' ? value.length : 0);
   }
   chargeBudget(budget, 1 + keys.length);
+  chargeText(budget, text);
   if (!options.omitPrototypeKeys) {
     // Spread defines each key as an own property — `__proto__` included
     return { ...record };
@@ -239,6 +269,7 @@ function copyTree(root: object, budget: CopyBudget, options: CopyOptions): unkno
     } else {
       const keys = keptKeys(node, options);
       const record = node as Record<string, unknown>;
+      chargeText(budget, keys.reduce((length, key) => length + key.length, 0));
       frames.push({ node, keys, values: keys.map((key) => record[key]), next: 0, out: {} });
     }
   };
@@ -246,6 +277,7 @@ function copyTree(root: object, budget: CopyBudget, options: CopyOptions): unkno
   const enter = (node: unknown): unknown => {
     if (node === null || typeof node !== 'object' || path.has(node)) {
       chargeBudget(budget);
+      if (typeof node === 'string') chargeText(budget, node.length);
       // A reference back to an enclosing container (a cycle) is dropped
       return node === null || typeof node !== 'object' ? node : undefined;
     }
@@ -284,6 +316,7 @@ function copyTree(root: object, budget: CopyBudget, options: CopyOptions): unkno
         : undefined;
       if (ref !== undefined) {
         chargeBudget(budget, 2);
+        chargeText(budget, '$ref'.length + ref.length);
         store(frame, index, { $ref: ref });
         continue;
       }

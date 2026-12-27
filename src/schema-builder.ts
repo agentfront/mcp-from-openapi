@@ -1,6 +1,6 @@
 import type { JSONSchema } from 'zod/v4/core';
 import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, measure, type CopyBudget } from './json-copy';
+import { chargeBudget, chargeText, copyJsonValue, mapSlots, type TextBudget } from './json-copy';
 import { jsonLength } from './json-length';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
@@ -186,19 +186,11 @@ const MAX_CLONE_LENGTH = 50_000_000;
 /** The node budget of a function called on its own, without `maxNodes`: about a second of work */
 const DEFAULT_MAX_NODES = 1_000_000;
 
-/** A node budget that counts the text of the schema being made too: names, and values that are texts */
-export interface SchemaBudget extends CopyBudget {
-  readonly maxText: number;
-  text: number;
-  /** Throw: the schema holds more than `maxText` characters */
-  readonly tooLong: () => never;
-}
-
 /** The budget for making one schema of at most `limit` nodes (`Infinity`: no limit), with the messages past its limits */
 export function schemaBudget(
   limit: number | undefined,
   message: { nodes: (maxNodes: number) => string; text: string },
-): SchemaBudget {
+): TextBudget {
   const given = typeof limit !== 'number' || Number.isNaN(limit) ? DEFAULT_MAX_NODES : limit;
   const maxNodes = Math.max(1, Math.floor(given));
   const maxText = Math.max(MIN_SCHEMA_TEXT, maxNodes * TEXT_PER_NODE);
@@ -221,19 +213,8 @@ export function schemaBudget(
   };
 }
 
-/** Charge `length` characters against `budget` */
-export function chargeText(budget: SchemaBudget, length: number): void {
-  if ((budget.text += length) > budget.maxText) budget.tooLong();
-}
-
-/** Charge the text of a copied keyword value against `budget`: its nodes are charged, so it is no longer than those allow */
-export function chargeTextOf(budget: SchemaBudget, value: unknown): void {
-  if (typeof value === 'string') chargeText(budget, value.length);
-  else if (isObject(value)) chargeText(budget, measure([value]).text);
-}
-
 /** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
-export function truncationBudget(limit: number | undefined): SchemaBudget {
+export function truncationBudget(limit: number | undefined): TextBudget {
   return schemaBudget(limit, {
     nodes: (maxNodes) =>
       `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
@@ -253,7 +234,7 @@ export function withinCallStack<T>(message: string, step: () => T): T {
 }
 
 /** `SchemaBuilder.truncateDepth` within `budget`. Internal */
-export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: SchemaBudget): JsonSchema {
+export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: TextBudget): JsonSchema {
   const known: TruncationNotes = { loosened: new WeakSet(), held: new WeakMap() };
   return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, known);
 }
@@ -695,7 +676,7 @@ export class SchemaBuilder {
     node: JsonSchema,
     depth: number,
     maxDepth: number,
-    budget: SchemaBudget,
+    budget: TextBudget,
     known: TruncationNotes,
   ): JsonSchema {
     if (!node || typeof node !== 'object') {
@@ -705,9 +686,7 @@ export class SchemaBuilder {
     }
     // A tuple-of-tuples `items` element is an array, not a schema: a value
     if (Array.isArray(node)) {
-      const list = copyJsonValue(node, budget, { label: 'An array in place of a schema' });
-      chargeTextOf(budget, list);
-      return list as JsonSchema;
+      return copyJsonValue(node, budget, { label: 'An array in place of a schema' }) as JsonSchema;
     }
 
     chargeBudget(budget);
@@ -758,12 +737,13 @@ export class SchemaBuilder {
       const ref = extension ? referenceAt(node, key, value) : undefined;
       if (ref !== undefined) {
         chargeBudget(budget, 2);
+        chargeText(budget, '$ref'.length + ref.length);
         copyRecord[key] = { $ref: ref };
         continue;
       }
       if (!isObject(value)) {
         chargeBudget(budget);
-        chargeTextOf(budget, value);
+        if (typeof value === 'string') chargeText(budget, value.length);
         continue;
       }
       const kind = depth < maxDepth ? kinds.get(key) : undefined;
@@ -794,7 +774,6 @@ export class SchemaBuilder {
           label: `The \`${key}\` value of a schema`,
           asWritten: extension,
         });
-        chargeTextOf(budget, copyRecord[key]);
       }
     }
     const isLoosened = (value: unknown): boolean => known.loosened.has(value as object);

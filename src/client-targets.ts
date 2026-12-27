@@ -1,10 +1,10 @@
 import type { JsonSchema } from './types';
 import { isNeverSchema } from './types';
 import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, ensureBudget, MAX_VALUE_DEPTH } from './json-copy';
+import { MAX_VALUE_DEPTH, chargeBudget, chargeText, copyJsonValue, ensureBudget, type TextBudget } from './json-copy';
 import { MCP_HEADER_KEYWORD } from './mcp-header';
 import { isSuccessStatus } from './response-builder';
-import { chargeText, chargeTextOf, schemaBudget, type SchemaBudget } from './schema-builder';
+import { schemaBudget } from './schema-builder';
 import { ownProperty, setOwnProperty } from 'openapi-spec';
 
 /**
@@ -128,7 +128,7 @@ export function inlineLocalRefs(schema: JsonSchema, options: ClientTargetOptions
 }
 
 /** The budget of one `inlineLocalRefs`. Internal: with `inlineWithin`, its caller knows what it copied */
-export function inliningBudget(limit: number | undefined): SchemaBudget {
+export function inliningBudget(limit: number | undefined): TextBudget {
   return schemaBudget(limit, {
     nodes: (maxNodes) =>
       `Inlining the local $refs of a schema exceeds the node budget of ${maxNodes} (maxSchemaNodes): a ` +
@@ -154,16 +154,13 @@ interface InlineTask {
 }
 
 /** `inlineLocalRefs` within `budget`. Internal */
-export function inlineWithin(schema: JsonSchema, budget: SchemaBudget): JsonSchema {
+export function inlineWithin(schema: JsonSchema, budget: TextBudget): JsonSchema {
   /* c8 ignore next -- guard for degenerate root schemas */
   if (!isSchemaObject(schema)) return schema;
 
   // A value not walked as a schema: copied, so occurrences share nothing, and counted
-  const copyValue = (value: unknown, key: string): unknown => {
-    const copy = copyJsonValue(value, budget, { label: `The \`${key}\` value of a schema` });
-    chargeTextOf(budget, copy);
-    return copy;
-  };
+  const copyValue = (value: unknown, key: string): unknown =>
+    copyJsonValue(value, budget, { label: `The \`${key}\` value of a schema` });
 
   const targets = new Map<string, unknown>();
   const resolvePointer = (pointer: string): unknown => {
