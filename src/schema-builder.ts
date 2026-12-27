@@ -1,6 +1,6 @@
 import type { JSONSchema } from 'zod/v4/core';
-import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, type CopyBudget } from './json-copy';
+import { SchemaError, type ParseError } from './errors';
+import { assertBoundedExpansion, chargeBudget, copyJsonValue, mapSlots, type CopyBudget } from './json-copy';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
@@ -255,8 +255,16 @@ export class SchemaBuilder {
 
   /**
    * Deep clone a schema
+   *
+   * @throws SchemaError when the parts it shares would be repeated to more than 500,000 values or 50,000,000 characters
    */
   static clone(schema: JsonSchema): JsonSchema {
+    try {
+      assertBoundedExpansion(schema);
+    } catch (error: unknown) {
+      const { message, context } = error as ParseError;
+      throw new SchemaError(message.replace('The document', 'The schema'), context);
+    }
     return JSON.parse(JSON.stringify(schema));
   }
 

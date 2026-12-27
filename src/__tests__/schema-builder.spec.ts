@@ -91,6 +91,23 @@ describe('SchemaBuilder', () => {
       expect(cloned).not.toBe(schema);
       expect(cloned.properties).not.toBe(schema.properties);
     });
+
+    it('takes a schema that shares its parts, up to a limit', () => {
+      const doubled = (levels: number) => {
+        let schema: any = { type: 'string' };
+        for (let level = 0; level < levels; level++) schema = { anyOf: [schema, schema] };
+        return schema;
+      };
+      expect(SchemaBuilder.clone(doubled(5))).toEqual(doubled(5));
+      expect(() => SchemaBuilder.clone(doubled(40))).toThrow(
+        expect.objectContaining({
+          name: 'SchemaError',
+          message:
+            'The schema repeats shared values (YAML aliases or shared objects) that expand to more than 500000 values when copied',
+          context: { maxRepeatedValues: 500_000 },
+        }),
+      );
+    });
   });
 
   describe('removeRefs', () => {
