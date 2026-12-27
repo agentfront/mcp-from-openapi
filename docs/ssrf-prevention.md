@@ -52,7 +52,7 @@ Out of the box, the following are blocked:
 
 Bracketed IPv6 forms (`[::1]`, `[fd00:...]`, `[fe80:...]`) are also blocked.
 
-IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges above, because a NAT64 gateway, 6to4 relay, or dual-stack host may carry them to that IPv4 target:
+IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges above, because a NAT64 gateway, a 6to4 or Teredo relay, or a dual-stack host may carry them to that IPv4 target:
 
 | Form | Example | Embedded IPv4 |
 |------|---------|---------------|
@@ -61,6 +61,10 @@ IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges ab
 | IPv4-compatible (`::/96`, deprecated) | `::7f00:1` | `127.0.0.1` |
 | NAT64 well-known prefix (`64:ff9b::/96`) | `64:ff9b::a9fe:a9fe` | `169.254.169.254` |
 | 6to4 (`2002::/16`) | `2002:c0a8:101::1` | `192.168.1.1` |
+| Teredo (`2001::/32`): the client, inverted, and its server | `2001:0:808:808:0:63bf:80ff:fffe` | `127.0.0.1`, `8.8.8.8` |
+| ISATAP (`<any prefix>:0:5efe:a.b.c.d`, or `:200:5efe:`) | `2001:db8::5efe:a00:1` | `10.0.0.1` |
+
+A NAT64 gateway can also use a prefix of the network it is in. An address with such a prefix looks like any other, so when your network has one, add it to what your egress rules refuse.
 
 ### Hostname Matching
 

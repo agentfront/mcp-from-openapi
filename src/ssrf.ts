@@ -16,7 +16,8 @@
  * This module validates the **resolved IP**, not just the hostname string:
  *   - parses/normalizes IPv4 (incl. numeric/hex/octal forms canonicalized by
  *     `new URL()`), IPv4-mapped IPv6, and the IPv6 transition forms that embed
- *     an IPv4 (NAT64, 6to4, IPv4-compatible/translated) before range checks;
+ *     an IPv4 (NAT64, 6to4, Teredo, ISATAP, IPv4-compatible/translated) before
+ *     range checks;
  *   - matches `allowedHosts` / `blockedHosts` (and the built-in internal names)
  *     on a normalized hostname — lowercase, trailing root dot(s) and IPv6
  *     brackets removed — so `host.` can't dodge an entry for `host`;
@@ -136,7 +137,7 @@ function canonicalHost(hostname: string, embeddedAsIpv4: boolean): string {
   const host = normalizeHostname(hostname);
   const groups = host.includes(':') ? parseIpv6(host) : null;
   if (groups) {
-    const embedded = embeddedAsIpv4 ? embeddedIpv4(groups) : null;
+    const [embedded] = embeddedAsIpv4 ? embeddedIpv4(groups) : [];
     return embedded?.join('.') ?? groups.map((group) => group.toString(16)).join(':');
   }
   try {
@@ -196,17 +197,19 @@ export function decodeIpv4MappedIpv6(hostname: string): string | null {
   return null;
 }
 
+type Octets = [number, number, number, number];
+
 /** Parse a dotted-quad IPv4 string into octets, or `null` if not valid IPv4. */
-function parseIpv4(host: string): [number, number, number, number] | null {
+function parseIpv4(host: string): Octets | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return null;
-  const octets: [number, number, number, number] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  const octets: Octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
   if (octets.some((n) => n > 255)) return null;
   return octets;
 }
 
 /** Is this dotted-quad IPv4 in a blocked (non-public) range? */
-function isBlockedIpv4(octets: [number, number, number, number]): boolean {
+function isBlockedIpv4(octets: Octets): boolean {
   const [a, b, c] = octets;
   if (a === 0) return true; // 0.0.0.0/8 "this network" / unspecified
   if (a === 10) return true; // 10.0.0.0/8 private
@@ -247,21 +250,25 @@ function parseIpv6(host: string): number[] | null {
 }
 
 /**
- * The IPv4 address embedded in an IPv6 transition form, or `null`. A host or
- * network translator (NAT64 gateway, 6to4 relay, dual-stack kernel) may carry
- * such an address to its IPv4 target, so a public-looking IPv6 address can
- * still reach an internal IPv4 one.
+ * The IPv4 addresses embedded in an IPv6 transition form, first the one it
+ * leads to. A host or network translator (NAT64 gateway, 6to4 or Teredo
+ * relay, dual-stack kernel) may carry such an address to its IPv4 target, so
+ * a public-looking IPv6 address can still reach an internal IPv4 one. A NAT64
+ * gateway with a prefix of the network's own cannot be told from any other
+ * address.
  */
-function embeddedIpv4(groups: number[]): [number, number, number, number] | null {
+function embeddedIpv4(groups: number[]): Octets[] {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
-  const octets = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+  const octets = (hi: number, lo: number): Octets => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0) {
-    if (g4 === 0 && (g5 === 0 || g5 === 0xffff)) return octets(g6, g7); // ::a.b.c.d compatible, ::ffff:a.b.c.d mapped
-    if (g4 === 0xffff && g5 === 0) return octets(g6, g7); // ::ffff:0:a.b.c.d translated (SIIT)
+    if (g4 === 0 && (g5 === 0 || g5 === 0xffff)) return [octets(g6, g7)]; // ::a.b.c.d compatible, ::ffff:a.b.c.d mapped
+    if (g4 === 0xffff && g5 === 0) return [octets(g6, g7)]; // ::ffff:0:a.b.c.d translated (SIIT)
   }
-  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return octets(g6, g7); // 64:ff9b::/96 NAT64
-  if (g0 === 0x2002) return octets(g1, g2); // 2002::/16 6to4
-  return null;
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return [octets(g6, g7)]; // 64:ff9b::/96 NAT64
+  if (g0 === 0x2002) return [octets(g1, g2)]; // 2002::/16 6to4
+  if (g0 === 0x2001 && g1 === 0) return [octets(g6 ^ 0xffff, g7 ^ 0xffff), octets(g2, g3)]; // 2001::/32 Teredo: client, server
+  if ((g4 === 0 || g4 === 0x200) && g5 === 0x5efe) return [octets(g6, g7)]; // <prefix>::5efe:a.b.c.d ISATAP
+  return [];
 }
 
 /** Is this IPv6 host (bracketed or not, possibly zoned) in a blocked range? */
@@ -281,13 +288,12 @@ function isBlockedIpv6(host: string): boolean {
   const groups = parseIpv6(lower);
   if (!groups) return false;
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true; // 64:ff9b:1::/48 local-use NAT64
-  const v4 = embeddedIpv4(groups);
-  return v4 !== null && isBlockedIpv4(v4);
+  return embeddedIpv4(groups).some(isBlockedIpv4);
 }
 
 /**
  * Predicate: is `host` (an IP literal — dotted-quad IPv4, bracketed/zoned IPv6,
- * or an IPv6 form embedding an IPv4: mapped, NAT64, 6to4, compatible) in a
+ * or an IPv6 form embedding an IPv4: mapped, NAT64, 6to4, Teredo, ISATAP, compatible) in a
  * blocked, non-public range? Returns `false` for non-IP-literal hostnames (use
  * DNS resolution for those).
  */

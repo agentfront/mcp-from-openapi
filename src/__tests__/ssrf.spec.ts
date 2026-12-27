@@ -154,6 +154,27 @@ describe('ssrf: isBlockedAddress (IP literal ranges)', () => {
   });
 });
 
+describe('ssrf: an IPv4 address in a Teredo or ISATAP address', () => {
+  it.each([
+    ['2001:0:4136:e378:8000:63bf:80ff:fffe', true], // Teredo: the address of the client, inverted
+    ['2001:0:a00:1:8000:63bf:f7f7:f7f7', true], // that of its server
+    ['2001:0:808:808:8000:63bf:f7f7:f7f7', false],
+    ['2001:1::80ff:fffe', false], // no Teredo address
+    ['2606:4700::5efe:10.0.0.1', true], // ISATAP
+    ['2606:4700::200:5efe:10.0.0.1', true],
+    ['2606:4700::5efe:8.8.8.8', false],
+    ['2606:4700::1:5efe:10.0.0.1', false], // no ISATAP address
+  ])('%s is internal: %p', (address, isInternal) => {
+    expect(isBlockedAddress(address)).toBe(isInternal);
+  });
+
+  it('is the one a block list names', () => {
+    expect(blockListIncludes(['8.8.8.8'], '[2001:0:101:101:0:0:f7f7:f7f7]')).toBe(true);
+    expect(blockListIncludes(['8.8.8.8'], '[2606:4700::5efe:808:808]')).toBe(true);
+    expect(blockListIncludes(['1.1.1.1'], '[2001:0:101:101:0:0:f7f7:f7f7]')).toBe(false);
+  });
+});
+
 describe('ssrf: decodeIpv4MappedIpv6', () => {
   it('decodes dotted and hex mapped forms', () => {
     expect(decodeIpv4MappedIpv6('::ffff:127.0.0.1')).toBe('127.0.0.1');
