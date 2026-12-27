@@ -89,7 +89,7 @@ const METHOD_TEXT_MAX_LENGTH = 64;
 
 /**
  * Document text inside a message: cut to `maxLength` characters (with
- * `...`), each unsafe character (control, separator, bidirectional
+ * `...`), each unsafe character (control, separator, invisible, bidirectional
  * formatting, lone surrogate) replaced by its `\uXXXX` escape, so no
  * newline or terminal escape sequence reaches a log. Ordinary text,
  * quotes included, comes back unchanged.

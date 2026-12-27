@@ -1,21 +1,12 @@
-import { UNSAFE_CHARACTER_CLASS } from 'openapi-spec';
-
-/** Characters never put raw into a message: the spec layer's set, and lone surrogates (a cut can split a pair). */
-const UNSAFE_MESSAGE_CHARACTERS = new RegExp(
-  `[${UNSAFE_CHARACTER_CLASS}]|[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]`,
-  'g',
-);
+import { escapeUnsafeCharacters } from 'openapi-spec';
 
 /**
- * `text` with each unsafe character (control, separator, bidirectional formatting, lone surrogate) as its `\uXXXX`
- * escape, so no newline or terminal escape sequence reaches a log. Ordinary text, quotes included, comes back unchanged.
- * Internal.
+ * `text` with each unsafe character (control, separator, bidirectional formatting, any other format or invisible
+ * character, lone surrogate) as its `\uXXXX` escape, so no newline or terminal escape sequence reaches a log and what
+ * is shown is all there is. Ordinary text, quotes and emoji included, comes back unchanged. Internal.
  */
 export function printable(text: string): string {
-  return text.replace(
-    UNSAFE_MESSAGE_CHARACTERS,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
-  );
+  return escapeUnsafeCharacters(text);
 }
 
 /**
