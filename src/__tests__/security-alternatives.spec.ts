@@ -371,5 +371,9 @@ describe('a client certificate an operation needs without a choice', () => {
     expect(await resolver.checkMissingSecurity(tool.mapper, {}, {})).toEqual([]);
     const optional = await toolFor([{ certificate: [] }, {}]);
     expect(await resolver.checkMissingSecurity(optional.mapper, {}, optional.metadata)).toEqual([]);
+    expect(await resolver.checkMissingSecurity(optional.mapper, { clientCertificate }, optional.metadata)).toEqual([]);
+    const either = await toolFor([{ partnerKey: [] }, { certificate: [] }]);
+    expect(await resolver.checkMissingSecurity(either.mapper, { clientCertificate }, either.metadata)).toEqual([]);
+    expect(await resolver.checkMissingSecurity(either.mapper, {}, either.metadata)).toEqual(['partnerKey', 'certificate']);
   });
 });

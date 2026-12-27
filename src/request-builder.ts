@@ -2146,7 +2146,8 @@ function assertPathNamesTemplateResource(
 ): void {
   const quoted = describeValue(template);
   const fail = (problem: string, segment: number): never => {
-    const names = expressionsOf(splitKey(template, '/')[segment] ?? '');
+    // The path has the segments of its template: a value holds no `/`
+    const names = expressionsOf(splitKey(template, '/')[segment]);
     const mapper = values.get(names[0])?.mapper;
     throw new RequestBuildError(
       `${problem}${mapper ? `: path parameter '${shown(mapper.key)}' (input key '${shown(mapper.inputKey)}')` : ''}`,
