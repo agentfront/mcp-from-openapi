@@ -78,29 +78,43 @@ export function isNodeBudgetError(error: unknown): error is SchemaError {
   return error instanceof SchemaError && typeof error.context?.['maxNodes'] === 'number';
 }
 
+/** How a message says that a schema is past `maxNodes`, by nodes or by the text they hold, and why one can be. Internal */
+export function budgetProblem(error: SchemaError, maxNodes: number): { is: string; because: string } {
+  const maxText = error.context?.['maxText'];
+  return maxText === undefined
+    ? {
+        is: `exceeds the node budget of ${maxNodes} (maxSchemaNodes)`,
+        because: 'shared or recursive $refs expand into more schema nodes than allowed. Raise maxSchemaNodes.',
+      }
+    : {
+        is: `has more than ${maxText} characters of text, the most a node budget of ${maxNodes} (maxSchemaNodes) allows,`,
+        because: 'many of its schemas share a long text, and each holds it. Shorten the text or raise maxSchemaNodes.',
+      };
+}
+
 /**
  * `build(maxDepth)`; when that exceeds the node budget, `build` at the deepest
  * smaller depth that fits, found by bisection: a schema cut shallower never
- * needs more nodes (conversion visits fewer, truncation keeps a subset). When
- * no depth from 1 fits, `exhausted` throws with the first budget error; any
- * other error is thrown as it is.
+ * needs more nodes (conversion visits fewer, truncation keeps a subset), with
+ * the budget error of `maxDepth` as `error`. When no depth from 1 fits,
+ * `exhausted` throws with that error; any other error is thrown as it is.
  */
 export function fitSchemaDepth<T>(
   maxDepth: number,
   build: (depth: number) => T,
   exhausted: (error: SchemaError) => never,
-): { value: T; depth: number } {
+): { value: T; depth: number; error?: SchemaError } {
   try {
     return { value: build(maxDepth), depth: maxDepth };
   } catch (error: unknown) {
     if (!isNodeBudgetError(error)) throw error;
-    let fitted: { value: T; depth: number } | undefined;
+    let fitted: { value: T; depth: number; error: SchemaError } | undefined;
     let low = 1;
     let high = maxDepth - 1;
     while (low <= high) {
       const depth = Math.floor((low + high) / 2);
       try {
-        fitted = { value: build(depth), depth };
+        fitted = { value: build(depth), depth, error };
         low = depth + 1;
       } catch (retryError: unknown) {
         if (!isNodeBudgetError(retryError)) throw retryError;

@@ -41,7 +41,8 @@ const DEFAULT_MAX_DEPTH = 8;
 
 /**
  * The characters one schema may take as a type, once in the signature and once in the declaration, and the comment of a
- * tool. Past it types are `unknown` and without comments, and only the names of properties are written. The largest tool we know has 5 million as JSON, and a type is mostly shorter
+ * tool. Past it types are `unknown` and without comments, and only the names of properties are written. The largest tool
+ * we know has 5 million as JSON, and a type is mostly shorter
  */
 const MAX_TYPE_TEXT = 10_000_000;
 

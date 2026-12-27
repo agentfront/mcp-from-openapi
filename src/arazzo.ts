@@ -19,7 +19,7 @@ import {
 import { ArazzoError, ParseError, SchemaError } from './errors';
 import { arazzoError, collectPayloadExpressions, parseExpressionValue, parseRuntimeExpression, quoted } from './arazzo-expressions';
 import { inferAnnotationsFromMethod } from './annotations';
-import { SchemaBuilder, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
+import { SchemaBuilder, budgetProblem, fitSchemaDepth, resolveSchemaLimits } from './schema-builder';
 import { workflowInputFindings } from './schema-findings';
 import { dropSchemaNames } from './schema-names';
 import { BUILTIN_FORMAT_RESOLVERS, resolveSchemaFormats } from './format-resolver';
@@ -1354,22 +1354,20 @@ function buildWorkflowTool(
     path: string,
     build: (depth: number) => T,
   ): T => {
-    const { value, depth } = fitSchemaDepth(maxDepth, build, (error) => {
+    const { value, depth, error: reason } = fitSchemaDepth(maxDepth, build, (error) => {
+      const { is, because } = budgetProblem(error, maxNodes);
       throw new SchemaError(
-        `its ${what} exceeds the node budget of ${maxNodes} (maxSchemaNodes) even cut at depth 1 (maxSchemaDepth ` +
-          `${maxDepth} was tried first): shared or recursive $refs expand into more schema nodes than allowed. ` +
-          'Raise maxSchemaNodes.',
+        `its ${what} ${is} even cut at depth 1 (maxSchemaDepth ${maxDepth} was tried first): ${because}`,
         { ...error.context, maxNodes, maxSchemaDepth: maxDepth, schema: what },
       );
     });
-    if (depth !== maxDepth) {
+    if (reason) {
       findings.push({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.SCHEMA_DEPTH_REDUCED,
         message:
-          `Workflow ${describeValue(workflow.workflowId)}: its ${what} exceeds the node budget of ${maxNodes} ` +
-          `(maxSchemaNodes) at maxSchemaDepth ${maxDepth}, so it is cut at depth ${depth}; raise maxSchemaNodes to ` +
-          'keep more of it',
+          `Workflow ${describeValue(workflow.workflowId)}: its ${what} ${budgetProblem(reason, maxNodes).is} at ` +
+          `maxSchemaDepth ${maxDepth}, so it is cut at depth ${depth}; raise maxSchemaNodes to keep more of it`,
         path,
       });
     }

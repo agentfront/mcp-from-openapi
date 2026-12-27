@@ -137,6 +137,47 @@ describe('maxTotalSchemaNodes', () => {
   });
 });
 
+describe('a schema with more text than its budget allows', () => {
+  const long = { type: 'string', description: 'word '.repeat(40_000) };
+  const manyLong = Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [`p${i}`, { $ref: '#/components/schemas/Long' }]),
+  );
+  const documentWith = (schema: object): object => ({
+    openapi: '3.0.3',
+    info: { title: 'Notes', version: '1' },
+    components: { schemas: { Long: long } },
+    paths: {
+      '/notes': {
+        post: {
+          operationId: 'addNote',
+          requestBody: { content: { 'application/json': { schema } } },
+          responses: { 204: { description: 'Added' } },
+        },
+      },
+    },
+  });
+  const tooMuch = 'has more than 10000000 characters of text, the most a node budget of 25000 (maxSchemaNodes) allows,';
+
+  it('is cut shallower, and the finding names the text', async () => {
+    const nested = { type: 'object', properties: { note: { type: 'object', properties: manyLong } } };
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith(nested));
+    const [tool] = await generator.generateTools();
+    expect(Object.keys(tool.inputSchema.properties!)).toEqual(['note']);
+    expect(generator.getDiagnostics().map(({ code, message }) => [code, message])).toContainEqual([
+      'SCHEMA_DEPTH_REDUCED',
+      `POST /notes: its input schema ${tooMuch} at maxSchemaDepth 10, so it is cut at depth 1; raise maxSchemaNodes to keep more of it`,
+    ]);
+  });
+
+  it('is refused when its first level has too much already', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith({ type: 'object', properties: manyLong }));
+    await expect(generator.generateTool('/notes', 'post')).rejects.toThrow(
+      `The input schema of POST /notes ${tooMuch} even cut at depth 1 (maxSchemaDepth 10 was tried first): many of ` +
+        'its schemas share a long text, and each holds it. Shorten the text or raise maxSchemaNodes.',
+    );
+  });
+});
+
 describe('limit options of the wrong type fall back to the default', () => {
   it.each(['abc', {}, [1, 2], null, true])('maxSchemaNodes %p', (value) => {
     expect(resolveSchemaLimits({ maxSchemaNodes: value as number }).maxNodes).toBe(DEFAULT_MAX_SCHEMA_NODES);

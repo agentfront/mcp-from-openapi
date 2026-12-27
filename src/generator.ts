@@ -96,6 +96,7 @@ import {
 } from './response-builder';
 import {
   SchemaBuilder,
+  budgetProblem,
   fitSchemaDepth,
   positiveOr,
   resolveSchemaLimits,
@@ -3308,9 +3309,9 @@ export class OpenAPIToolGenerator {
       convert: (conversion: SchemaConversionOptions) => T,
       schemaOf: (converted: T) => JsonSchema | undefined,
       lighter: (converted: T, schema: JsonSchema) => JsonSchema | undefined = () => undefined,
-    ): { converted: T; finished: JsonSchema | undefined; depth: number } => {
+    ): { converted: T; finished: JsonSchema | undefined; depth: number; reason?: SchemaError } => {
       let atMaxDepth: { converted: T; formatted: JsonSchema | undefined } | undefined;
-      const { value, depth } = fitSchemaDepth(
+      const { value, depth, error: reason } = fitSchemaDepth(
         maxSchemaDepth,
         (depth) => {
           let prepared = atMaxDepth;
@@ -3333,15 +3334,15 @@ export class OpenAPIToolGenerator {
           return { converted, finished };
         },
         (error) => {
+          const { is, because } = budgetProblem(error, maxSchemaNodes);
           throw new SchemaError(
-            `The ${what} of ${operationLabel(method, pathStr)} exceeds the node budget of ${maxSchemaNodes} ` +
-              `(maxSchemaNodes) even cut at depth 1 (maxSchemaDepth ${maxSchemaDepth} was tried first): shared or ` +
-              `recursive $refs expand into more schema nodes than allowed. Raise maxSchemaNodes.`,
+            `The ${what} of ${operationLabel(method, pathStr)} ${is} even cut at depth 1 (maxSchemaDepth ` +
+              `${maxSchemaDepth} was tried first): ${because}`,
             { ...error.context, maxNodes: maxSchemaNodes, maxSchemaDepth, schema: what },
           );
         },
       );
-      return { ...value, depth };
+      return { ...value, depth, reason };
     };
 
     // Filter out ReferenceObjects from parameters (an operation was found, so
@@ -3427,11 +3428,11 @@ export class OpenAPIToolGenerator {
     // A schema cut shallower than maxSchemaDepth is reported once the tool is made (see the end)
     const reducedDepths = (
       [
-        ['input schema', input.depth],
-        ['output schema', output.depth],
-        ['stream item schema', stream.depth],
+        ['input schema', input],
+        ['output schema', output],
+        ['stream item schema', stream],
       ] as const
-    ).filter(([, depth]) => depth !== maxSchemaDepth);
+    ).flatMap(([what, { depth, reason }]) => (reason ? [{ what, depth, ...budgetProblem(reason, maxSchemaNodes) }] : []));
     const pointerOf = (what: ToolSchemaName): string => {
       const pointer = operationPointer(pathStr, entry);
       return what === 'input schema' ? pointer : appendPointer(pointer, 'responses');
@@ -3682,14 +3683,13 @@ export class OpenAPIToolGenerator {
     };
 
     // The tool is made: a schema cut shallower is a finding about it, never about a skipped operation
-    for (const [what, depth] of reducedDepths) {
+    for (const { what, depth, is } of reducedDepths) {
       this.addDiagnostic({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.SCHEMA_DEPTH_REDUCED,
         message:
-          `${operationLabel(method, pathStr)}: its ${what} exceeds the node budget of ${maxSchemaNodes} ` +
-          `(maxSchemaNodes) at maxSchemaDepth ${maxSchemaDepth}, so it is cut at depth ${depth}; raise ` +
-          `maxSchemaNodes to keep more of it`,
+          `${operationLabel(method, pathStr)}: its ${what} ${is} at maxSchemaDepth ${maxSchemaDepth}, so it is cut at ` +
+          `depth ${depth}; raise maxSchemaNodes to keep more of it`,
         path: pointerOf(what),
       });
     }
