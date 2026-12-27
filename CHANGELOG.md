@@ -1,3 +1,8 @@
+## [2.12.2] - 2026-12-27
+
+### Fixed
+- Resolved issue with handling a pointer that goes through another $ref (#173)
+
 ## [2.12.1] - 2026-12-27
 
 ### Changed
