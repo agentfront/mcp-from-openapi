@@ -230,12 +230,12 @@ function credentialText(value: unknown, { scheme }: SecurityParameterInfo): stri
  */
 function assertHostCookie(name: string, value: unknown): void {
   if (!/^[\x21-\x2b\x2d-\x3a\x3c\x3e-\x7e\x80-\xff]+$/.test(name)) {
-    throw new RequestBuildError(`Invalid cookie name '${shown(name)}' in the context`, { cookie: name }, 'INVALID_COOKIE_NAME');
+    throw new RequestBuildError(`Cookie '${shown(name)}' cannot be sent: its name in the context is not a valid cookie name`, { cookie: name }, 'INVALID_COOKIE_NAME');
   }
   // eslint-disable-next-line no-control-regex
   if ((value ?? '') !== '' && (!isPrimitive(value) || /[\x00-\x1f\x7f;]|[^\x00-\xff]/.test(String(value)))) {
     throw new RequestBuildError(
-      `Cookie '${shown(name)}' of the context has a value with characters that break the Cookie header`,
+      `Cookie '${shown(name)}' cannot be sent: its value in the context has characters that break the Cookie header`,
       { cookie: name },
       'INVALID_COOKIE_VALUE',
     );

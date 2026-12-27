@@ -68,12 +68,12 @@ describe('the cookies of the context', () => {
   it('are refused where they would end their pair in the Cookie header', async () => {
     await expect(resolver.resolve([], { cookies: { sid: 'a; b=1' } })).rejects.toMatchObject({
       code: 'INVALID_COOKIE_VALUE',
-      message: "Cookie 'sid' of the context has a value with characters that break the Cookie header",
+      message: "Cookie 'sid' cannot be sent: its value in the context has characters that break the Cookie header",
     });
     await expect(resolver.resolve([], { cookies: { sid: {} as never } })).rejects.toMatchObject({ code: 'INVALID_COOKIE_VALUE' });
     await expect(resolver.resolve([], { cookies: { 'a b': '1' } })).rejects.toMatchObject({
       code: 'INVALID_COOKIE_NAME',
-      message: "Invalid cookie name 'a b' in the context",
+      message: "Cookie 'a b' cannot be sent: its name in the context is not a valid cookie name",
     });
   });
 });
