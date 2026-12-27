@@ -1,7 +1,10 @@
 ## [2.12.2] - 2026-12-27
 
+### Changed
+- A document whose pointers go through more than 1,000,000 other `$ref`s together is refused: loading throws a `ParseError` whose `context.rule` is `too-complex`. It holds for a document that refers to no other.
+
 ### Fixed
-- Resolved issue with handling a pointer that goes through another $ref (#173)
+- **A pointer that goes through another `$ref` leads to its schema** (#172). `#/components/schemas/Alias/properties/id`, where `Alias` is a `$ref` itself, became `{}`, with an `UNRESOLVED_REFERENCE` warning. Some bundlers write such pointers when several files share one. At each step a key beside the `$ref` counts first, and then what the `$ref` leads to. It works through several aliases and in a schema with its own `$id`; from OpenAPI 3.1 on, also when the alias has other keywords beside its `$ref`. A pointer that leads in a circle still becomes `{}`, with the warning. `dereference: false` and a `$ref` that names the document by its own URI work as before.
 
 ## [2.12.1] - 2026-12-27
 
