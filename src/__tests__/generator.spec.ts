@@ -10953,6 +10953,29 @@ describe('parameter names that are not strings', () => {
     ]);
   });
 
+  it('reads the text of a name that several operations share, for each of them and in each run', async () => {
+    const parameters = [{ $ref: '#/components/parameters/Year' }];
+    const operation = (operationId: string) => ({ operationId, parameters, responses: { 200: { description: 'ok' } } });
+    const generator = await OpenAPIToolGenerator.fromJSON({
+      openapi: '3.1.0',
+      info: { title: 'T', version: '1' },
+      components: { parameters: { Year: { name: 2024, in: 'query', description: 'The year', schema: { type: 'integer' } } } },
+      paths: { '/a': { get: operation('a') }, '/b': { get: operation('b') } },
+    });
+    const input = { '2024': expect.objectContaining({ type: 'integer', description: 'The year' }) };
+    for (const tool of await generator.generateTools()) expect(tool.inputSchema.properties).toEqual(input);
+
+    // What a caller changes between two runs is read
+    const year = (generator.getDocument() as any).components.parameters.Year;
+    year.description = 'A year';
+    input['2024'] = expect.objectContaining({ type: 'integer', description: 'A year' });
+    for (const tool of await generator.generateTools()) expect(tool.inputSchema.properties).toEqual(input);
+    expect((await generator.generateTool('/b', 'get')).inputSchema.properties).toEqual(input);
+    expect(year.name).toBe(2024);
+    const named = generator.getDiagnostics().filter(({ code }) => code === 'PARAMETER_NAME_NOT_STRING');
+    expect(named.map(({ path }) => path)).toEqual(['/paths/~1a/get/parameters/0/name', '/paths/~1b/get/parameters/0/name']);
+  });
+
   it('overrides and repeats by the text of the name', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON(
       {

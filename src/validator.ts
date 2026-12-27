@@ -38,7 +38,6 @@ import {
   securitySchemeProblem,
   swagger2SkippedOperations,
   wireMethod,
-  withTextName,
   pathTemplateNames,
   type OperationEntry,
   type OperationLayout,
@@ -824,7 +823,7 @@ export class Validator {
       if (pathLevelParameters.length > 0) {
         this.validateParameters(pathLevelParameters, `${legacyBase}/parameters`, pathLevelPointer, context);
       }
-      const resolvedPathLevel = pathLevelParameters.map((p: unknown) => withTextName(this.resolveParameterRef(p, context)));
+      const resolvedPathLevel = pathLevelParameters.map((p: unknown) => listedParameter(this.resolveParameterRef(p, context)));
       const pathLevel = parameterFacts(resolvedPathLevel);
       // A path-level violation is reported once, here, not again for each operation. Swagger 2.0
       // has no `in: querystring` (its body rules are checked per operation instead)
@@ -920,7 +919,7 @@ export class Validator {
       this.validateParameters(operationParameters, `${basePath}/parameters`, appendPointer(pointer, 'parameters'), context);
     }
 
-    const resolvedOperationLevel = operationParameters.map((p) => withTextName(this.resolveParameterRef(p, context)));
+    const resolvedOperationLevel = operationParameters.map((p) => listedParameter(this.resolveParameterRef(p, context)));
     if (context.swagger) {
       this.validateBodyParameters(
         effectiveParameters(resolvedPathLevel, resolvedOperationLevel),
@@ -1204,10 +1203,20 @@ export class Validator {
     }
 
     // A list must not repeat a parameter (`name` and `in`)
-    for (const { dropped, kept } of analyzeParameters(parameters.map(withTextName), []).duplicates) {
+    for (const { dropped, kept } of analyzeParameters(parameters.map(listedParameter), []).duplicates) {
       warnings.push(toFinding(duplicateParameterDiagnostic(dropped, kept, pointer)));
     }
   }
+}
+
+/**
+ * What the rules on a list read of a parameter: its name, a number or boolean one as its text, and its location. Not a
+ * copy of all it holds (`withTextName`), as thousands of operations can name one parameter.
+ */
+function listedParameter(parameter: unknown): unknown {
+  if (!isSpecObject(parameter) || isReferenceObject(parameter)) return parameter;
+  const name = readParameterName(parameter['name']);
+  return name.kind === 'coerced' ? { name: name.name, in: parameter['in'] } : parameter;
 }
 
 /** Why the segments of a path name another resource than they say, or `undefined` */

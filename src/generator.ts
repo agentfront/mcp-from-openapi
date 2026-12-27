@@ -2396,6 +2396,7 @@ export class OpenAPIToolGenerator {
     const document = this.bounded(this.getDocument(), true, resolveSchemaLimits(options).maxNodes);
     const usedNames = new Set<string>();
     const run = runBudget(options, this.options.secureDefaults);
+    this.textNamed = new WeakMap();
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
     const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
@@ -2580,6 +2581,7 @@ export class OpenAPIToolGenerator {
       throw new GenerationError(`Operation not found: ${operationLabel(String(method), pathStr)}`, { path: pathStr, method });
     }
     const run = runBudget(options, this.options.secureDefaults);
+    this.textNamed = new WeakMap();
     const tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
     run.keep(tool);
     return tool;
@@ -2816,6 +2818,9 @@ export class OpenAPIToolGenerator {
     return unnamed;
   }
 
+  /** The copies `withTextNames` made in this run, by parameter: thousands of operations can name one */
+  private textNamed = new WeakMap<object, object>();
+
   /**
    * A parameter list with each number or boolean `name` read as its text,
    * recording `PARAMETER_NAME_NOT_STRING` for each (`pointer` locates the
@@ -2835,7 +2840,9 @@ export class OpenAPIToolGenerator {
           appendPointer(pointer, this.sourceIndex(list, index)),
         ),
       );
-      return { ...parameter, name: name.name };
+      let copy = this.textNamed.get(parameter);
+      if (copy === undefined) this.textNamed.set(parameter, (copy = { ...parameter, name: name.name }));
+      return copy;
     });
     return changed ? named : list;
   }
