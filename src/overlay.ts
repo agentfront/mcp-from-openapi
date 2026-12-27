@@ -1,5 +1,5 @@
-import { OverlayError } from './errors';
-import { MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
+import { OverlayError, type ParseError } from './errors';
+import { MAX_REPEATED_TEXT, MAX_REPEATED_VALUES, assertBoundedExpansion, copySize } from './json-copy';
 
 /** Most values the updates of an overlay may add to a document, the copy each target gets counted by itself */
 export const MAX_OVERLAY_VALUES = 2_000_000;
@@ -317,15 +317,20 @@ function deepMerge(target: Record<string, unknown>, update: Record<string, unkno
  */
 const MAX_REPEATED_DOCUMENT_VALUES = 5_000_000;
 
+/** The characters it may repeat: 40 for each of those values, where real descriptions have 15 to 25 */
+const MAX_REPEATED_DOCUMENT_TEXT = 200_000_000;
+
 /** The JSON text a copy of `value` is read from; `what` it is, for the error when there is none */
-function copyText(value: unknown, what: string, maxRepeatedValues = MAX_REPEATED_VALUES): string {
+function copyText(value: unknown, what: string, maxRepeatedValues: number, maxRepeatedCharacters: number): string {
   try {
-    assertBoundedExpansion(value, maxRepeatedValues);
-  } catch {
-    throw new OverlayError(
-      `${what} cannot be copied to apply the overlay: its shared objects expand to more than ${maxRepeatedValues} values`,
-      { maxRepeatedValues },
-    );
+    assertBoundedExpansion(value, maxRepeatedValues, maxRepeatedCharacters);
+  } catch (error: unknown) {
+    const { context } = error as ParseError;
+    const problem =
+      context?.['maxRepeatedValues'] === undefined
+        ? `its texts are repeated to more than ${maxRepeatedCharacters} characters`
+        : `its shared objects expand to more than ${maxRepeatedValues} values`;
+    throw new OverlayError(`${what} cannot be copied to apply the overlay: ${problem}`, context);
   }
   try {
     return JSON.stringify(value);
@@ -380,7 +385,9 @@ export function applyOverlayActions<T extends object>(
   }
 
   // Overlays run before dereferencing, so the document is JSON-safe; one nested too deeply to copy is refused
-  const result = JSON.parse(copyText(document, 'The document', MAX_REPEATED_DOCUMENT_VALUES)) as T;
+  const result = JSON.parse(
+    copyText(document, 'The document', MAX_REPEATED_DOCUMENT_VALUES, MAX_REPEATED_DOCUMENT_TEXT),
+  ) as T;
 
   let added = 0;
   const unmatched: UnmatchedAction[] = [];
@@ -431,7 +438,8 @@ export function applyOverlayActions<T extends object>(
       continue;
     }
 
-    const text = copyText(action.update, `The update of overlay action #${index}`);
+    const what = `The update of overlay action #${index}`;
+    const text = copyText(action.update, what, MAX_REPEATED_VALUES, MAX_REPEATED_TEXT);
     added += copySize(JSON.parse(text)) * matches.length;
     if (added > MAX_OVERLAY_VALUES) {
       throw new OverlayError(

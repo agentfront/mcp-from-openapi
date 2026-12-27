@@ -343,6 +343,7 @@ export function parseYamlText(
   }
   // The limits above and below take the place of its own count of aliases
   const value = document.toJS({ maxAliasCount: -1 });
-  assertBoundedExpansion(value);
+  // What the aliases repeat of the texts is counted already, and an equal text that is written out is in the document
+  assertBoundedExpansion(value, MAX_REPEATED_VALUES, Infinity);
   return value;
 }

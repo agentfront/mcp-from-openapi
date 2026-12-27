@@ -329,6 +329,34 @@ describe('parseYamlText', () => {
   });
 });
 
+describe('assertBoundedExpansion: the characters of texts and names', () => {
+  const text = 'a description of more than 32 characters';
+  const failure = (limit: number) => ({
+    name: 'ParseError',
+    message: `The document repeats texts, or shared objects with texts, that expand to more than ${limit} characters when copied`,
+    context: { maxRepeatedCharacters: limit },
+  });
+
+  it.each<[string, unknown, number]>([
+    ['a text in three places', [text, text, { text }], 2 * text.length],
+    ['a name in two', [{ [text]: 1 }, { [text]: 2 }], text.length],
+    ['a name that is a text elsewhere', { [text]: text }, text.length],
+    ['a shared object, with its names and short texts', ((shared) => [shared, shared])({ ab: 'cde', f: [1, 'g'] }), 7],
+    ['a text of 10,000 characters', ['x'.repeat(10_000), 'x'.repeat(10_000)], 10_000],
+  ])('counts %s', (_label, value, repeated) => {
+    expect(() => assertBoundedExpansion(value, 100, repeated)).not.toThrow();
+    expect(() => assertBoundedExpansion(value, 100, repeated - 1)).toThrow(
+      expect.objectContaining(failure(repeated - 1)),
+    );
+  });
+
+  it('does not count texts that differ, or short ones', () => {
+    const long = 'x'.repeat(10_000);
+    const values = [text, `${text}.`, 'type', 'type', long, `${long}.`, `${long}y`, `y${long.slice(1)}`];
+    expect(() => assertBoundedExpansion(values, 100, 0)).not.toThrow();
+  });
+});
+
 describe('assertBoundedExpansion', () => {
   it('accepts values without sharing, and primitives', () => {
     expect(() => assertBoundedExpansion({ a: [1, 2, { b: 'c' }] })).not.toThrow();
