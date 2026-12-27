@@ -3791,8 +3791,8 @@ export class OpenAPIToolGenerator {
     const servers = [operation.servers, pathItemServers, document.servers]
       .find((list): list is unknown[] => Array.isArray(list) && list.some(isSpecObject))
       ?.filter(isSpecObject);
-    // A request may have a query in the host's URL, and none in a document's
-    const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
+    // A request may have a query, or a user name and a password, in the host's URL, and none in a document's
+    const mark = /^(?:[^#]*\?|[^/]*\/\/[^/?#]*@)/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {
       metadata.servers = servers.map((server) => {
         // OpenAPI 3.2 `name`, when the document gives a string

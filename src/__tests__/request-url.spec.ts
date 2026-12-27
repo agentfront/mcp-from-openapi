@@ -565,10 +565,11 @@ describe('the base URL', () => {
       tool.metadata.servers = [{ url, variables }];
       return tool;
     };
+    const host = 'https://h.test/';
     const start = 'https://us:s3cr3t@h.test/';
-    const longest = 'x'.repeat(65_536 - start.length);
+    const longest = 'x'.repeat(65_536 - host.length);
 
-    expect(buildHttpRequest(withServer(`${start}{v}`, { v: longest }), {}).url).toBe(`${start}${longest}/a`);
+    expect(buildHttpRequest(withServer(`${host}{v}`, { v: longest }), {}).url).toBe(`${host}${longest}/a`);
     for (const tool of [
       withServer(`${start}{v}`, { v: `${longest}x` }),
       // Every default names the next variable twice: 2^40 characters
@@ -587,8 +588,73 @@ describe('the base URL', () => {
       expect(buildHttpRequest(tool, {}, { baseUrl: 'https://h.test' }).url).toBe('https://h.test/a');
     }
     // A long URL no default is put into is the one the document wrote
-    expect(buildHttpRequest(withServer(start + 'x'.repeat(70_000), { v: 'y' }), {}).url).toHaveLength(
-      start.length + 70_002,
+    expect(buildHttpRequest(withServer(host + 'x'.repeat(70_000), { v: 'y' }), {}).url).toHaveLength(host.length + 70_002);
+  });
+
+  it('has the default of each variable, and of those a default names, in any order', () => {
+    const urlWith = (url: string, defaults: Record<string, unknown>) => {
+      const tool = toolAt('/a');
+      const variables = Object.fromEntries(Object.entries(defaults).map(([name, value]) => [name, { default: value }]));
+      tool.metadata.servers = [{ url, variables: variables as never }];
+      return () => buildHttpRequest(tool, {}).url;
+    };
+
+    expect(urlWith('https://{region}.h.test/{path}', { zone: 'a', region: 'eu-{zone}', path: 'v1' })()).toBe(
+      'https://eu-a.h.test/v1/a',
     );
+    expect(urlWith('https://h.test/{a}{a}{b}', { a: '', b: 'x{a}' })()).toBe('https://h.test/x/a');
+    for (const [url, defaults] of [
+      // A default that comes back to its own variable, one that is no text, a name no variable has
+      ['https://h.test/{a}', { a: '{b}', b: '{a}' }],
+      ['https://h.test/{a}', { a: 1 }],
+      ['https://h.test/{toString}', {}],
+      ['https://h.test/{{a}}', { a: 'b', b: 'c' }],
+    ] as const) {
+      expect(refusal(urlWith(url, defaults)).code).toBe('UNRESOLVED_SERVER_VARIABLE');
+    }
+  });
+
+  it('is read as a URL parser reads it', () => {
+    const urlOf = (baseUrl: string) => () => buildHttpRequest(toolAt('/a'), {}, { baseUrl }).url;
+
+    expect(urlOf('https://h\t.test\r\n/v1\n')()).toBe('https://h.test/v1/a');
+    for (const baseUrl of ['https://h.test:99999', 'https://[::1', 'https://h test', 'https://h%00.test']) {
+      expect(refusal(urlOf(baseUrl))).toMatchObject({
+        code: 'INVALID_BASE_URL',
+        message: `Base URL '${baseUrl}' is not a valid URL`,
+        context: { baseUrl },
+      });
+    }
+    expect(refusal(urlOf('https://h.test\\v1')).message).toContain('has a backslash in its host');
+  });
+
+  it('has a user name and a password only where the host gives it', async () => {
+    const url = 'https://us:pw@h.test/v1';
+    const tool = toolAt('/a');
+    tool.metadata.servers = [{ url }];
+
+    expect(refusal(() => buildHttpRequest(tool, {}))).toMatchObject({
+      code: 'INVALID_BASE_URL',
+      message: "Base URL 'https://***@h.test/v1' must not have a user name or a password: pass an explicit baseUrl",
+    });
+    expect(buildHttpRequest(tool, {}, { baseUrl: url }).url).toBe(`${url}/a`);
+
+    const document = {
+      openapi: '3.1.0',
+      info: { title: 't', version: '1' },
+      paths: { '/a': { get: { operationId: 'get', responses: { 200: { description: 'ok' } } } } },
+    };
+    const generator = await OpenAPIToolGenerator.fromJSON(document, { baseUrl: url });
+    const [generated] = await generator.generateTools();
+    expect(buildHttpRequest(generated, {}).url).toBe(`${url}/a`);
+  });
+
+  it('is cut and escaped in an error and in its context', () => {
+    const { message, context } = refusal(() =>
+      buildHttpRequest(toolAt('/a'), {}, { baseUrl: `ftp://h.test/\u202e\u001b${'x'.repeat(5_000)}` }),
+    );
+
+    expect(context).toEqual({ baseUrl: `ftp://h.test/\\u202e\\u001b${'x'.repeat(241)}...` });
+    expect(message).toBe(`Base URL must be http(s) or empty; received '${context!['baseUrl']}'`);
   });
 });

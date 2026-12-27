@@ -8,14 +8,53 @@
  */
 import { describeValue } from 'openapi-spec';
 import { redactUserInfo } from './base-uri';
-import { RequestBuildError } from './errors';
+import { RequestBuildError, printable } from './errors';
 import type { McpOpenAPITool } from './types';
 
 /**
- * The most characters the defaults of its variables can make of a server URL. A default can name other variables, so a
- * document of 10 KB could otherwise make a URL that fills the memory with every request.
+ * The most characters a server URL can have with the defaults of its variables, and the most those defaults can have
+ * together, each counted wherever it stands. A default can name other variables, so a document of 10 KB could otherwise
+ * make a URL that fills the memory with every request.
  */
 const MAX_SERVER_URL_LENGTH = 65_536;
+
+/**
+ * A server URL with the default of its variable for each `{variable}`, and so for those a default names. One without a
+ * text as its default is left in place, and so is one its own default comes back to. `undefined` when the defaults make
+ * it longer than {@link MAX_SERVER_URL_LENGTH}. The URL is read once from its beginning, whatever the variables are.
+ */
+function withDefaults(url: string, variables: Record<string, { default?: unknown } | undefined>): string | undefined {
+  let inserted = 0;
+  let result = '';
+  // The texts that are being read, each the default of a variable the one before it names
+  const reading = [{ name: '', text: url, next: 0 }];
+  const open = new Set<string>();
+  while (reading.length > 0) {
+    const frame = reading[reading.length - 1];
+    const expression = /\{([^{}]*)\}/g;
+    expression.lastIndex = frame.next;
+    const match = expression.exec(frame.text);
+    result += frame.text.slice(frame.next, match?.index);
+    if (match === null) {
+      reading.pop();
+      open.delete(frame.name);
+      continue;
+    }
+    frame.next = expression.lastIndex;
+    const name = match[1];
+    const value = Object.hasOwn(variables, name) ? variables[name]?.default : undefined;
+    if (typeof value !== 'string' || open.has(name)) {
+      result += match[0];
+      continue;
+    }
+    // An empty default counts too: reading it takes its time
+    inserted += value.length + 1;
+    if (inserted > MAX_SERVER_URL_LENGTH) return undefined;
+    reading.push({ name, text: value, next: 0 });
+    open.add(name);
+  }
+  return inserted > 0 && result.length > MAX_SERVER_URL_LENGTH ? undefined : result;
+}
 
 /**
  * The tool's first server URL, with `{variable}` replaced by its default. A variable without a default is left in place,
@@ -31,19 +70,13 @@ function serverUrlOf(tool: McpOpenAPITool): string {
       'INVALID_BASE_URL',
     );
   }
-  let url = server.url;
-  for (const [name, variable] of Object.entries(server.variables ?? {})) {
-    if (typeof variable?.default !== 'string') continue;
-    const parts = url.split(`{${name}}`);
-    if (parts.length === 1) continue;
-    if (url.length + (parts.length - 1) * (variable.default.length - name.length - 2) > MAX_SERVER_URL_LENGTH) {
-      throw new RequestBuildError(
-        `The defaults of its variables make the server URL longer than ${MAX_SERVER_URL_LENGTH} characters; pass an explicit baseUrl`,
-        { baseUrl: shownBase(server.url) },
-        'INVALID_BASE_URL',
-      );
-    }
-    url = parts.join(variable.default);
+  const url = withDefaults(server.url, server.variables ?? {});
+  if (url === undefined) {
+    throw new RequestBuildError(
+      `The defaults of its variables make the server URL longer than ${MAX_SERVER_URL_LENGTH} characters; pass an explicit baseUrl`,
+      { baseUrl: shownBase(server.url) },
+      'INVALID_BASE_URL',
+    );
   }
   return url;
 }
@@ -59,28 +92,32 @@ export function shown(text: string): string {
 /**
  * A base URL as an error shows it: `***` for a user name and a password, and nothing of a query or a fragment, which can
  * hold a key. With an `@` elsewhere (a password with a `/` or a `?` in it, a URL without a scheme), no more than its
- * scheme.
+ * scheme. Cut and escaped, as the context of an error shows it too.
  */
 function shownBase(url: string): string {
   const redacted = redactUserInfo(url);
   if (redacted.replace('***@', '').includes('@')) return `${/^https?:\/\//i.exec(url)?.[0] ?? ''}***`;
-  return redacted.split(/[?#]/, 1)[0];
+  return printable(shown(redacted.split(/[?#]/, 1)[0]));
 }
 
 /**
  * The URL a path is added to, without a slash at its end: `baseUrl`, else the tool's server URL. Empty for a relative
  * request. The host's own URL, a `baseUrl` here or in `LoadOptions` (`ServerInfo.fromBaseUrl`), can have a query, and the
- * path is added to it: the host puts the request behind a proxy (`https://proxy.test/?url=https://api.test`).
+ * path is added to it: the host puts the request behind a proxy (`https://proxy.test/?url=https://api.test`). It can also
+ * have a user name and a password, which a document's cannot: they are no credentials of the host's choice, and what
+ * stands before the `@` reads as the host of the request.
  */
 export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): string {
-  const url = baseUrl ?? serverUrlOf(tool);
-  if (typeof url !== 'string') {
+  const given = baseUrl ?? serverUrlOf(tool);
+  if (typeof given !== 'string') {
     throw new RequestBuildError(
-      `Base URL must be a string; received ${describeValue(url)}`,
-      { baseUrl: url },
+      `Base URL must be a string; received ${describeValue(given)}`,
+      { baseUrl: given },
       'INVALID_BASE_URL',
     );
   }
+  // A URL parser drops tabs and line breaks: without them the request shows the host it goes to
+  const url = given.replace(/[\t\r\n]/g, '');
   const shownUrl = shownBase(url);
   if (url.includes('{')) {
     throw new RequestBuildError(
@@ -107,13 +144,31 @@ export function readBaseUrl(tool: McpOpenAPITool, baseUrl: string | undefined): 
       'INVALID_BASE_URL',
     );
   }
-  // A request needs a host. A URL parser drops tabs and line breaks, and skips every slash before the host.
-  if (/^https?:[\\/]*(\?|$)/i.test(url.replace(/[\t\r\n]/g, ''))) {
+  // A request needs a host. A URL parser skips every slash before it.
+  if (/^https?:[\\/]*(\?|$)/i.test(url)) {
     throw new RequestBuildError(`Base URL '${shownUrl}' has no host`, { baseUrl: shownUrl }, 'INVALID_BASE_URL');
+  }
+  const problem = url === '' ? undefined : authorityProblem(url, ofHost);
+  if (problem !== undefined) {
+    throw new RequestBuildError(`Base URL '${shownUrl}' ${problem}`, { baseUrl: shownUrl }, 'INVALID_BASE_URL');
   }
   let base = url;
   while (base.endsWith('/')) base = base.slice(0, -1);
   return base;
+}
+
+/** Why a request cannot be sent to the host of an http(s) URL, or would go to another host than a reader sees in it */
+function authorityProblem(url: string, ofHost: boolean): string | undefined {
+  const authority = url.slice(url.indexOf('//') + 2).split(/[/?#]/, 1)[0];
+  if (authority.includes('\\')) return "has a backslash in its host, which one reader takes as a '/' and another as a part of it";
+  if (!ofHost && authority.includes('@')) return 'must not have a user name or a password: pass an explicit baseUrl';
+  try {
+    // Parsed for its error only
+    void new URL(url);
+    return undefined;
+  } catch {
+    return 'is not a valid URL';
+  }
 }
 
 /** Where the spaces and control characters begin that `text` ends with */

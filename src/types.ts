@@ -1673,10 +1673,10 @@ export interface ServerInfo {
   variables?: Record<string, ServerVariableObject>;
 
   /**
-   * `true` when `url` is a `LoadOptions.baseUrl` with a query:
-   * `buildHttpRequest` adds the path to it, as to its own `baseUrl` option,
-   * and refuses a query in every other server URL. Only the generator sets
-   * it; a field of this name in a document is not read.
+   * `true` when `url` is a `LoadOptions.baseUrl` with a query, or with a user
+   * name and a password: `buildHttpRequest` adds the path to it, as to its own
+   * `baseUrl` option, and refuses both in every other server URL. Only the
+   * generator sets it; a field of this name in a document is not read.
    */
   fromBaseUrl?: boolean;
 }
