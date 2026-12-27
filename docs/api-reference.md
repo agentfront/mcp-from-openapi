@@ -80,7 +80,7 @@ import { SecurityResolver } from "mcp-from-openapi";
 
 ```typescript
 async resolve(mappers: ParameterMapper[], context: SecurityContext): Promise<ResolvedSecurity>
-async checkMissingSecurity(mappers: ParameterMapper[], context: SecurityContext): Promise<string[]>
+async checkMissingSecurity(mappers: ParameterMapper[], context: SecurityContext, metadata?: Pick<ToolMetadata, 'security' | 'securityAlternatives'>): Promise<string[]>
 async signRequest(mappers: ParameterMapper[], signatureData: SignatureData, context: SecurityContext, resolved?: ResolvedSecurity): Promise<Record<string, string>>
 ```
 
@@ -851,7 +851,7 @@ interface ServerInfo {
   name?: string; // OpenAPI 3.2 Server Object `name`, when the document gives a string; kept when `baseUrl` replaces the URL
   description?: string;
   variables?: Record<string, ServerVariableObject>;
-  fromBaseUrl?: boolean; // `true` when `url` is a `LoadOptions.baseUrl` with a query, which `buildHttpRequest` then allows; only the generator sets it
+  fromBaseUrl?: boolean; // `true` when `url` is a `LoadOptions.baseUrl` with a query, or with a user name and a password, which `buildHttpRequest` then allows; only the generator sets it
 }
 ```
 
