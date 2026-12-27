@@ -123,6 +123,7 @@ import {
   pathFragmentDiagnostics,
   requestBodyTypeDiagnostics,
   serverUrlDiagnostics,
+  type ServerMarks,
   skippedOperationDiagnostics,
   validationInfos,
   versionError,
@@ -2397,6 +2398,7 @@ export class OpenAPIToolGenerator {
     const usedNames = new Set<string>();
     const run = runBudget(options, this.options.secureDefaults);
     this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
     const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
@@ -2538,7 +2540,8 @@ export class OpenAPIToolGenerator {
   /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
   private checkServers(owner: unknown, pointer: string): void {
     if (this.options.baseUrl) return;
-    for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
+    const servers = ownProperty(owner, 'servers');
+    for (const diagnostic of serverUrlDiagnostics(servers, appendPointer(pointer, 'servers'), this.serverMarks)) {
       this.addDiagnostic(diagnostic);
     }
   }
@@ -2582,6 +2585,7 @@ export class OpenAPIToolGenerator {
     }
     const run = runBudget(options, this.options.secureDefaults);
     this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     const tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
     run.keep(tool);
     return tool;
@@ -2820,6 +2824,9 @@ export class OpenAPIToolGenerator {
 
   /** The copies `withTextNames` made in this run, by parameter: thousands of operations can name one */
   private textNamed = new WeakMap<object, object>();
+
+  /** What the URL of each Server Object has, for one run (`serverUrlDiagnostics`) */
+  private serverMarks: ServerMarks = new WeakMap();
 
   /**
    * A parameter list with each number or boolean `name` read as its text,

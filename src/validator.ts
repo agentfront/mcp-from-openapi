@@ -193,6 +193,8 @@ interface ValidationContext {
   warnings: FindingList;
   /** Each `operationId` seen so far, by its bounded key. */
   operationIds: Set<string>;
+  /** What the URL of each Server Object read so far has. */
+  serverMarks: ServerMarks;
 }
 
 /** `Swagger 2.0`, `OpenAPI 3.1`: the name of a family, for a message. */
@@ -391,20 +393,25 @@ function serverUrlMark(url: string, variables: unknown): string | undefined {
   return undefined;
 }
 
+/** What `serverUrlMark` gave for each Server Object of one run: thousands of lists and operations can name one */
+export type ServerMarks = WeakMap<object, string | undefined>;
+
 /**
  * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
  * have a query or a fragment, with the defaults of their variables put in:
  * the path of an operation is added to the end, where it would be a part of
  * them, so `buildHttpRequest` refuses such a URL (`readBaseUrl`). A message
  * does not show the URL, which can hold a password or a key. `pointer`
- * locates the list. Shared with the generator.
+ * locates the list. `known` keeps what each server gave, for the time the
+ * document does not change. Shared with the generator.
  */
-export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDiagnostic[] {
+export function serverUrlDiagnostics(servers: unknown, pointer: string, known: ServerMarks): SpecDiagnostic[] {
   if (!Array.isArray(servers)) return [];
-  return servers.flatMap((server: unknown, index) => {
+  return servers.flatMap((server, index) => {
     const written = ownProperty(server, 'url');
     if (typeof written !== 'string') return [];
-    const mark = serverUrlMark(written, ownProperty(server, 'variables'));
+    if (!known.has(server)) known.set(server, serverUrlMark(written, ownProperty(server, 'variables')));
+    const mark = known.get(server);
     if (mark === undefined) return [];
     const part = mark === '?' ? 'query' : 'fragment';
     return {
@@ -564,6 +571,7 @@ export class Validator {
       errors: new FindingList('errors'),
       warnings: new FindingList('warnings'),
       operationIds: new Set(),
+      serverMarks: new WeakMap(),
     };
   }
 
@@ -749,7 +757,7 @@ export class Validator {
     const servers = ownProperty(owner, 'servers');
     const listPointer = appendPointer(pointer, 'servers');
     this.validateEntries(servers, listPointer, context, SERVER_FIELD_TYPES, describeServer);
-    if (context.usesServers) context.warnings.pushAll(serverUrlDiagnostics(servers, listPointer));
+    if (context.usesServers) context.warnings.pushAll(serverUrlDiagnostics(servers, listPointer, context.serverMarks));
   }
 
   /**
