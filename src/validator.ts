@@ -560,8 +560,7 @@ export class Validator {
   }
 
   /** What `validateFor` reads and fills for `doc` */
-  private contextOf(doc: OpenAPIDocument, usesServers: boolean): ValidationContext {
-    const version = detectSpecVersion(doc);
+  private contextOf(doc: OpenAPIDocument, usesServers: boolean, version = detectSpecVersion(doc)): ValidationContext {
     const swagger = version.family === '2.0';
     return {
       version,
@@ -578,20 +577,23 @@ export class Validator {
     };
   }
 
-  /** `validate`, for requests that go to the document's servers or not */
-  private async validateFor(document: object, usesServers: boolean): Promise<ValidationResult> {
+  /**
+   * `validate`, for requests that go to the document's servers or not. `version` is the one the document is generated
+   * by, when it was read before a `$ref` in the place of the version was replaced by what it names
+   */
+  private async validateFor(document: object, usesServers: boolean, version?: SpecVersionInfo): Promise<ValidationResult> {
     const doc = asDocument(document);
-    const context = this.contextOf(doc, usesServers);
-    const { version, swagger, errors, warnings } = context;
+    const context = this.contextOf(doc, usesServers, version);
+    const { swagger, errors, warnings } = context;
 
     // Check OpenAPI version
-    const versionProblem = versionError(version);
+    const versionProblem = versionError(context.version) ?? versionError(detectSpecVersion(doc));
     if (versionProblem !== undefined) errors.push(versionProblem);
-    warnings.pushAll(version.diagnostics);
+    warnings.pushAll(context.version.diagnostics);
 
     // `$self` (3.2 and later): a URI reference without a fragment. In an
     // older document it is not read, which the generator reports too
-    const self = readSelfField(doc, version);
+    const self = readSelfField(doc, context.version);
     if (self.kind === 'invalid') errors.push(toError(self.diagnostic));
     else if (self.kind === 'not-read' && self.diagnostic !== undefined) warnings.push(toFinding(self.diagnostic));
 

@@ -1719,9 +1719,12 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
-  /** Validates `document`. With `LoadOptions.baseUrl` no request goes to its servers, so their URLs give no warning */
+  /**
+   * Validates `document` as the version generation reads it by. With `LoadOptions.baseUrl` no request goes to its
+   * servers, so their URLs give no warning
+   */
   private validated(document: OpenAPIDocument): Promise<ValidationResult> {
-    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl);
+    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl, this.specVersion);
   }
 
   /**

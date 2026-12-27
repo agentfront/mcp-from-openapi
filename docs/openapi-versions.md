@@ -91,7 +91,7 @@ An `in: querystring` parameter is different: it is read in every version, like t
 
 ### YAML and quoting
 
-YAML reads an unquoted `openapi: 3.1` as the number `3.1`, which is `malformed`: a version has three parts, so write `openapi: 3.1.0`. An unquoted `swagger: 2.0` is the number `2`, and is recognised as Swagger 2.0.
+YAML reads an unquoted `openapi: 3.1` as the number `3.1`, which is `malformed`: a version has three parts, so write `openapi: 3.1.0`. An unquoted `swagger: 2.0` is the number `2`, and is recognised as Swagger 2.0. The version is read before any reference is, so a `$ref` in its place is `malformed` too, whatever it names.
 
 A list, a map or a date as a key is its text, as it stands in the document: a template that is not filled in, `version: {{ version }}`, is read as `{ "{ version }": null }`, and no field of an API description has such a key.
 
