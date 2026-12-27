@@ -33,7 +33,7 @@ const NODES_PER_CHARACTER = 6;
 /**
  * What the tools of a short document may hold by default, about 0.5 GB of memory at the most: one can refer to itself,
  * and each of 60 tools then fill `maxSchemaNodes` twice. The real ones we know with less than 500,000 characters hold
- * 220,000.
+ * at most 530,000.
  */
 export const SHORT_DOCUMENT_NODES = 3_000_000;
 

@@ -674,7 +674,7 @@ describe('story: the score needs little more memory than the tools it reads', ()
     const script = `
       const { OpenAPIToolGenerator } = require(${JSON.stringify(join(__dirname, '..', 'dist'))});
       OpenAPIToolGenerator.fromJSON(${JSON.stringify(document)})
-        .then((generator) => generator.score(${JSON.stringify(options)}))
+        .then((generator) => generator.score({ ...${JSON.stringify(options)}, maxTotalSchemaNodes: Infinity }))
         .then(({ toolCount, tokens }) => console.log(toolCount, tokens > 1e8));`;
     const { stdout } = spawnSync(process.execPath, ['--max-old-space-size=150', '-e', script], { encoding: 'utf8' });
     expect(stdout).toBe('25 true\n');
