@@ -686,7 +686,7 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
     const document = await documentToIndex(doc, name, generator);
     const layout = operationLayout(document);
     const { originOf, problemOf } = writtenPaths(generator);
-    const isSame = valueComparer();
+    const isSame = operationComparer();
     for (const [pathStr, pathItem] of Object.entries(document.paths ?? {})) {
       const { operations } = listOperations(pathItem, { layout });
       const problem = problemOf(pathStr);
@@ -711,6 +711,22 @@ async function prepareSources(doc: ArazzoDocument, options: FromArazzoOptions): 
     }
   }
   return { generators, created, operationIndex, unresolvedPaths, sourceTypes };
+}
+
+/** Whether an operation is another one, but for the texts a `$ref` to that can have beside it */
+function operationComparer(): (one: object | undefined, other: object) => boolean {
+  const isSame = valueComparer();
+  // One operation is compared for every path that has it
+  const known = new WeakMap<object, object>();
+  const withoutTexts = (operation: object = {}): object => {
+    let rest = known.get(operation);
+    if (rest === undefined) {
+      const { title: _title, summary: _summary, description: _description, ...others } = operation as Record<string, unknown>;
+      known.set(operation, (rest = others));
+    }
+    return rest;
+  };
+  return (one, other) => isSame(withoutTexts(one), withoutTexts(other));
 }
 
 /**

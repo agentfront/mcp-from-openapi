@@ -513,6 +513,25 @@ describe('ParameterResolver: parameters defined with content', () => {
     });
   });
 
+  it('reads a style, explode or allowReserved that is a map or a list as absent', () => {
+    const large = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`k${index}`, index]));
+    for (const value of [large, [large], []]) {
+      const { inputSchema, mapper } = resolve({
+        parameters: [
+          { name: 'a', in: 'query', schema: { type: 'string' }, style: value, explode: value, allowReserved: value },
+        ],
+      });
+      expect((inputSchema.properties as any).a).toEqual({ type: 'string', 'x-parameter-location': 'query' });
+      expect(mapper[0]).toEqual({ inputKey: 'a', type: 'query', key: 'a', required: false });
+    }
+    // Others are passed on as they are
+    const { inputSchema, mapper } = resolve({
+      parameters: [{ name: 'a', in: 'query', schema: { type: 'string' }, style: 5, explode: 'false', allowReserved: 1 }],
+    });
+    expect((inputSchema.properties as any).a).toMatchObject({ 'x-parameter-style': 5, 'x-parameter-explode': 'false' });
+    expect(mapper[0]).toMatchObject({ style: 5, explode: 'false', allowReserved: 1 });
+  });
+
   it('reads a parameter whose content is unusable as before: a string, styled', () => {
     for (const content of [{}, 'application/json', ['application/json']]) {
       const { inputSchema, mapper } = resolve({ parameters: [{ name: 'a', in: 'query', style: 'form', content }] });

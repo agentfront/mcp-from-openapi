@@ -87,7 +87,7 @@
   },
   "dependencies": {
     "@apidevtools/json-schema-ref-parser": "16.1.4",
-    "openapi-spec": "^1.0.0",
+    "openapi-spec": "^1.0.1",
     "yaml": "^2.9.0"
   },
   "peerDependencies": {

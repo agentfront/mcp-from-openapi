@@ -2,7 +2,7 @@
  * Tests for SchemaBuilder class
  */
 
-import { SchemaBuilder } from '../schema-builder';
+import { SchemaBuilder, TRUNCATION_NOTE } from '../schema-builder';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -634,6 +634,28 @@ describe('SchemaBuilder', () => {
       expect(result.additionalProperties).toBe(false);
       expect(result.properties.id).toEqual({ type: 'string', description: 'kept' });
     });
+  });
+});
+
+describe('SchemaBuilder.truncateDepth of many schemas that share a value', () => {
+  it.each(['properties', 'dependencies'])('lists the names in `%s` once, not for each schema it cuts', (keyword) => {
+    let listed = 0;
+    const shared = new Proxy({ a: { type: 'string' }, b: { type: 'integer' } } as object, {
+      ownKeys: (target) => {
+        listed++;
+        return Reflect.ownKeys(target);
+      },
+    });
+    const names = Array.from({ length: 50 }, (_, index) => `p${index}`);
+    const schema = {
+      type: 'object',
+      properties: Object.fromEntries(names.map((name) => [name, { type: 'object', [keyword]: shared }])),
+    };
+
+    const cut = SchemaBuilder.truncateDepth(schema as JsonSchema, 1);
+    expect(Object.keys(cut.properties ?? {})).toEqual(names);
+    expect(cut.properties?.['p49']).toEqual({ type: 'object', description: TRUNCATION_NOTE });
+    expect(listed).toBe(1);
   });
 });
 

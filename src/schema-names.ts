@@ -13,6 +13,8 @@
  * @module
  */
 import { isSpecObject, setOwnProperty } from 'openapi-spec';
+import { normalizeEscapes } from './base-uri';
+import { once } from './once';
 import type { JsonSchema } from './types';
 import { SCHEMA_LIST_KEYWORDS, SCHEMA_MAP_KEYWORDS, SCHEMA_SINGLE_KEYWORDS } from './types';
 
@@ -98,9 +100,29 @@ export function heldBy(holder: Holder): Holder[] {
   return held;
 }
 
-function resolveUri(id: string, base: string): string {
+/** A longer name or reference is not read: relative ones add up, each under the `$id` above it */
+export const LONGEST_READ = 1000;
+
+/** The same for one with a letter outside ASCII: a host of 1,000 of them takes milliseconds to read. No host has more than 253. */
+const LONGEST_INTERNATIONAL = 255;
+
+/**
+ * The URI an `$id` or a `#name` gives a schema, or a `$ref` names, below the
+ * URI `base` (`''` for none); `undefined` when it is too long. `#%73ize` is
+ * `#size`, as in Ajv.
+ */
+function resolveName(name: string, base: string): string | undefined {
+  if (name.length > (/[^\0-\x7f]/.test(name.slice(0, LONGEST_READ)) ? LONGEST_INTERNATIONAL : LONGEST_READ)) return undefined;
   const against = base === '' ? undefined : base;
-  return (URL.canParse(id, against) ? new URL(id, against).href : id).replace(/#$/, '');
+  // Not every URI is a base for relative ones: `urn:pet`
+  const uri = (URL.canParse(name, against) ? new URL(name, against).href : name).replace(/#$/, '');
+  return uri.length > LONGEST_READ ? undefined : normalizeEscapes(uri);
+}
+
+/** `resolveName` that reads each name once: a few that are slow to read can be in many places */
+export function nameReader(): (name: string, base: string) => string | undefined {
+  const under = once((base: string) => once((name: string) => resolveName(name, base)));
+  return (name, base) => under(base)(name);
 }
 
 /** Whether a validator that reads `schema` has to follow a reference */
@@ -157,7 +179,8 @@ function holdsSome(root: JsonSchema, test: (holder: Holder) => boolean): boolean
  * names stay, and only a second use is changed (`keepOneOfEach`).
  *
  * An `$id` in an `x-` extension is data, which the tool keeps as written,
- * unless a client would refuse the tool over it (`dropRefusedValues`).
+ * unless a client would refuse the tool over it (`dropRefusedValues`). One
+ * that is too long to read names nothing, and always goes.
  */
 export function dropSchemaNames(root: JsonSchema): void {
   // The outermost come first, and those are cut the least
@@ -172,10 +195,11 @@ export function dropSchemaNames(root: JsonSchema): void {
   }
   if (!named) return;
 
+  const uriOf = nameReader();
   const schemas = holders.filter(({ value }) => !value);
   for (const { schema } of schemas) takeOut(schema, referred ? DIALECT : NAME_KEYWORDS);
-  if (referred) keepOneOfEach(schemas);
-  dropRefusedValues(holders);
+  if (referred) keepOneOfEach(schemas, uriOf);
+  dropRefusedValues(holders, uriOf);
   leaveOutTaken(holders);
 }
 
@@ -213,19 +237,21 @@ function leaveOutTaken(holders: readonly Holder[]): void {
  * it came, and checks a value it reaches through the copy against the root
  * instead.
  */
-function keepOneOfEach(schemas: readonly Holder[]): void {
+function keepOneOfEach(schemas: readonly Holder[], uriOf: ReturnType<typeof nameReader>): void {
   const resources = new Map<Holder | undefined, Resource>();
   const uses = new Map<string, number>();
   for (const holder of schemas) {
     const { schema, within } = holder;
     let resource = resources.get(within) ?? { uri: '', anchors: new Set(), repeated: new Set() };
     const id = schema['$id'];
-    if (typeof id === 'string') {
-      const uri = resolveUri(id, resource.uri);
+    const uri = typeof id === 'string' ? uriOf(id, resource.uri) : undefined;
+    if (uri === undefined) takeOut(schema, ['$id']);
+    else {
       resource = { uri, anchors: new Set(), repeated: new Set() };
       const use = (uses.get(uri) ?? 0) + 1;
       uses.set(uri, use);
-      if (use > 1) schema['$id'] = `${id.replace(/#$/, '')}${id.includes('?') ? '&' : '?'}copy=${use}`;
+      const name = id as string;
+      if (use > 1) schema['$id'] = `${name.replace(/#$/, '')}${name.includes('?') ? '&' : '?'}copy=${use}`;
     }
     resources.set(holder, resource);
     for (const keyword of ANCHOR_KEYWORDS) {
@@ -252,7 +278,7 @@ function keepOneOfEach(schemas: readonly Holder[]): void {
  * if one of them is there twice (or in a schema as well), or is no name at
  * all. All of them, so that every copy of a component looks the same.
  */
-function dropRefusedValues(holders: readonly Holder[]): void {
+function dropRefusedValues(holders: readonly Holder[], uriOf: ReturnType<typeof nameReader>): void {
   const uris = new Map<Holder | undefined, string>();
   const names = new Set<string>();
   let refused = false;
@@ -261,7 +287,12 @@ function dropRefusedValues(holders: readonly Holder[]): void {
     let uri = uris.get(within) ?? '';
     const given: string[] = [];
     const id = schema['$id'];
-    if (typeof id === 'string') given.push((uri = resolveUri(id, uri)));
+    if (typeof id === 'string') {
+      const own = uriOf(id, uri);
+      refused ||= own === undefined;
+      uri = own ?? uri;
+      given.push(uri);
+    }
     uris.set(holder, uri);
     for (const keyword of ANCHOR_KEYWORDS) {
       const anchor = schema[keyword];

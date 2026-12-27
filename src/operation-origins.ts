@@ -55,7 +55,7 @@ export function operationOrigins(
         // What a chain that comes back here finds
         answers.set(toGo, undefined);
         passed.push([answers, toGo]);
-        const tokens = follow(at.$ref);
+        const tokens = follow(at.$ref, root);
         // It names another document
         if (tokens === undefined) break;
         at = root;

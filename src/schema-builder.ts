@@ -180,7 +180,16 @@ export function truncationBudget(limit: number | undefined): CopyBudget {
 
 /** `SchemaBuilder.truncateDepth` within `budget`. Internal */
 export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: CopyBudget): JsonSchema {
-  return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, new WeakSet());
+  const known: TruncationNotes = { loosened: new WeakSet(), held: new WeakMap() };
+  return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, known);
+}
+
+/** What one truncation remembers */
+interface TruncationNotes {
+  /** The copies that accept more than their node: a cut removed a constraint, or they hold such a copy (`keepAccepting`) */
+  loosened: WeakSet<object>;
+  /** What the values a cut can remove hold */
+  held: WeakMap<object, { nothing: boolean; listsOnly: boolean }>;
 }
 
 /**
@@ -572,15 +581,13 @@ export class SchemaBuilder {
   // shared subschemas come out as independent copies. Because the walk is
   // depth-bounded it terminates even on circular schema graphs (which
   // `clone()`'s JSON round-trip would reject), and its work is bounded by the
-  // size of the tree it returns — which `budget.maxNodes` caps. `loosened`
-  // holds the copies that accept more than their node: a cut that removed a
-  // constraint, and a copy holding one (`keepAccepting`).
+  // size of the tree it returns — which `budget.maxNodes` caps.
   private static truncateDepthRecursive(
     node: JsonSchema,
     depth: number,
     maxDepth: number,
     budget: CopyBudget,
-    loosened: WeakSet<object>,
+    known: TruncationNotes,
   ): JsonSchema {
     if (!node || typeof node !== 'object') {
       // A boolean schema (`properties: { a: true }`) is one value
@@ -605,12 +612,18 @@ export class SchemaBuilder {
       let stripped = false;
       for (const key of Object.keys(copyRecord)) {
         const value = copyRecord[key];
+        if (!kinds.has(key) || !isObject(value)) continue;
+        // Listed once, however many schemas hold it
+        let held = known.held.get(value);
+        if (!held) {
+          const members = Object.values(value);
+          known.held.set(value, (held = { nothing: members.length === 0, listsOnly: members.every(Array.isArray) }));
+        }
         // `dependencies` holds schemas, lists of property names, or both: only schemas are cut
-        const namesOnly = key === 'dependencies' && isObject(value) && Object.values(value).every(Array.isArray);
-        if (!kinds.has(key) || !isObject(value) || namesOnly) continue;
+        if (key === 'dependencies' && held.listsOnly) continue;
         delete copyRecord[key];
         stripped = true;
-        opened ||= !DEFINITION_KEYWORDS.has(key) && (kinds.get(key) === 'schema' || Object.keys(value).length > 0);
+        opened ||= !DEFINITION_KEYWORDS.has(key) && (kinds.get(key) === 'schema' || !held.nothing);
       }
       if (stripped) {
         // `required` refers to stripped properties, and a closing keyword would refuse what they allowed
@@ -645,15 +658,15 @@ export class SchemaBuilder {
         chargeBudget(budget);
         const mapped: Record<string, JsonSchema> = {};
         for (const [name, sub] of Object.entries(value as Record<string, JsonSchema>)) {
-          setOwnProperty(mapped, name, this.truncateDepthRecursive(sub, childDepth, maxDepth, budget, loosened));
+          setOwnProperty(mapped, name, this.truncateDepthRecursive(sub, childDepth, maxDepth, budget, known));
         }
         copyRecord[key] = mapped;
       } else if (kind === 'schema' && !Array.isArray(value)) {
-        copyRecord[key] = this.truncateDepthRecursive(value as JsonSchema, childDepth, maxDepth, budget, loosened);
+        copyRecord[key] = this.truncateDepthRecursive(value as JsonSchema, childDepth, maxDepth, budget, known);
       } else if (kind === 'schema' || (kind === 'list' && Array.isArray(value))) {
         // A list of schemas — or `items` as a tuple array (pre-2020-12 style)
         copyRecord[key] = mapSlots(value as JsonSchema[], budget, (member) =>
-          this.truncateDepthRecursive(member, childDepth, maxDepth, budget, loosened),
+          this.truncateDepthRecursive(member, childDepth, maxDepth, budget, known),
         );
       } else {
         // Any other object value (`default`, `examples`, `enum`, `x-*`, ...)
@@ -666,8 +679,8 @@ export class SchemaBuilder {
         });
       }
     }
-    const isLoosened = (value: unknown): boolean => loosened.has(value as object);
-    if (opened || requiredRemoved || keepAccepting(copyRecord, isLoosened)) loosened.add(copy);
+    const isLoosened = (value: unknown): boolean => known.loosened.has(value as object);
+    if (opened || requiredRemoved || keepAccepting(copyRecord, isLoosened)) known.loosened.add(copy);
     return copy;
   }
 

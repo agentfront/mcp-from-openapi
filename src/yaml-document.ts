@@ -16,6 +16,7 @@ import {
   type Alias,
   type CollectionTag,
   type Document,
+  type ErrorCode,
   type Node,
   type Pair,
   type Range,
@@ -62,6 +63,7 @@ function* tokensOf(text: string, lineCounter: LineCounter): Generator<CST.Token>
     if (comments > MAX_COMMENTS) throw new Error('The YAML document has too many comment lines behind nested values');
     inRow = 0;
   };
+  let failed = false;
   lineCounter.addNewLine(0);
   for (const lexeme of new Lexer().lex(text)) {
     const type = CST.tokenType(lexeme);
@@ -70,6 +72,11 @@ function* tokensOf(text: string, lineCounter: LineCounter): Generator<CST.Token>
     for (const token of parser.next(lexeme)) {
       if (token.type === 'directive' && LONG_TAG_PREFIX.test(token.source)) {
         throw new Error('The YAML document has a %TAG prefix of more than 256 characters');
+      }
+      if (token.type === 'error') {
+        // The first is the one that is reported
+        if (failed) continue;
+        failed = true;
       }
       yield token;
     }
@@ -82,14 +89,36 @@ function* tokensOf(text: string, lineCounter: LineCounter): Generator<CST.Token>
   yield* parser.end();
 }
 
-/** `parseDocument` of `yaml`, over `tokensOf` */
-function composeDocument(text: string, lineCounter: LineCounter): Document.Parsed {
+/** What a `Composer` calls for each mistake and each warning: its own, which its types do not show */
+interface Reports {
+  onError(source: unknown, code: string, message: string, isWarning?: boolean): void;
+}
+
+/** Which plain texts are numbers, dates and so on: what the version of a document says, unless this does */
+interface YamlSchema {
+  schema?: 'core';
+  resolveKnownTags?: true;
+}
+
+/** `parseDocument` of `yaml`, over `tokensOf`: of the mistakes it finds only the first is kept, and no warning */
+function composeDocument(text: string, lineCounter: LineCounter, schema: YamlSchema): Document.Parsed {
   const composer = new Composer({
+    ...schema,
     lineCounter,
     prettyErrors: false,
     uniqueKeys: false,
+    // YAML 1.2 has none, but other readers of API descriptions know them, whatever version a document says it is
+    merge: true,
     customTags: (tags) => [orderedMap, ...tags],
   });
+  const reports = composer as unknown as Reports;
+  const { onError } = reports;
+  let failed = false;
+  reports.onError = (source, code, message, isWarning) => {
+    if (isWarning || failed) return;
+    failed = true;
+    onError(source, code, message);
+  };
   const documents = composer.compose(tokensOf(text, lineCounter), true, text.length);
   // A text without a document has an empty one
   const document = documents.next().value as Document.Parsed;
@@ -124,19 +153,27 @@ function repeatedKeyAt(map: YAMLMap): number {
 
 type Anchored = Exclude<Node, Alias>;
 
-/** What a document holds that takes more work than its characters tell */
+/** A mistake that `yaml` is not asked to look for, or finds without saying where */
+interface Mistake {
+  /** Where its text starts */
+  at: number;
+  code: ErrorCode;
+  message: string;
+}
+
+/** What a document holds that takes more work than its characters tell, and the first mistake in it */
 interface Findings {
-  /** Where the first key stands that its map has before */
-  repeatedAt: number;
+  mistake?: Mistake;
   aliases: number;
   /** The characters the aliases repeat */
   characters: number;
-  /** The values the merge keys (`<<: *a`, which `%YAML 1.1` gives a document) repeat */
+  /** The values the merge keys (`<<: *a`) repeat */
   values: number;
 }
 
-/** `yaml` makes a symbol of a merge key, the only one a parsed document has */
-const isMergeKey = (key: unknown): boolean => isScalar(key) && (key.value === '<<' || typeof key.value === 'symbol');
+/** `yaml` makes a symbol of a merge key. One tagged as a text is a merge key too. */
+const isMergeKey = (key: unknown): boolean =>
+  isScalar(key) && (typeof key.value === 'symbol' || (key.value === '<<' && key.type === Scalar.PLAIN));
 
 /** Whether a key is no text, number or other plain value, but a list, a map, or a value such as a date */
 const isNoPlainKey = (key: unknown): boolean =>
@@ -157,10 +194,10 @@ function textKey({ range }: Node, text: string): Scalar {
  * - A list, a map or a date as a key becomes its text. OpenAPI has no such key, but a template that is not filled in
  *   yet, `version: {{ version }}`, has one.
  * - An anchor that no alias names is left out.
+ * - The symbol that `yaml` makes of a merge key becomes its text, which is what an alias of it stands for.
  */
-function readDocument({ schema, contents }: Document.Parsed, text: string): Findings {
-  const found: Findings = { repeatedAt: Infinity, aliases: 0, characters: 0, values: 0 };
-  const merges = schema.tags.some(({ tag }) => tag === 'tag:yaml.org,2002:merge');
+function readDocument({ contents }: Document.Parsed, text: string): Findings {
+  const found: Findings = { aliases: 0, characters: 0, values: 0 };
   /** The last node of each name so far: the one an alias means */
   const anchors = new Map<string, Anchored>();
   const unnamed = new Set<Anchored>();
@@ -169,11 +206,15 @@ function readDocument({ schema, contents }: Document.Parsed, text: string): Find
   const characters = new Map<unknown, number>();
   const values = new Map<unknown, number>();
   const resolve = (node: unknown): unknown => (isAlias(node) ? targets.get(node) : node);
+  const report = (at: number, code: ErrorCode, message: string): void => {
+    if (at < (found.mistake?.at ?? Infinity)) found.mistake = { at, code, message };
+  };
 
   /** Returns the values the conversion of `node` makes */
   const read = (node: unknown): number => {
     if (isPair(node)) return readPair(node);
     if (!isNode(node)) return 1;
+    if (isScalar(node) && typeof node.value === 'symbol') node.value = node.source;
     if (isAlias(node)) {
       const target = anchors.get(node.source);
       if (target !== undefined) unnamed.delete(target);
@@ -188,7 +229,7 @@ function readDocument({ schema, contents }: Document.Parsed, text: string): Find
     }
     const repeated = found.characters;
     let size = 1;
-    if (isMap(node)) found.repeatedAt = Math.min(found.repeatedAt, repeatedKeyAt(node));
+    if (isMap(node)) report(repeatedKeyAt(node), 'DUPLICATE_KEY', 'Map keys must be unique');
     if (isCollection(node)) {
       for (const item of node.items) size += read(item);
       values.set(node, size);
@@ -201,14 +242,22 @@ function readDocument({ schema, contents }: Document.Parsed, text: string): Find
   };
 
   const readPair = (pair: Pair): number => {
+    const merges = isMergeKey(pair.key);
     let size = read(pair.key);
     if (isNoPlainKey(resolve(pair.key))) pair.key = textKey(pair.key as Node, text);
     size += read(pair.value);
-    if (!merges || !isMergeKey(pair.key) || found.values > MAX_REPEATED_VALUES) return size;
+    if (!merges || found.values > MAX_REPEATED_VALUES) return size;
     // It stands for all that the maps it names hold, the merge keys in those included
     const source = resolve(pair.value);
-    for (const map of isSeq(source) ? source.items.map(resolve) : [source]) {
-      const again = values.get(map) ?? (isCollection(map) ? Infinity : 0);
+    const [at] = (pair.key as Scalar.Parsed).range;
+    for (const item of isSeq(source) ? source.items : [pair.value]) {
+      const map = resolve(item);
+      if (map === undefined) {
+        const { source: name } = item as Alias;
+        report(at, 'BAD_ALIAS', `Unresolved alias (the anchor must be set before the alias): ${name}`);
+      } else if (!isMap(map)) report(at, 'TAG_RESOLVE_FAILED', 'Merge sources must be maps or map aliases');
+      // One that is not read to its end is merged into itself
+      const again = values.get(map) ?? Infinity;
       size += again;
       found.values += again;
     }
@@ -220,19 +269,33 @@ function readDocument({ schema, contents }: Document.Parsed, text: string): Find
   return found;
 }
 
+/** Whether a YAML text has the signs of a merge key (`<<: *name`), which a comment or another text can have too */
+export function mayHaveMergeKey(text: string): boolean {
+  return /<<\s*[:#]/.test(text);
+}
+
+/** Whether a YAML text has a merge key, and not only its signs. This can take a good part of the time to read it. */
+export function hasMergeKey(text: string): boolean {
+  if (!mayHaveMergeKey(text)) return false;
+  for (const lexeme of new Lexer().lex(text)) if (lexeme === '<<') return true;
+  return false;
+}
+
 /**
  * `yaml.parse`, refusing what makes a small document cost much: many aliases, aliases or merge keys that repeat much,
  * an alias graph that expands without bound, and what `assertReadableText` and `tokensOf` refuse. A repeated key is
  * found here, in one pass over the document, and only the error that is thrown is given its line and column.
+ *
+ * What its merge keys repeat is added to `merged`, for a caller that reads several documents: the limit here is for one.
  */
-export function parseYamlText(text: string): unknown {
+export function parseYamlText(text: string, merged = { values: 0 }, schema: YamlSchema = {}): unknown {
   assertReadableText(text);
   const lineCounter = new LineCounter();
-  const document = composeDocument(text, lineCounter);
-  const { repeatedAt, aliases, characters, values } = readDocument(document, text);
+  const document = composeDocument(text, lineCounter, schema);
+  const { mistake, aliases, characters, values } = readDocument(document, text);
   let [error] = document.errors;
-  if (repeatedAt < Infinity && !(error?.pos[0] < repeatedAt)) {
-    error = new YAMLParseError([repeatedAt, repeatedAt + 1], 'DUPLICATE_KEY', 'Map keys must be unique');
+  if (mistake !== undefined && !(error?.pos[0] < mistake.at)) {
+    error = new YAMLParseError([mistake.at, mistake.at + 1], mistake.code, mistake.message);
   }
   if (error) {
     const [start, end] = error.pos;
@@ -245,6 +308,7 @@ export function parseYamlText(text: string): unknown {
   if (values > MAX_REPEATED_VALUES) {
     throw new Error(`The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`);
   }
+  merged.values += values;
   if (characters > MAX_REPEATED_CHARACTERS) {
     throw new Error(`The aliases of the YAML document expand to more than ${MAX_REPEATED_CHARACTERS} characters`);
   }
