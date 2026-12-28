@@ -160,6 +160,26 @@ describe('a cookie value with a comma', () => {
   });
 });
 
+describe('a cookie value with a comma, for a tool whose credential is a whole Cookie header', () => {
+  const credential: Partial<ParameterMapper> = {
+    inputKey: 'c',
+    type: 'header',
+    key: 'Cookie',
+    security: { scheme: 'c', type: 'apiKey' },
+  };
+  const headersOf = (input: object) => buildHttpRequest(toolWith([{ type: 'cookie' }, credential]), { ...input }).headers;
+
+  it('is percent-encoded behind the names of that header', () => {
+    expect(headersOf({ v: 'a,sid=b', c: 'sid=1' })).toEqual({ Cookie: 'sid=1; v=a%2Csid%3Db' });
+    expect(headersOf({ v: 'a,lang=b', c: 'sid=1' })).toEqual({ Cookie: 'sid=1; v=a,lang=b' });
+  });
+
+  it('is percent-encoded behind any name when the header is not in the input', () => {
+    expect(headersOf({ v: 'a,lang=b' })).toEqual({ Cookie: 'v=a%2Clang%3Db' });
+    expect(headersOf({ v: 'a,b' })).toEqual({ Cookie: 'v=a,b' });
+  });
+});
+
 describe('an input whose schema takes no object', () => {
   const refuses = (schema: unknown): boolean => {
     try {

@@ -405,8 +405,8 @@ export class SecurityResolver {
     }
     // A signature entry is filled by signRequest, which needs a signatureGenerator
     const filled = (entry: ParameterMapper): boolean =>
-      this.isSignatureBasedAuth(entry.security!) ? context.signatureGenerator !== undefined : Boolean(values.get(entry));
-    const applied = appliedEntries(entries, filled, context.clientCertificate !== undefined);
+      this.isSignatureBasedAuth(entry.security!) ? Boolean(context.signatureGenerator) : Boolean(values.get(entry));
+    const applied = appliedEntries(entries, filled, Boolean(context.clientCertificate));
     return { entries, values, filled, applied };
   }
 

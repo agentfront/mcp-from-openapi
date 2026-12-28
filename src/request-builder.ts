@@ -152,7 +152,7 @@ class RepeatedText {
     this.left -= length * Math.max(0, times);
     if (this.left >= 0) return;
     throw new RequestBuildError(
-      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, the headers of a field with each of its parts, and a path value in each place that names it`,
+      `${location} parameter '${shown(param)}' makes the request repeat more than ${MAX_REPEATED_LENGTH} characters: a name is written again for each item of a list and each property below it, a boundary and the headers of a field with each part of a multipart body, and a path value in each place that names it`,
       { param, location, ...context },
       'UNSUPPORTED_VALUE',
     );
@@ -826,12 +826,13 @@ export function assertCookieValue(name: string, value: string, strict = false): 
  * value that was given. In a value sent as it is a `%` stays one, so a server that decodes its cookies reads `%41` as `A`.
  *
  * Some servers split the Cookie header at a comma too. A value in which one of `credentials`, the names of the tool's
- * credential cookies in lower case, stands behind a comma (`x,session=1`) is percent-encoded for them.
+ * credential cookies in lower case, stands behind a comma (`x,session=1`) is percent-encoded for them; without
+ * `credentials` their names are not known, and one with any name there is.
  */
 function formCookieValue(
   name: string,
   value: unknown,
-  credentials: ReadonlySet<string>,
+  credentials: ReadonlySet<string> | undefined,
   repeated: RepeatedText,
 ): string {
   const items = Array.isArray(value) ? repeated.itemsOf(value, 0, name, 'cookie') : [value];
@@ -839,9 +840,10 @@ function formCookieValue(
   const plain = texts.join(',');
   const namesCredential = (text: string): boolean => {
     const end = text.indexOf('=');
-    return end !== -1 && end <= MAX_NAME_LENGTH && credentials.has(text.slice(0, end).trim().toLowerCase());
+    if (end === -1 || credentials === undefined) return end !== -1;
+    return end <= MAX_NAME_LENGTH && credentials.has(text.slice(0, end).trim().toLowerCase());
   };
-  const isPlain = !BREAKS_COOKIE.test(plain) && !(credentials.size > 0 && plain.split(',').slice(1).some(namesCredential));
+  const isPlain = !BREAKS_COOKIE.test(plain) && !plain.split(',').slice(1).some(namesCredential);
   return isPlain ? plain : texts.map((text) => percentEncode(text, name, 'cookie')).join(',');
 }
 
@@ -1497,6 +1499,9 @@ function dispositionName(name: string): string {
   return name.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
 }
 
+/** About what `multipartBody` writes around each part: the boundary, the names of its headers and the line breaks */
+const PART_FRAME_LENGTH = 130;
+
 /** CR, LF and CRLF line breaks as CRLF, as FormData writes text */
 function crlfLines(text: string): string {
   return text.replace(/\r?\n|\r/g, '\r\n');
@@ -1732,9 +1737,13 @@ function readName(name: string): string[][] {
     reading
       .split(/[[\]]+/)
       .map((part) => part.trim().replace(/[ .]/g, '_'))
-      .filter((part) => part !== ''),
+      .filter((part) => part !== '')
+      .slice(0, MAX_NAME_PARTS),
   );
 }
+
+/** The most parts of a name that tell it from others: PHP reads no name with more, and one costs memory for each */
+const MAX_NAME_PARTS = 64;
 
 /**
  * Names that are taken, by their parts ({@link readName}): what holds the name up to here, and what holds one that goes
@@ -2072,7 +2081,7 @@ function writeBody(value: unknown, declared: string, form: FormContext, isBinary
       );
     }
     return isMultipart
-      ? writeMultipart(multipartParts(value, form), mediaType)
+      ? writeMultipart(multipartParts(value, form), mediaType, form.repeated)
       : { ...written, body: formEncode(formPairs(value, 'body', form), 'body') };
   }
   if (mediaClass === 'json') return { ...written, body: jsonText(value, 'body', 'body') };
@@ -2100,10 +2109,11 @@ function writeBody(value: unknown, declared: string, form: FormContext, isBinary
 }
 
 /** A multipart body as `FormData`, or, with a part header FormData cannot write, as the builder writes it, with its boundary */
-function writeMultipart(parts: MultipartPart[], declared: string): WrittenBody {
+function writeMultipart(parts: MultipartPart[], declared: string, repeated: RepeatedText): WrittenBody {
   // A `boundary` in the document is of no body: the one that separates the parts is chosen for each body
   const mediaType = declared.split(';', 1)[0].trim();
   if (parts.some((part) => part.headers.length > 0 || part.contentType !== undefined)) {
+    repeated.take(PART_FRAME_LENGTH, parts.length, parts[parts.length - 1].name, 'body');
     const { body, boundary } = multipartBody(parts);
     return { body, mediaType, contentType: `multipart/form-data; boundary=${boundary}` };
   }
@@ -2261,10 +2271,15 @@ function composeRequest(
   const unchosen = unchosenCredentials(tool.mapper, values);
   // Credentials sent as a whole `Cookie` header. The cookies in one are its names, as that of a cookie credential is
   const cookieHeaders: Array<{ key: string; text: string }> = [];
+  // One that is not in the input: the host can add it to the request itself, and its cookies are not known here
+  let hasUnknownCookies = false;
   for (const mapper of tool.mapper) {
-    if (!mapper.security || wireName(mapper) !== 'header:cookie' || unchosen.has(mapper)) continue;
-    const text = readInput(values, mapper.inputKey);
-    if (typeof text !== 'string') continue;
+    if (!mapper.security || wireName(mapper) !== 'header:cookie') continue;
+    const text = unchosen.has(mapper) ? undefined : readInput(values, mapper.inputKey);
+    if (typeof text !== 'string') {
+      hasUnknownCookies = true;
+      continue;
+    }
     cookieHeaders.push({ key: mapper.key, text });
     const names = new Set(text.split(';').map((pair) => pair.split('=', 1)[0].trim().slice(0, MAX_NAME_LENGTH)));
     for (const key of names) {
@@ -2272,7 +2287,9 @@ function composeRequest(
       reserved.cookie.push({ ...mapper, key });
     }
   }
-  const credentialCookies = new Set(reserved.cookie.filter(({ security }) => security).map(({ key }) => key.toLowerCase()));
+  const credentialCookies = hasUnknownCookies
+    ? undefined
+    : new Set(reserved.cookie.filter(({ security }) => security).map(({ key }) => key.toLowerCase()));
   const tables: Partial<Record<keyof ReservedNames, NameTable>> = {};
   const namesIn = (location: keyof ReservedNames) => (): NameTable =>
     (tables[location] ??= nameTable(reserved[location]));

@@ -87,6 +87,22 @@ describe('the text a request repeats', () => {
   });
 });
 
+describe('a multipart body of many parts', () => {
+  it('counts what stands around each part, where the builder writes the parts itself', () => {
+    const tool = toolWith(body(MULTIPART));
+    const objects = (count: number) => ({ a: Array.from({ length: count }, () => ({})) });
+
+    expect(buildHttpRequest(tool, { v: objects(30_000) }).body).toBeInstanceOf(Blob);
+    expect(refusal(tool, objects(33_000))).toMatchObject({
+      code: 'UNSUPPORTED_VALUE',
+      message: expect.stringContaining('a boundary and the headers of a field with each part of a multipart body'),
+      context: { param: 'a', location: 'body' },
+    });
+    // `FormData` writes parts that are texts
+    expect(buildHttpRequest(tool, { v: { a: list(33_000) } }).body).toBeInstanceOf(FormData);
+  });
+});
+
 describe('the length of a name', () => {
   const longest = 'n'.repeat(8_192);
 
@@ -115,6 +131,26 @@ describe('the length of a name', () => {
     });
     const credential = toolWith({ key: `${longest}n`, security: { scheme: 's', type: 'apiKey' } });
     expect(refusal(credential, 'k').code).toBe('UNSUPPORTED_VALUE');
+  });
+});
+
+describe('a name with many brackets', () => {
+  const nested = (depth: number, last: string) => `a${'[b]'.repeat(depth)}[${last}]`;
+  const tool = (depth: number) => toolWith({ style: 'deepObject', key: 'a' }, `/t?${nested(depth, 'x')}=1`);
+  const refuses = (depth: number): boolean => {
+    const value = Array.from({ length: depth }).reduce<object>((inner) => ({ b: inner }), { y: 1 });
+    try {
+      buildHttpRequest(tool(depth), { v: value });
+      return false;
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'RESERVED_NAME' });
+      return true;
+    }
+  };
+
+  it('is told from another one by its first 64 parts', () => {
+    expect(refuses(62)).toBe(false);
+    expect(refuses(63)).toBe(true);
   });
 });
 

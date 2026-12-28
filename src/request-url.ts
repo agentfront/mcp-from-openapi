@@ -259,8 +259,10 @@ export function queryOf(url: string): string {
 
 /** The `name=value` pairs of a query, as a server reads them. An empty text holds none. */
 export function readPairs(query: string): Array<[name: string, value: string]> {
+  // Node reads a name without a `=` again for each pair before it, so each gets one
+  const pairs = query.split('&').map((pair) => (pair === '' || pair.includes('=') ? pair : `${pair}=`));
   // The `&`: `URLSearchParams` takes a `?` off the beginning, which here is a part of the first name
-  return [...new URLSearchParams(`&${query}`)];
+  return [...new URLSearchParams(`&${pairs.join('&')}`)];
 }
 
 /** The name a server reads in a pair, none in an empty text */

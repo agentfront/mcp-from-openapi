@@ -58,6 +58,19 @@ describe('a credential of the context', () => {
   });
 });
 
+describe('a client certificate or a signature generator of null', () => {
+  it('is none: the credential of the next alternative is sent', async () => {
+    const certificate = { clientCertificates: [{ scheme: 'tls', alternatives: [0] }] };
+    const token = { ...bearer, security: { ...bearer.security!, alternatives: [1], ...certificate } };
+    const signature = { ...signed, security: { ...signed.security!, alternatives: [0] } };
+    const context = { jwt: 't', clientCertificate: null, signatureGenerator: null } as unknown as SecurityContext;
+    const sent = { headers: { Authorization: 'Bearer t' }, query: {}, cookies: {} };
+
+    expect(await resolver.resolve([token], context)).toEqual(sent);
+    expect(await resolver.resolve([signature, { ...bearer, security: { ...bearer.security!, alternatives: [1] } }], context)).toEqual(sent);
+  });
+});
+
 describe('the cookies of the context', () => {
   it('are sent as they are, with quotes, spaces and commas', async () => {
     const cookies = { sid: '"a b, c"', 'a[b]': '1', none: undefined as never };

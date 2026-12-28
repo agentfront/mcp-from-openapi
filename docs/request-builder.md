@@ -129,7 +129,7 @@ Two limits keep the size of a request near the size of its input. Both are far a
 | Limit | Value | Why this value |
 | --- | --- | --- |
 | A name on the wire: of a parameter, a field, a cookie or a header, with its brackets | 8,192 characters | The longest request line most servers take |
-| Text the builder writes again: a name and a separator for each item of a list and each property below it, the headers a document gives the parts of a multipart body, and a path value for each further place that names it | 4,194,304 characters for a request | A server refuses a query or a form of that size: nginx takes 1 MB of a body by default, and PHP 1,000 fields |
+| Text the builder writes again: a name and a separator for each item of a list and each property below it, the headers a document gives the parts of a multipart body, about 130 characters around each part of one the builder writes itself (a boundary and the names of the headers), and a path value for each further place that names it | 4,194,304 characters for a request | A server refuses a query or a form of that size: nginx takes 1 MB of a body by default, and PHP 1,000 fields |
 
 A request past one of them is a `RequestBuildError` (`UNSUPPORTED_VALUE`), before the text is written. The values themselves are not counted: a body can be as long as you give it. A long list is best sent as JSON, which writes no names.
 
@@ -596,7 +596,7 @@ A cookie parameter without `style: cookie` is serialized as it always was (the d
 
 - **A value the `Cookie` header can carry is sent as it is**, `%`, `=`, a comma and U+0080 to U+00FF included: `100%` is `note=100%`.
 - **Any other value is percent-encoded** (one with a space, `;`, `"`, `\`, a control character or a character above U+00FF), a `%` in it as `%25`, and each item of an array on its own, joined with raw commas: `a b;c` is `note=a%20b%3Bc`, `50% off` is `note=50%25%20off` and `["a,b", "c d"]` is `note=a%2Cb,c%20d`. Decoded once, it is the value again.
-- **A comma before the name of a credential cookie**: some servers split the `Cookie` header at commas too, and would read `x,session=1` as two cookies. When the tool has a credential cookie `session`, such a value is percent-encoded as well: `x%2Csession%3D1`.
+- **A comma before the name of a credential cookie**: some servers split the `Cookie` header at commas too, and would read `x,session=1` as two cookies. When the tool has a credential cookie `session`, such a value is percent-encoded as well: `x%2Csession%3D1`. When the credential is a whole `Cookie` header that is not in the input, its names are not known, and every value with a `name=` behind a comma is.
 - **A credential sent as a whole `Cookie` header** (an `apiKey` scheme `in: header` named `Cookie`) stands before the cookies of the parameters, in one header: `session=s1; theme=dark`. `cookies` holds the parameters only. The names in it are the credential's: a cookie parameter of one of them is left out, and an input that chooses one is refused ([Names the input chooses](#names-the-input-chooses)).
 - **A server that decodes its cookies** also decodes a value that was sent as it is: it reads `%41` as `A`. Give such a server a value with a `%` already encoded (`%2541`).
 
