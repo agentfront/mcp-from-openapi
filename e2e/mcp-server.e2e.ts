@@ -308,6 +308,7 @@ components:
       'INVALID_FIELD_TYPE /paths/~1pets/get/responses/204',
       'INVALID_FIELD_TYPE /paths/~1pets~1count/get/operationId',
       'INVALID_FIELD_TYPE /paths/~1pets~1count/get/security/0/login',
+      'INVALID_FIELD_TYPE /components/securitySchemes/login/scheme',
       'INVALID_SECURITY_REQUIREMENT /paths/~1pets~1key/get/security/0/login',
       'INVALID_FIELD_TYPE /paths/~1pets~1search/get/parameters',
       'INVALID_SECURITY_REQUIREMENT /paths/~1pets~1token/get/security/0/token',

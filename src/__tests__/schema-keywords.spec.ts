@@ -368,6 +368,30 @@ describe('a pattern that only the `u` flag refuses (issue #115)', () => {
     expect(unicodePattern(`[\\w-${'\\:'.repeat(100_000)}]`)).toBe(`[\\w\\-${':'.repeat(100_000)}]`);
   });
 
+  it('is read as the engine reads it where it names a property of characters', () => {
+    const properties = ['\\p{L}', '\\P{Lu}', '\\p{Script=Greek}', '\\p{Nope}', '\\p{}', '\\p{L', '\\p', '\\\\p{L}'];
+    const patterns = properties.flatMap((property) => [
+      property,
+      `^[${property}\\d_]+$`,
+      `[${property}-z]`,
+      `[a-${property}]`,
+      `[^${property}]{2}${property}?`,
+      `(?<=${property})${property}{1,3}`,
+    ]);
+    const compiles = (pattern: string) => {
+      try {
+        return new RegExp(pattern, 'u') instanceof RegExp;
+      } catch {
+        return false;
+      }
+    };
+    for (const pattern of patterns) {
+      const known = compiles(pattern);
+      expect([pattern, unicodePattern(pattern) === pattern]).toEqual([pattern, known]);
+      expect([pattern, readKeywords({ pattern }) === undefined]).toEqual([pattern, known]);
+    }
+  });
+
   it.each(['^a+$', '\\d', '[a\\-z]', '\\/\\.\\{', '\\p{L}', ''])('%s is not touched', (pattern) => {
     expect(unicodePattern(pattern)).toBe(pattern);
     expect(readKeywords({ pattern })).toBeUndefined();

@@ -42,7 +42,7 @@ getSpecVersion(): SpecVersionInfo
 
 **`generateTool(path, method)`**: `method` is a standard method in any case (`'get'`, `'GET'`, `'query'`) or an OpenAPI 3.2 `additionalOperations` method exactly as written in the document (`'LINK'` finds `LINK`; `'link'` does not). Only the operations the declared version defines are found: `query` and `additionalOperations` exist from 3.2 on, so `generateTool('/search', 'query')` on a 3.1 document throws `Operation not found`, and so does `'trace'` on a Swagger 2.0 document. The tool's `metadata.method` is the canonical form: the lowercase field name of a standard method, the key as written otherwise. It throws a `GenerationError` (context `path`, `method`, `pointer`) for an operation that `generateTools()` skips with a diagnostic: a parameter in a location the library does not map, such as an `in: body` in an OpenAPI 3 document (`UNSUPPORTED_PARAMETER_LOCATION`; a Swagger 2.0 body parameter is converted before this), parameters that break an OpenAPI 3.2 rule on `in: querystring` (`MULTIPLE_QUERYSTRING_PARAMETERS`, `QUERYSTRING_WITH_QUERY_PARAMETERS`, `QUERYSTRING_PARAMETER_WITHOUT_CONTENT`; with `validate: true` the validator rejects such a document first), a Security Requirement that cannot be read (`INVALID_SECURITY_REQUIREMENT`), or none that can be satisfied (`UNSATISFIABLE_SECURITY`).
 
-**`generateTools()` / `generateTool()` and validation**: with `validate: true` (the default) the first call validates the document (after dereferencing, when that is on) and later calls reuse the result. A document that fails throws a `ParseError` whose message is `Invalid OpenAPI document: <first error>` (with `(and N more; see the error's context.errors)` when there are more) and whose `context.errors` is the full `ValidationErrorDetail[]`. The quoted first error is cut at 512 characters and any control or bidirectional character in it is written as `\uXXXX`, so the message is safe to log; `context.errors` is not altered. `validate()` is separate: see below.
+**`generateTools()` / `generateTool()` and validation**: with `validate: true` (the default) the first call validates the document (after dereferencing, when that is on) and later calls reuse the result. A document that fails throws a `ParseError` whose message is `Invalid OpenAPI document: <first error>` (with `(and N more; see the error's context.errors)` when there are more) and whose `context.errors` is the full `ValidationErrorDetail[]`. The quoted first error is cut at 512 characters and any control, bidirectional or invisible character in it is written as `\uXXXX`, so the message is safe to log; `context.errors` is not altered. `validate()` is separate: see below.
 
 **`validate()`** validates the document with the rules of the version it declares and returns a `ValidationResult` (`valid: false` for a document that breaks a rule, no throw), whatever the `validate` load option says, and records no diagnostics. When `dereference` is on (the default) and the document holds a `$ref` that does not start with `#`, it dereferences first and validates the result, as generation does: it can read files and make network requests, under exactly the `refResolution` gates, SSRF protections and redirect rules of generation, and `getDocument()` returns the dereferenced document afterwards. A reference to the document's own URI is made local and reads nothing. A reference that cannot be read (refused by a rule, missing, not JSON or YAML, a pointer that leads nowhere, ...) does **not** throw: the result is `{ valid: false, errors: [{ code: 'UNREADABLE_REFERENCE', message, path }] }`, where `message` is the text of the `ParseError` generation throws (without its `Failed to dereference OpenAPI document:` prefix), bounded and escaped, and `path` the JSON Pointer of the `$ref` when it is in this document (absent otherwise). Only a document JSON cannot copy (a YAML alias that makes it contain itself) still throws the `ParseError`, as generation does. The dereference happens at most once per generator: `generateTools()` after `validate()` reuses it, and the reverse, concurrent calls share one, and after a failure the next call tries again. A document with only `#` references is dereferenced in a copy: nothing is read or kept, and the errors are those of generation, one for each use of a component with a mistake, at the place of the `$ref`. Any document when `dereference` is `false` is validated as loaded. A Swagger 2.0 document is validated as written, with the 2.0 rules (`validate()` never converts it); loaded with `dereference: false`, which the conversion cannot read, the result is `{ valid: false, errors: [{ code: 'DEREFERENCE_REQUIRED', message, path: '/swagger' }] }` and nothing else.
 
@@ -80,7 +80,7 @@ import { SecurityResolver } from "mcp-from-openapi";
 
 ```typescript
 async resolve(mappers: ParameterMapper[], context: SecurityContext): Promise<ResolvedSecurity>
-async checkMissingSecurity(mappers: ParameterMapper[], context: SecurityContext): Promise<string[]>
+async checkMissingSecurity(mappers: ParameterMapper[], context: SecurityContext, metadata?: Pick<ToolMetadata, 'security' | 'securityAlternatives'>): Promise<string[]>
 async signRequest(mappers: ParameterMapper[], signatureData: SignatureData, context: SecurityContext, resolved?: ResolvedSecurity): Promise<Record<string, string>>
 ```
 
@@ -206,7 +206,7 @@ import { Validator } from "mcp-from-openapi";
 async validate(document: object): Promise<ValidationResult>
 ```
 
-Accepts any object, like the generator's factories.
+Accepts any object, like the generator's factories. Any other value is read as an empty document, which declares no version.
 
 #### Codes
 
@@ -216,8 +216,9 @@ Errors (`valid: false`):
 | --- | --- |
 | `MISSING_OPENAPI_VERSION` | The document has neither `openapi` nor `swagger` |
 | `INVALID_OPENAPI_VERSION` | The version cannot be processed: another major or minor version of Swagger (`1.2`, `2.1`) or OpenAPI, a malformed value |
+| `TOO_MANY_SHARED_VALUES` | The operations, or the schemas and other objects, share more than 500,000 values, so the document is not read: the one error, without a `path`. Only a document in which several places hold one object can (YAML parsed with its aliases kept, or `$ref`s already replaced by what they name), or one with thousands of operations under a path of hundreds of thousands of characters. The generator throws a `ParseError` for such documents ([Error Handling](./error-handling.md#parseerror)) |
 | `MISSING_INFO`, `MISSING_TITLE`, `MISSING_VERSION` | `info`, `info.title` or `info.version` is missing |
-| `INVALID_PATH_FORMAT` | A path does not start with `/` |
+| `INVALID_PATH_FORMAT` | A path does not start with `/` (a key of `paths` that starts with `x-` is an extension, not a path: nothing reads it) |
 | `NO_RESPONSES` | An operation has no `responses` (required in Swagger 2.0 and 3.0 only) or has an empty `responses` (any version) |
 | `MISSING_PATH_PARAMETER` | A path template variable has no matching `in: path` parameter |
 | `INVALID_PARAMETER` | An entry of a `parameters` list is not an object, or has a `$ref` that is not a string (only a string `$ref` makes a Reference Object) |
@@ -263,7 +264,7 @@ Warnings:
 | `REFUSED_METHOD` | An `additionalOperations` key is `CONNECT` in any case; it is ignored |
 | `DIAGNOSTICS_TRUNCATED` | `errors` or `warnings` reached `MAX_DIAGNOSTICS` (1,000); it is the last entry of that list. Or the schemas hold more than 100 mistakes: a warning after the first 100 `INVALID_SCHEMA` ones says how many are not listed, and one after the first 100 fields of a wrong type in parameters and responses (`INVALID_FIELD_TYPE`) does the same for those |
 
-The codes of earlier releases and their `path` form (the path key unescaped, cut past `LEGACY_PATH_KEY_MAX_LENGTH` (1,024) characters, as in `/paths//pets/get/operationId`) are unchanged; every newer code carries an RFC 6901 JSON Pointer (`/paths/~1pets/get`), whose segments are escaped for display and capped at 256 characters (a pointer with a cut or escaped segment does not resolve). Text quoted from the document in a message is cut and escaped. `errors` and `warnings` each keep at most `MAX_DIAGNOSTICS` entries. The messages of the version errors name the supported versions (`Expected Swagger 2.0 or OpenAPI 3.0.x, 3.1.x or 3.2.x`).
+The codes of earlier releases and their `path` form (the path key with its slashes, cut past `LEGACY_PATH_KEY_MAX_LENGTH` (1,024) characters, as in `/paths//pets/get/operationId`; control, bidirectional and invisible characters are `\uXXXX`) are unchanged; every newer code carries an RFC 6901 JSON Pointer (`/paths/~1pets/get`), whose segments are escaped for display and capped at 256 characters (a pointer with a cut or escaped segment does not resolve). Text quoted from the document in a message is cut and escaped. `errors` and `warnings` each keep at most `MAX_DIAGNOSTICS` entries. The messages of the version errors name the supported versions (`Expected Swagger 2.0 or OpenAPI 3.0.x, 3.1.x or 3.2.x`).
 
 ---
 
@@ -302,7 +303,7 @@ Apply a client dialect's schema transforms (`'claude' | 'openai' | 'gemini' | 's
 
 ```typescript
 applyClientTarget(schema: JsonSchema, target: ClientTarget, options?: ClientTargetOptions): JsonSchema
-// ClientTargetOptions = { maxNodes?: number } — a node budget for inlining local $refs (unbounded when omitted)
+// ClientTargetOptions = { maxNodes?: number } — a node budget for inlining local $refs (1,000,000 when omitted, Infinity for none)
 ```
 
 ### fromArazzo / parseRuntimeExpression
@@ -851,7 +852,7 @@ interface ServerInfo {
   name?: string; // OpenAPI 3.2 Server Object `name`, when the document gives a string; kept when `baseUrl` replaces the URL
   description?: string;
   variables?: Record<string, ServerVariableObject>;
-  fromBaseUrl?: boolean; // `true` when `url` is a `LoadOptions.baseUrl` with a query, which `buildHttpRequest` then allows; only the generator sets it
+  fromBaseUrl?: boolean; // `true` when `url` is a `LoadOptions.baseUrl` with a query, or with a user name and a password, which `buildHttpRequest` then allows; only the generator sets it
 }
 ```
 
@@ -1037,7 +1038,7 @@ interface GenerateOptions {
   includeAllResponses?: boolean; // default: true
   maxSchemaDepth?: number; // default: 10 (deeper structures truncated)
   maxSchemaNodes?: number; // default: 25000 (per schema; over it a schema is cut shallower; Infinity disables)
-  maxTotalSchemaNodes?: number; // default: unlimited, 10000000 with secureDefaults (all tools together; past it generation stops)
+  maxTotalSchemaNodes?: number; // default: 10000000, more for a long document (all tools together; past it generation stops)
   includeExamples?: boolean; // default: false (parameter/media-type examples)
   includeSecurityInInput?: boolean | string[]; // default: false; array = per-scheme selection
   target?: ClientTarget; // per-client schema dialect transforms

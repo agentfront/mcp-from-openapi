@@ -1,10 +1,18 @@
 import type { JSONSchema } from 'zod/v4/core';
-import { SchemaError } from './errors';
-import { chargeBudget, copyJsonValue, mapSlots, type CopyBudget } from './json-copy';
+import { SchemaError, type ParseError } from './errors';
+import {
+  assertBoundedExpansion,
+  chargeBudget,
+  chargeText,
+  copyJsonValue,
+  mapSlots,
+  type TextBudget,
+} from './json-copy';
+import { jsonLength } from './json-length';
 import { MarkedValues, recordLostExamples } from './marked-values';
 import { isExtensionKey, referenceAt } from './reference-sites';
 import { setOwnProperty } from 'openapi-spec';
-import { DEFINITION_KEYWORDS, keepAccepting } from './types';
+import { appliedSubschemas, DEFINITION_KEYWORDS, keepAccepting } from './types';
 
 /** JSON Schema type from Zod v4 */
 type JsonSchema = JSONSchema.JSONSchema;
@@ -16,7 +24,9 @@ export interface TruncateDepthOptions {
    * schema objects, each of their keywords' values, and everything inside
    * those (`default`, `examples`, `enum`, `required`, `x-*`, ...), a hole in
    * an array counting as the `null` it serializes as; a `SchemaError` is
-   * thrown as soon as it would contain more. Unbounded when omitted.
+   * thrown as soon as it would contain more. It allows 400 characters of text
+   * for each node too, and 10 million in any case. 1,000,000 when omitted,
+   * `Infinity` for no limit.
    */
   maxNodes?: number;
 }
@@ -31,7 +41,7 @@ export interface TruncateDepthOptions {
  */
 export const DEFAULT_MAX_SCHEMA_NODES = 25_000;
 
-/** The `maxTotalSchemaNodes` of a generator loaded with `secureDefaults: true` */
+/** The `maxTotalSchemaNodes` of a generator loaded with `secureDefaults: true`, and the least of any other */
 export const SECURE_MAX_TOTAL_SCHEMA_NODES = 10_000_000;
 
 /**
@@ -70,42 +80,48 @@ export function positiveOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && value > 0 ? value : fallback;
 }
 
-/** The `maxTotalSchemaNodes` of a run: the option, else the `secureDefaults` value or no limit */
-export function resolveMaxTotalSchemaNodes(maxTotalSchemaNodes: unknown, secureDefaults: boolean): number {
-  return positiveOr(
-    maxTotalSchemaNodes,
-    maxTotalSchemaNodes === undefined && secureDefaults ? SECURE_MAX_TOTAL_SCHEMA_NODES : Infinity,
-  );
-}
-
 /** Whether `error` is a node-budget failure (`maxSchemaNodes`), which a smaller depth may avoid */
 export function isNodeBudgetError(error: unknown): error is SchemaError {
   return error instanceof SchemaError && typeof error.context?.['maxNodes'] === 'number';
 }
 
+/** How a message says that a schema is past `maxNodes`, by nodes or by the text they hold, and why one can be. Internal */
+export function budgetProblem(error: SchemaError, maxNodes: number): { is: string; because: string } {
+  const maxText = error.context?.['maxText'];
+  return maxText === undefined
+    ? {
+        is: `exceeds the node budget of ${maxNodes} (maxSchemaNodes)`,
+        because: 'shared or recursive $refs expand into more schema nodes than allowed. Raise maxSchemaNodes.',
+      }
+    : {
+        is: `has more than ${maxText} characters of text, the most a node budget of ${maxNodes} (maxSchemaNodes) allows,`,
+        because: 'many of its schemas share a long text, and each holds it. Shorten the text or raise maxSchemaNodes.',
+      };
+}
+
 /**
  * `build(maxDepth)`; when that exceeds the node budget, `build` at the deepest
  * smaller depth that fits, found by bisection: a schema cut shallower never
- * needs more nodes (conversion visits fewer, truncation keeps a subset). When
- * no depth from 1 fits, `exhausted` throws with the first budget error; any
- * other error is thrown as it is.
+ * needs more nodes (conversion visits fewer, truncation keeps a subset), with
+ * the budget error of `maxDepth` as `error`. When no depth from 1 fits,
+ * `exhausted` throws with that error; any other error is thrown as it is.
  */
 export function fitSchemaDepth<T>(
   maxDepth: number,
   build: (depth: number) => T,
   exhausted: (error: SchemaError) => never,
-): { value: T; depth: number } {
+): { value: T; depth: number; error?: SchemaError } {
   try {
     return { value: build(maxDepth), depth: maxDepth };
   } catch (error: unknown) {
     if (!isNodeBudgetError(error)) throw error;
-    let fitted: { value: T; depth: number } | undefined;
+    let fitted: { value: T; depth: number; error: SchemaError } | undefined;
     let low = 1;
     let high = maxDepth - 1;
     while (low <= high) {
       const depth = Math.floor((low + high) / 2);
       try {
-        fitted = { value: build(depth), depth };
+        fitted = { value: build(depth), depth, error };
         low = depth + 1;
       } catch (retryError: unknown) {
         if (!isNodeBudgetError(retryError)) throw retryError;
@@ -162,24 +178,67 @@ export const TRUNCATION_NOTE = '[Truncated: nested schema exceeds maxSchemaDepth
 /** Keywords whose subschema a value must not match (`not`) or only selects a branch (`if`) */
 const NEGATED_OR_CONDITIONAL_KEYWORDS: ReadonlySet<string> = new Set(['not', 'if']);
 
-/** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
-export function truncationBudget(limit: number | undefined): CopyBudget {
-  const maxNodes = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Infinity;
+/**
+ * The characters of text a schema may hold for each node it may have: a long description that a thousand properties share
+ * is a thousand nodes, and is written a thousand times. Microsoft Graph's tools have about 124.
+ */
+const TEXT_PER_NODE = 400;
+
+/** The text a schema may hold whatever its node budget: a small one says how many values it has, not how long they are */
+const MIN_SCHEMA_TEXT = DEFAULT_MAX_SCHEMA_NODES * TEXT_PER_NODE;
+
+/** The node budget of a function called on its own, without `maxNodes`: about a second of work */
+const DEFAULT_MAX_NODES = 1_000_000;
+
+/** The budget for making one schema of at most `limit` nodes (`Infinity`: no limit), with the messages past its limits */
+export function schemaBudget(
+  limit: number | undefined,
+  message: { nodes: (maxNodes: number) => string; text: string },
+): TextBudget {
+  const given = typeof limit !== 'number' || Number.isNaN(limit) ? DEFAULT_MAX_NODES : limit;
+  const maxNodes = Math.max(1, Math.floor(given));
+  const maxText = Math.max(MIN_SCHEMA_TEXT, maxNodes * TEXT_PER_NODE);
   return {
     maxNodes,
     nodes: 0,
+    maxText,
+    text: 0,
     exceeded: () => {
+      throw new SchemaError(message.nodes(maxNodes), { maxNodes });
+    },
+    tooLong: () => {
       throw new SchemaError(
-        `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
-          `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
-        { maxNodes },
+        `${message.text} gives it more than ${maxText} characters of text, the most a node budget of ${maxNodes} ` +
+          `(maxSchemaNodes) allows: many of its schemas share a long text, and each holds it. Shorten the text, lower ` +
+          `maxSchemaDepth or raise maxSchemaNodes.`,
+        { maxNodes, maxText },
       );
     },
   };
 }
 
+/** The budget of one `SchemaBuilder.truncateDepth`. Internal: with `truncateWithin`, its caller knows what a cut copied */
+export function truncationBudget(limit: number | undefined): TextBudget {
+  return schemaBudget(limit, {
+    nodes: (maxNodes) =>
+      `Schema exceeds the node budget of ${maxNodes} (maxSchemaNodes) after depth truncation: shared or ` +
+      `recursive $refs expand into more schema nodes than allowed. Lower maxSchemaDepth or raise maxSchemaNodes.`,
+    text: 'Depth truncation of a schema',
+  });
+}
+
+/** `step()`; a schema nested too deeply for it is a `SchemaError` with `message`, not one about the call stack. Internal */
+export function withinCallStack<T>(message: string, step: () => T): T {
+  try {
+    return step();
+  } catch (error: unknown) {
+    if (!(error instanceof RangeError) || !/call stack/i.test(error.message)) throw error;
+    throw new SchemaError(`${message} (maximum call stack size exceeded).`);
+  }
+}
+
 /** `SchemaBuilder.truncateDepth` within `budget`. Internal */
-export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: CopyBudget): JsonSchema {
+export function truncateWithin(schema: JsonSchema, maxDepth: number, budget: TextBudget): JsonSchema {
   const known: TruncationNotes = { loosened: new WeakSet(), held: new WeakMap() };
   return SchemaBuilder['truncateDepthRecursive'](schema, 0, normalizeDepthBound(maxDepth), budget, known);
 }
@@ -190,6 +249,58 @@ interface TruncationNotes {
   loosened: WeakSet<object>;
   /** What the values a cut can remove hold */
   held: WeakMap<object, { nothing: boolean; listsOnly: boolean }>;
+}
+
+/** Whether `value` is a schema with keywords, or a map of schemas */
+function isSchemaNode(value: unknown): value is object {
+  return isObject(value) && !Array.isArray(value);
+}
+
+/** A copy of a schema below which nothing is copied. A boolean schema is no object */
+function rootCopy(schema: JsonSchema): JsonSchema {
+  return isSchemaNode(schema) ? { ...schema } : schema;
+}
+
+/**
+ * The members of a `key` list, each with a `key` list of its own replaced by those of that list, `levels` deep: below
+ * that a list is taken as it is. The members to flatten on their own are added to `pending`.
+ */
+function flattenList(
+  members: unknown[],
+  key: string,
+  levels: number,
+  pending: { node: unknown; levels: number }[],
+): unknown[] {
+  const flat: unknown[] = [];
+  const open = members.map((node) => ({ node, levels })).reverse();
+  for (let next = open.pop(); next; next = open.pop()) {
+    const { node, levels: below } = next;
+    const nested = isSchemaNode(node) ? (node as Record<string, unknown>)[key] : undefined;
+    if (Array.isArray(nested) && !(below < 0)) {
+      for (let index = nested.length - 1; index >= 0; index--) open.push({ node: nested[index], levels: below - 1 });
+    } else {
+      flat.push(node);
+      if (!(below <= 0)) pending.push(next);
+    }
+  }
+  return flat;
+}
+
+/** `keepAccepting` for every one of `schemas` above one of `loosened`, which accept more than they did */
+function keepAcceptingAbove(loosened: JsonSchema[], schemas: Iterable<JsonSchema>): void {
+  if (loosened.length === 0) return;
+  const holders = new Map<unknown, JsonSchema[]>();
+  for (const schema of schemas) {
+    for (const subschema of appliedSubschemas(schema)) {
+      const known = holders.get(subschema);
+      if (known) known.push(schema);
+      else holders.set(subschema, [schema]);
+    }
+  }
+  const above = new Set<unknown>(loosened);
+  // A set goes on to what is added to it meanwhile
+  for (const schema of above) for (const holder of holders.get(schema) ?? []) above.add(holder);
+  for (const schema of above) keepAccepting(schema as Record<string, unknown>, (value) => above.has(value));
 }
 
 /**
@@ -205,35 +316,26 @@ export class SchemaBuilder {
     }
 
     if (schemas.length === 1) {
-      return schemas[0];
+      return rootCopy(schemas[0]);
     }
 
-    const merged: JsonSchema = {
-      type: 'object',
-      properties: {},
-      required: [],
-    };
-
+    const properties: Record<string, JsonSchema> = {};
     const allRequired = new Set<string>();
 
-    for (const schema of schemas) {
-      if (schema.properties) {
-        merged.properties = {
-          ...merged.properties,
-          ...schema.properties,
-        };
+    // A schema or a keyword of another type than JSON Schema gives it has nothing to merge
+    for (const schema of schemas.filter(isObject) as JsonSchema[]) {
+      if (isObject(schema.properties)) {
+        for (const [name, property] of Object.entries(schema.properties)) {
+          setOwnProperty(properties, name, property);
+        }
       }
 
-      if (schema.required) {
+      if (Array.isArray(schema.required)) {
         schema.required.forEach((field) => allRequired.add(field));
       }
     }
 
-    if (allRequired.size > 0) {
-      merged.required = Array.from(allRequired);
-    }
-
-    return merged;
+    return { type: 'object', properties, required: Array.from(allRequired) };
   }
 
   /**
@@ -245,7 +347,7 @@ export class SchemaBuilder {
     }
 
     if (schemas.length === 1) {
-      return schemas[0];
+      return rootCopy(schemas[0]);
     }
 
     return {
@@ -254,10 +356,23 @@ export class SchemaBuilder {
   }
 
   /**
-   * Deep clone a schema
+   * Deep clone a schema, as JSON
+   *
+   * @throws SchemaError when the parts it shares would be repeated to more than 500,000 values or 50,000,000
+   * characters, when it contains itself, or when it is nested too deeply for JSON
    */
   static clone(schema: JsonSchema): JsonSchema {
-    return JSON.parse(JSON.stringify(schema));
+    return withinCallStack('The schema is nested too deeply to copy', () => {
+      try {
+        assertBoundedExpansion(schema);
+        // Read for a schema that contains itself: `JSON.stringify` names the parts of one in its error
+        jsonLength(schema, (text) => text.length);
+      } catch (error: unknown) {
+        const { message, context } = error as ParseError;
+        throw new SchemaError(`The schema cannot be copied: ${message.replace('The document', 'it')}.`, context);
+      }
+      return JSON.parse(JSON.stringify(schema));
+    });
   }
 
   /**
@@ -265,26 +380,13 @@ export class SchemaBuilder {
    */
   static removeRefs(schema: JsonSchema): JsonSchema {
     const cloned = this.clone(schema);
-    this.removeRefsRecursive(cloned);
+    const pending: unknown[] = [cloned];
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      const node = next as Record<string, unknown>;
+      if (node['$ref']) delete node['$ref'];
+      for (const value of Object.values(node)) if (isObject(value)) pending.push(value);
+    }
     return cloned;
-  }
-
-  private static removeRefsRecursive(obj: any): void {
-    /* c8 ignore next -- guard for non-object values in recursive traversal */
-    if (!obj || typeof obj !== 'object') return;
-
-    if (obj.$ref) {
-      delete obj.$ref;
-    }
-
-    for (const key in obj) {
-      if (key in obj) {
-        const value = obj[key];
-        if (value && typeof value === 'object') {
-          this.removeRefsRecursive(value);
-        }
-      }
-    }
   }
 
   /**
@@ -493,31 +595,15 @@ export class SchemaBuilder {
     if (maxDepth <= 0) return schema;
 
     const cloned = this.clone(schema);
-
-    if (cloned.oneOf) {
-      const flattened = cloned.oneOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.oneOf ? sub.oneOf : [sub];
-      });
-      cloned.oneOf = flattened as JsonSchema[];
+    // The schemas with lists still to flatten, and how many levels of each
+    const pending: { node: unknown; levels: number }[] = [{ node: cloned, levels: maxDepth }];
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      if (!isObject(next.node)) continue;
+      const node = next.node as Record<string, unknown>;
+      for (const key of ['oneOf', 'anyOf', 'allOf']) {
+        if (Array.isArray(node[key])) node[key] = flattenList(node[key], key, next.levels - 1, pending);
+      }
     }
-
-    if (cloned.anyOf) {
-      const flattened = cloned.anyOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.anyOf ? sub.anyOf : [sub];
-      });
-      cloned.anyOf = flattened as JsonSchema[];
-    }
-
-    if (cloned.allOf) {
-      const flattened = cloned.allOf.flatMap((s) => {
-        const sub = this.flatten(s as JsonSchema, maxDepth - 1);
-        return sub.allOf ? sub.allOf : [sub];
-      });
-      cloned.allOf = flattened as JsonSchema[];
-    }
-
     return cloned;
   }
 
@@ -534,12 +620,16 @@ export class SchemaBuilder {
    * itself, even when the input reuses one subschema — or one value, such as a
    * `default` that a `$ref` resolved — in several places. `options.maxNodes`
    * caps the size of that tree — a `SchemaError` is thrown as soon as it would
-   * contain more nodes (unbounded when omitted). A value nested more than 1000
-   * levels deep, or circular, cannot be a JSON value: it throws, or (a cycle)
-   * loses the reference back.
+   * contain more nodes (1,000,000 when omitted) or text. A value nested more
+   * than 1000 levels deep, or circular, cannot be a JSON value: it throws, or
+   * (a cycle) loses the reference back. So does a schema whose first
+   * `maxDepth` levels are too many for the call stack.
    */
   static truncateDepth(schema: JsonSchema, maxDepth: number, options: TruncateDepthOptions = {}): JsonSchema {
-    return truncateWithin(schema, maxDepth, truncationBudget(options.maxNodes));
+    const budget = truncationBudget(options.maxNodes);
+    return withinCallStack(`The schema is nested too deeply to cut it at depth ${maxDepth}`, () =>
+      truncateWithin(schema, maxDepth, budget),
+    );
   }
 
   /** Keys whose value is a map of schemas (JSON Schema 2020-12) */
@@ -586,7 +676,7 @@ export class SchemaBuilder {
     node: JsonSchema,
     depth: number,
     maxDepth: number,
-    budget: CopyBudget,
+    budget: TextBudget,
     known: TruncationNotes,
   ): JsonSchema {
     if (!node || typeof node !== 'object') {
@@ -639,6 +729,7 @@ export class SchemaBuilder {
     const childDepth = depth + 1;
     for (const key of Object.keys(copyRecord)) {
       const value = copyRecord[key];
+      chargeText(budget, key.length);
       const extension = isExtensionKey(key);
       // A specification extension the document wrote as a `$ref` is given back
       // as written (src/reference-sites.ts); `toJsonSchema` already did so for
@@ -646,18 +737,24 @@ export class SchemaBuilder {
       const ref = extension ? referenceAt(node, key, value) : undefined;
       if (ref !== undefined) {
         chargeBudget(budget, 2);
+        chargeText(budget, '$ref'.length + ref.length);
         copyRecord[key] = { $ref: ref };
         continue;
       }
       if (!isObject(value)) {
         chargeBudget(budget);
+        if (typeof value === 'string') chargeText(budget, value.length);
         continue;
       }
       const kind = depth < maxDepth ? kinds.get(key) : undefined;
       if (kind === 'map' && !Array.isArray(value)) {
         chargeBudget(budget);
         const mapped: Record<string, JsonSchema> = {};
-        for (const [name, sub] of Object.entries(value as Record<string, JsonSchema>)) {
+        const entries = Object.entries(value as Record<string, JsonSchema>);
+        // One with more entries than fit has been listed: that work counts too
+        if (budget.nodes + entries.length > budget.maxNodes) chargeBudget(budget, entries.length);
+        for (const [name, sub] of entries) {
+          chargeText(budget, name.length);
           setOwnProperty(mapped, name, this.truncateDepthRecursive(sub, childDepth, maxDepth, budget, known));
         }
         copyRecord[key] = mapped;
@@ -687,60 +784,58 @@ export class SchemaBuilder {
   // Copy-on-walk over every structural keyword (same key groups as
   // truncateDepth): `visit` transforms each node top-down and must return a
   // new node when it changes anything. The subschema of a `kept` keyword (of
-  // TRUNCATE_SCHEMA_KEYS) is left as it is.
+  // TRUNCATE_SCHEMA_KEYS) is left as it is. A node that is there several
+  // times has one copy, in `copies` by the node: a dereferenced document
+  // shares its schemas, and they can contain themselves.
   private static walkCopy(
-    node: JsonSchema,
+    root: JsonSchema,
     visit: (node: JsonSchema) => JsonSchema,
-    kept: ReadonlySet<string> = new Set(),
-    seen = new Map<JsonSchema, JsonSchema>(),
+    { kept = new Set(), copies = new Map() }: { kept?: ReadonlySet<string>; copies?: Map<unknown, JsonSchema> } = {},
   ): JsonSchema {
-    /* c8 ignore next -- guard for boolean/degenerate schemas in recursive traversal */
-    if (!node || typeof node !== 'object') return node;
-    // Circular/shared nodes reuse the copy already produced — the public
-    // trimming statics accept raw dereferenced documents, which can be cyclic.
-    const existing = seen.get(node);
-    if (existing) return existing;
+    // The schemas still to copy, each where its copy goes. The last one is next
+    const places: { container: Record<string, unknown>; key: string }[] = [];
+    const result: Record<string, unknown> = { root };
+    places.push({ container: result, key: 'root' });
+    for (let place = places.pop(); place; place = places.pop()) {
+      const node = place.container[place.key];
+      // Anything else is no schema and stays: a boolean, a list of names in `dependencies`
+      if (!isSchemaNode(node)) continue;
+      const known = copies.get(node);
+      const copy = (known ?? visit({ ...node })) as Record<string, unknown>;
+      setOwnProperty(place.container, place.key, copy);
+      if (known) continue;
+      copies.set(node, copy as JsonSchema);
 
-    const copy = visit({ ...node }) as Record<string, unknown>;
-    seen.set(node, copy as JsonSchema);
-
-    for (const key of this.TRUNCATE_MAP_KEYS) {
-      const value = copy[key];
-      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-        const mapped: Record<string, JsonSchema> = {};
-        for (const [name, sub] of Object.entries(value as Record<string, JsonSchema>)) {
-          setOwnProperty(mapped, name, this.walkCopy(sub, visit, kept, seen));
-        }
-        copy[key] = mapped;
+      const below: typeof places = [];
+      for (const [key, kind] of this.TRUNCATE_KEY_KINDS) {
+        const value = copy[key];
+        if (!isObject(value) || kept.has(key)) continue;
+        if (Array.isArray(value) ? kind !== 'map' : kind === 'map') {
+          const container = (Array.isArray(value) ? value.slice() : { ...value }) as Record<string, unknown>;
+          copy[key] = container;
+          for (const name of Object.keys(container)) below.push({ container, key: name });
+        } else if (kind === 'schema') below.push({ container: copy, key });
       }
+      for (const next of below.reverse()) places.push(next);
     }
-    for (const key of this.TRUNCATE_SCHEMA_KEYS) {
-      if (kept.has(key)) continue;
-      const value = copy[key];
-      if (Array.isArray(value)) {
-        copy[key] = value.map((item) => this.walkCopy(item as JsonSchema, visit, kept, seen));
-      } else if (value !== null && typeof value === 'object') {
-        copy[key] = this.walkCopy(value as JsonSchema, visit, kept, seen);
-      }
-    }
-    for (const key of this.TRUNCATE_LIST_KEYS) {
-      const value = copy[key];
-      if (Array.isArray(value)) {
-        copy[key] = value.map((member) => this.walkCopy(member as JsonSchema, visit, kept, seen));
-      }
-    }
-
-    return copy as JsonSchema;
+    return result['root'] as JsonSchema;
   }
 
   /**
    * Limit every object node to its first `max` properties (declaration
    * order). Dropped properties are pruned from `required` and counted in a
-   * note appended to the node's description.
+   * note appended to the node's description. The result accepts every value
+   * `schema` accepts: with the properties of a node goes what would refuse
+   * them, an `additionalProperties` or `unevaluatedProperties` that is `false`
+   * or a schema, and above it what would refuse more once it accepts more, as
+   * when a depth is cut: a `not`, an `if`, a `maxContains`, `unevaluated*`, and
+   * a `oneOf` is read as `anyOf`.
    */
   static limitProperties(schema: JsonSchema, max: number): JsonSchema {
     const bound = Number.isFinite(max) ? Math.max(1, Math.floor(max)) : Number.MAX_SAFE_INTEGER;
-    return this.walkCopy(schema, (node) => {
+    const limited: JsonSchema[] = [];
+    const copies = new Map<unknown, JsonSchema>();
+    const limit = (node: JsonSchema): JsonSchema => {
       const properties = node.properties;
       if (!properties || typeof properties !== 'object') return node;
       const entries = Object.entries(properties);
@@ -761,11 +856,17 @@ export class SchemaBuilder {
         }
       }
       next.description = node.description ? `${node.description} ${note}` : note;
-      // The omitted properties stay allowed
-      if (next.additionalProperties === false) delete next.additionalProperties;
-      if (next.unevaluatedProperties === false) delete next.unevaluatedProperties;
+      // The omitted properties stay allowed, whatever their values
+      for (const key of ['additionalProperties', 'unevaluatedProperties'] as const) {
+        const rest = next[key];
+        if (rest === false || (isObject(rest) && Object.keys(rest).length > 0)) delete next[key];
+      }
+      limited.push(next);
       return next;
-    });
+    };
+    const result = this.walkCopy(schema, limit, { copies });
+    keepAcceptingAbove(limited, copies.values());
+    return result;
   }
 
   /**
@@ -804,7 +905,7 @@ export class SchemaBuilder {
       else delete next.required;
       return next;
     };
-    const result = this.walkCopy(schema, omitMarked, NEGATED_OR_CONDITIONAL_KEYWORDS);
+    const result = this.walkCopy(schema, omitMarked, { kept: NEGATED_OR_CONDITIONAL_KEYWORDS });
     if (marks.lost) recordLostExamples(result);
     return result;
   }

@@ -38,7 +38,7 @@ import { readParameterContent, refusesBody, requestBodyMediaType } from './param
 import { readStatusKey, responseMediaType } from './response-builder';
 import { localReadings, referenceFollower } from './base-uri';
 import { PointerTargets, throughReferences, type Route } from './pointer-targets';
-import { writtenDocument, type WrittenDocument } from './reference-sites';
+import { isExtensionKey, writtenDocument, type WrittenDocument } from './reference-sites';
 import { RepeatedEntries } from './repeated-entries';
 import { hasRule, readKeywords } from './schema-keywords';
 import { recursiveSchemas, type SchemaNode } from './schema-recursion';
@@ -186,6 +186,7 @@ class SchemaWalk {
     const layout = resolveOperationLayout(detectSpecVersion(this.root.value));
     const paths = this.child(this.root, 'paths');
     for (const path of keysOf(paths)) {
+      if (isExtensionKey(path)) continue;
       const item = this.child(paths, path);
       if (isReferenceObject(item.value) || !this.first(item.value, 'path item')) continue;
       const { operations } = listOperations(item.value, { layout });

@@ -1,7 +1,10 @@
+import { fromArazzo } from '../arazzo';
 import { OpenAPIToolGenerator } from '../generator';
+import { lintDocument } from '../lint';
 import { dottedNaming } from '../naming-presets';
 import { operationTextDiagnostics, readOperationFields } from '../operation-fields';
 import type { GenerateOptions, LoadOptions, McpOpenAPITool } from '../types';
+import { Validator } from '../validator';
 
 const PET = '/paths/~1pets~1{id}/get';
 
@@ -431,11 +434,10 @@ describe('a security field of another type than the specification gives it', () 
     const { tool, findings } = await generate(document);
     expect(tool.mapper.find(({ security }) => security?.scheme === 'token')?.security?.httpScheme).toBe('bearer');
     const rule = 'The scheme of security scheme "token" must be a string, found';
-    expect(findings).toEqual(
-      scheme === 0 || scheme === false
-        ? [wrongType('/components/securitySchemes/token/scheme', `${rule} ${scheme}; it is read as absent, which is bearer`)]
-        : [],
-    );
+    const found = scheme === '' ? '""' : scheme;
+    expect(findings).toEqual([
+      wrongType('/components/securitySchemes/token/scheme', `${rule} ${found}; it is read as absent, which is bearer`),
+    ]);
   });
 });
 
@@ -578,5 +580,55 @@ describe('paths that is no object', () => {
   it('is no finding when it is absent', async () => {
     const { tools, findings } = await generate(documentWith({}, { openapi: '3.1.0', root: { paths: undefined } }));
     expect([tools, findings]).toEqual([[], []]);
+  });
+});
+
+describe('a specification extension of the Paths Object', () => {
+  const responses = { 200: { description: 'OK' } };
+  const get = { operationId: 'readShared', summary: 'Read', responses };
+  const info = { title: 'Pets', version: '1' };
+  const versions = [{ swagger: '2.0', host: 'api.example.com' }, { openapi: '3.0.3' }, { openapi: '3.1.0' }, { openapi: '3.2.0' }];
+  const extensions = ['team', 0, null, ['team'], { name: 'team' }, { get, parameters: 'none', servers: 1 }, { $ref: '#/nowhere' }];
+
+  it.each(versions)('is no path in %j, whatever it holds', async (version) => {
+    for (const extension of extensions) {
+      const document = { ...version, info, paths: { 'x-team': extension, '/pets': { get: { ...get, operationId: 'pets' } } } };
+      expect((await new Validator().validate(document)).errors).toBeUndefined();
+      expect(JSON.stringify(lintDocument(document as never))).not.toContain('x-team');
+
+      const { tools, findings } = await generate(document, {}, {});
+      expect(tools.map(({ name }) => name)).toEqual(['pets']);
+      expect(JSON.stringify(findings)).not.toContain('x-team');
+      const generator = await OpenAPIToolGenerator.fromJSON(document);
+      await expect(generator.generateTool('x-team', 'get')).rejects.toThrow('Operation not found: GET x-team');
+    }
+  });
+
+  it('leaves a document without another path one without paths', async () => {
+    const { valid, warnings } = await new Validator().validate({ openapi: '3.1.0', info, paths: { 'x-team': { get } } });
+    expect([valid, warnings?.map(({ code }) => code)]).toEqual([true, ['NO_PATHS', 'NO_SERVERS']]);
+  });
+
+  it('keeps any other key without a slash an error', async () => {
+    const { errors } = await new Validator().validate({ openapi: '3.1.0', info, paths: { X: {}, 'pets-x-': {}, x: {} } });
+    expect(errors?.map(({ code }) => code)).toEqual(['INVALID_PATH_FORMAT', 'INVALID_PATH_FORMAT', 'INVALID_PATH_FORMAT']);
+  });
+
+  it('can hold a path item that a path names, which a workflow finds by its operationId', async () => {
+    const document = { openapi: '3.1.0', info, servers: [{ url: 'http://127.0.0.1' }], paths: { 'x-item': { get }, '/pets': { $ref: '#/paths/x-item' } } };
+    const { tools } = await generate(document, {}, {});
+    expect(tools.map(({ name, metadata }) => [name, metadata.path])).toEqual([['readShared', '/pets']]);
+
+    const workflow = (step: object) => ({
+      arazzo: '1.0.1',
+      info,
+      sourceDescriptions: [{ name: 'pets', url: 'https://api.example.com/pets.json', type: 'openapi' }],
+      workflows: [{ workflowId: 'read', steps: [{ stepId: 'one', ...step }] }],
+    });
+    const [tool] = await fromArazzo(workflow({ operationId: 'readShared' }) as never, { sources: { pets: document as never } });
+    expect(tool.metadata.workflow?.steps[0]).toMatchObject({ path: '/pets', method: 'get' });
+
+    const byPath = workflow({ operationPath: '{$sourceDescriptions.pets.url}#/paths/x-item/get' });
+    await expect(fromArazzo(byPath as never, { sources: { pets: document as never } })).rejects.toThrow('Operation not found: GET x-item');
   });
 });

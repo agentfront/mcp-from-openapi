@@ -1,11 +1,19 @@
-import type { ParameterMapper, SecurityParameterInfo } from './types';
+import type { ParameterMapper, SecurityParameterInfo, SecurityRequirement, ToolMetadata } from './types';
+import { setOwnProperty } from 'openapi-spec';
+import { RequestBuildError } from './errors';
 import {
   assertCookieName,
   assertCookieValue,
+  assertHeaderOfTool,
   assertHeaderSafe,
+  assertMapper,
+  assertWellFormed,
   clientCertificatesOf,
   entriesByAlternative,
+  isPrimitive,
+  kindOf,
 } from './request-builder';
+import { shown } from './request-url';
 
 /**
  * Context for resolving security parameters
@@ -202,6 +210,38 @@ export interface ResolvedSecurity {
   };
 }
 
+/**
+ * A credential of the host as text, `undefined` for none. An object or a function has no text that is one: it is refused,
+ * rather than sent as `[object Object]`.
+ */
+function credentialText(value: unknown, { scheme }: SecurityParameterInfo): string | undefined {
+  if (!value) return undefined;
+  if (isPrimitive(value)) return String(value);
+  throw new RequestBuildError(
+    `The credential of security scheme '${shown(scheme)}' must be a string; received ${kindOf(value)}`,
+    { scheme },
+    'UNSUPPORTED_VALUE',
+  );
+}
+
+/**
+ * Refuses a cookie of the host that would end its pair in the Cookie header. A space, a quote and a comma in a value stay:
+ * the host knows its server.
+ */
+function assertHostCookie(name: string, value: unknown): void {
+  if (!/^[\x21-\x2b\x2d-\x3a\x3c\x3e-\x7e\x80-\xff]+$/.test(name)) {
+    throw new RequestBuildError(`Cookie '${shown(name)}' cannot be sent: its name in the context is not a valid cookie name`, { cookie: name }, 'INVALID_COOKIE_NAME');
+  }
+  // eslint-disable-next-line no-control-regex
+  if ((value ?? '') !== '' && (!isPrimitive(value) || /[\x00-\x1f\x7f;]|[^\x00-\xff]/.test(String(value)))) {
+    throw new RequestBuildError(
+      `Cookie '${shown(name)}' cannot be sent: its value in the context has characters that break the Cookie header`,
+      { cookie: name },
+      'INVALID_COOKIE_VALUE',
+    );
+  }
+}
+
 /** `record[key]` when it is an own, non-empty value: a key such as `constructor` is never read from the prototype */
 function ownValue(record: Record<string, string> | undefined, key: string | undefined): string | undefined {
   if (record === undefined || key === undefined || !Object.hasOwn(record, key)) return undefined;
@@ -320,19 +360,23 @@ export class SecurityResolver {
 
       // A value that cannot be sent there is refused, as buildHttpRequest refuses it
       if (mapper.type === 'header') {
+        assertHeaderOfTool(mapper);
         assertHeaderSafe(headerName, authValue);
-        resolved.headers[headerName] = authValue;
+        setOwnProperty(resolved.headers, headerName, authValue);
       } else if (mapper.type === 'query') {
-        resolved.query[headerName] = authValue;
+        // Any other character can be sent, percent-encoded by who writes the query
+        assertWellFormed(authValue, headerName, 'query');
+        setOwnProperty(resolved.query, headerName, authValue);
       } else if (mapper.type === 'cookie') {
         assertCookieName(headerName);
         assertCookieValue(headerName, authValue);
-        resolved.cookies[headerName] = authValue;
+        setOwnProperty(resolved.cookies, headerName, authValue);
       }
     }
 
     // Add context cookies if available
     if (context.cookies) {
+      for (const [name, value] of Object.entries(context.cookies)) assertHostCookie(name, value);
       resolved.cookies = { ...resolved.cookies, ...context.cookies };
     }
 
@@ -350,6 +394,7 @@ export class SecurityResolver {
    * entry, which `signRequest` signs), whether each is filled, and the entries a call applies (`appliedEntries`).
    */
   private async credentials(mappers: ParameterMapper[], context: SecurityContext) {
+    assertMapper(mappers);
     const entries = mappers.filter((mapper) => mapper.security !== undefined).flatMap(perAlternative);
     const fallbackApiKey = singleApiKeyScheme(mappers);
     const values = new Map<ParameterMapper, string | undefined>();
@@ -360,8 +405,8 @@ export class SecurityResolver {
     }
     // A signature entry is filled by signRequest, which needs a signatureGenerator
     const filled = (entry: ParameterMapper): boolean =>
-      this.isSignatureBasedAuth(entry.security!) ? context.signatureGenerator !== undefined : Boolean(values.get(entry));
-    const applied = appliedEntries(entries, filled, context.clientCertificate !== undefined);
+      this.isSignatureBasedAuth(entry.security!) ? Boolean(context.signatureGenerator) : Boolean(values.get(entry));
+    const applied = appliedEntries(entries, filled, Boolean(context.clientCertificate));
     return { entries, values, filled, applied };
   }
 
@@ -405,7 +450,7 @@ export class SecurityResolver {
     if (context.customResolver) {
       const customValue = await context.customResolver(security);
       if (customValue !== undefined) {
-        return customValue;
+        return credentialText(customValue, security);
       }
     }
 
@@ -413,7 +458,7 @@ export class SecurityResolver {
     if (security.type === 'http') {
       return this.resolveHttpAuth(security, context);
     } else if (security.type === 'apiKey') {
-      return this.resolveApiKey(security, context, fallbackApiKey);
+      return credentialText(this.resolveApiKey(security, context, fallbackApiKey), security);
     } else if (security.type === 'oauth2' || security.type === 'openIdConnect') {
       return this.resolveOAuth2(security, context);
     }
@@ -432,13 +477,13 @@ export class SecurityResolver {
 
     switch (scheme) {
       case 'bearer':
-        return this.resolveBearerAuth(context);
+        return this.resolveBearerAuth(security, context);
 
       case 'basic':
-        return this.resolveBasicAuth(context);
+        return this.resolveBasicAuth(security, context);
 
       case 'digest':
-        return this.resolveDigestAuth(context);
+        return this.resolveDigestAuth(security, context);
 
       /* c8 ignore next -- hoba is part of the same fall-through as mutual/negotiate/vapid/scram */
       case 'hoba':
@@ -448,7 +493,7 @@ export class SecurityResolver {
       case 'scram':
         // These schemes typically require custom implementation
         // Try custom headers or signature generator
-        return this.resolveCustomHttpScheme(scheme, security, context);
+        return credentialText(this.resolveCustomHttpScheme(scheme, security, context), security);
 
       default:
         // Unknown scheme - try custom resolver
@@ -459,8 +504,8 @@ export class SecurityResolver {
   /**
    * Resolve Bearer token authentication
    */
-  private resolveBearerAuth(context: SecurityContext): string | undefined {
-    const token = context.jwt;
+  private resolveBearerAuth(security: SecurityParameterInfo, context: SecurityContext): string | undefined {
+    const token = credentialText(context.jwt, security);
     if (!token) return undefined;
     return `Bearer ${token}`;
   }
@@ -468,8 +513,8 @@ export class SecurityResolver {
   /**
    * Resolve Basic authentication
    */
-  private resolveBasicAuth(context: SecurityContext): string | undefined {
-    const credentials = context.basic;
+  private resolveBasicAuth(security: SecurityParameterInfo, context: SecurityContext): string | undefined {
+    const credentials = credentialText(context.basic, security);
     if (!credentials) return undefined;
     return `Basic ${credentials}`;
   }
@@ -477,9 +522,10 @@ export class SecurityResolver {
   /**
    * Resolve Digest authentication
    */
-  private resolveDigestAuth(context: SecurityContext): string | undefined {
+  private resolveDigestAuth(security: SecurityParameterInfo, context: SecurityContext): string | undefined {
     const digest = context.digest;
-    if (!digest) return undefined;
+    // Digest authentication is of a user: without a name there are no credentials
+    if (!digest?.username) return undefined;
 
     // SECURITY: digest field values are interpolated into a single header line.
     // Strip CR/LF (header/response-splitting) and backslash-escape `"` so a value
@@ -488,8 +534,8 @@ export class SecurityResolver {
     // Backslashes are escaped FIRST — otherwise a value ending in `\` turns
     // our escaped closing quote into a literal and breaks out of the field.
     const quoted = (v: string): string =>
-      String(v).replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const token = (v: string): string => String(v).replace(/[\r\n",]/g, '');
+      credentialText(v, security)!.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const token = (v: string): string => credentialText(v, security)!.replace(/[\r\n",]/g, '');
 
     // Build digest auth header
     const parts: string[] = [
@@ -539,7 +585,7 @@ export class SecurityResolver {
     security: SecurityParameterInfo,
     context: SecurityContext
   ): string | undefined {
-    const token = context.oauth2Token;
+    const token = credentialText(context.oauth2Token, security);
     if (!token) return undefined;
 
     // OAuth2 tokens are typically formatted as "Bearer {token}"
@@ -551,19 +597,30 @@ export class SecurityResolver {
    *
    * @param mappers - Parameter mappers from the tool definition
    * @param context - Security context with auth values
+   * @param metadata - The metadata of the tool. A tool that needs a client certificate and nothing else has no
+   * credential entry in its mapper: only its metadata says so
    * @returns Array of missing security scheme names
    */
   async checkMissingSecurity(
     mappers: ParameterMapper[],
-    context: SecurityContext
+    context: SecurityContext,
+    metadata: Pick<ToolMetadata, 'security' | 'securityAlternatives'> = {},
   ): Promise<string[]> {
     const { entries, applied, filled } = await this.credentials(mappers, context);
     // A choice is satisfied by one alternative, or by none when one is empty
     const choice = entries.some((entry) => entry.security!.alternatives !== undefined);
     if (choice && (applied !== undefined || entries.some((entry) => entry.security!.optional))) return [];
+    const hasCertificate = Boolean(context.clientCertificate);
+    const needsNoMore = (alternative: SecurityRequirement[]): boolean =>
+      alternative.every(({ type }) => hasCertificate && type === 'mutualTLS');
+    if (metadata.securityAlternatives?.some(needsNoMore)) return [];
     const unfilled = entries.filter((entry) => !filled(entry)).map((entry) => entry.security!.scheme);
-    const certificates = context.clientCertificate ? [] : clientCertificatesOf(entries).map((certificate) => certificate.scheme);
-    return [...new Set([...unfilled, ...certificates])];
+    if (hasCertificate) return [...new Set(unfilled)];
+    const certificates = [
+      ...clientCertificatesOf(entries),
+      ...(metadata.security ?? []).filter(({ type }) => type === 'mutualTLS'),
+    ];
+    return [...new Set([...unfilled, ...certificates.map(({ scheme }) => scheme)])];
   }
 
   /**
@@ -600,10 +657,12 @@ export class SecurityResolver {
     context: SecurityContext,
     resolved?: ResolvedSecurity,
   ): Promise<Record<string, string>> {
+    assertMapper(mappers);
     const headers: Record<string, string> = { ...signatureData.headers };
 
     if (!context.signatureGenerator) {
-      throw new Error('Signature-based auth required but no signatureGenerator provided');
+      if (!mappers.some(({ security }) => security && this.isSignatureBasedAuth(security))) return headers;
+      throw new RequestBuildError('Signature-based auth required but no signatureGenerator provided');
     }
 
     for (const mapper of await this.entriesToSign(mappers, context, resolved)) {
@@ -612,11 +671,20 @@ export class SecurityResolver {
       }
 
       // Call signature generator
-      const signature = await context.signatureGenerator(signatureData, mapper.security!);
+      const signature = credentialText(await context.signatureGenerator(signatureData, mapper.security!), mapper.security!);
+      if (signature === undefined) {
+        throw new RequestBuildError(
+          `The signatureGenerator gives no signature for security scheme '${shown(mapper.security!.scheme)}'`,
+          { scheme: mapper.security!.scheme },
+          'UNSUPPORTED_VALUE',
+        );
+      }
 
       // Add signature to appropriate location
       if (mapper.type === 'header') {
-        headers[mapper.key] = signature;
+        assertHeaderOfTool(mapper);
+        assertHeaderSafe(mapper.key, signature);
+        setOwnProperty(headers, mapper.key, signature);
       }
       // Note: Query/cookie signatures would be handled differently
     }

@@ -43,6 +43,7 @@ Out of the box, the following are blocked:
 | `172.16.0.0/12` | RFC 1918 private range |
 | `192.168.0.0/16` | RFC 1918 private range |
 | `169.254.0.0/16` | Link-local / cloud metadata (AWS, GCP) |
+| `168.63.129.16` | The service Azure gives each virtual machine (WireServer) |
 | `0.0.0.0` | Unspecified address |
 | `metadata.google.internal` | GCP metadata endpoint |
 | `::1` | IPv6 loopback |
@@ -52,7 +53,7 @@ Out of the box, the following are blocked:
 
 Bracketed IPv6 forms (`[::1]`, `[fd00:...]`, `[fe80:...]`) are also blocked.
 
-IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges above, because a NAT64 gateway, 6to4 relay, or dual-stack host may carry them to that IPv4 target:
+IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges above, because a NAT64 gateway, a 6to4 or Teredo relay, or a dual-stack host may carry them to that IPv4 target:
 
 | Form | Example | Embedded IPv4 |
 |------|---------|---------------|
@@ -61,6 +62,10 @@ IPv6 addresses that embed an IPv4 address are checked against the IPv4 ranges ab
 | IPv4-compatible (`::/96`, deprecated) | `::7f00:1` | `127.0.0.1` |
 | NAT64 well-known prefix (`64:ff9b::/96`) | `64:ff9b::a9fe:a9fe` | `169.254.169.254` |
 | 6to4 (`2002::/16`) | `2002:c0a8:101::1` | `192.168.1.1` |
+| Teredo (`2001::/32`): the client, inverted, and its server | `2001:0:808:808:0:63bf:80ff:fffe` | `127.0.0.1`, `8.8.8.8` |
+| ISATAP (`<any prefix>:0:5efe:a.b.c.d`, or `:200:5efe:`) | `2001:db8::5efe:a00:1` | `10.0.0.1` |
+
+A NAT64 gateway can also use a prefix of the network it is in. An address with such a prefix looks like any other, so when your network has one, add it to what your egress rules refuse.
 
 ### Hostname Matching
 
@@ -74,7 +79,7 @@ Hostnames are compared in a normalized form: lowercase, with trailing root dots 
 
 ## Configuration
 
-Use `RefResolutionOptions` in `LoadOptions` to customize behavior:
+Use `RefResolutionOptions` in `LoadOptions` to customize behavior. A list that is no array of strings (a `Set`, a text), or a switch that is no boolean (the text `"false"`), is a `LoadError` that names the option, before anything is read:
 
 ### Restrict to Specific Hosts
 
@@ -167,7 +172,7 @@ Every network fetch -- the spec URL in `fromURL` and each external `$ref` -- the
 
 If your spec host redirects to a different origin that also needs credentials, load the final URL directly, or pass `followRedirects: false` to stop at the redirect.
 
-Connection pinning needs Node's `node:http`/`node:https`. On runtimes without them (Web/edge), and whenever you pass a custom `fetchImpl` to `safeFetch`, only the pre-fetch checks apply. For untrusted input there, combine `allowedHosts` with network egress controls.
+Connection pinning needs Node's `node:http`/`node:https`. On runtimes without them (Web/edge), and whenever you pass a custom `fetchImpl` to `safeFetch`, only the pre-fetch checks apply, and the limits on the size (`maxResponseBytes`) and the time (`timeoutMs`) of each response, its body included. For untrusted input there, combine `allowedHosts` with network egress controls.
 
 ---
 
@@ -324,7 +329,7 @@ Failed to dereference OpenAPI document: Cannot read $ref "<reference>" [at "<poi
   - user information, shown as `***`, also where resolving moved it into a path (percent-encoded or not). Of a reference that holds more than 16 user names nothing else is shown;
   - the process working directory, shown as `<working directory>/`, and the folders above it, shown as `<working directory>/../`.
   A name that resolves to an internal address is refused without naming the address. `at "<pointer>"` says where the reference is in its document, which is not always the one being loaded.
-- Each quoted part is cut at 256 characters and written with control and bidirectional characters escaped, because the document controls all of them, in the message and in `error.context` alike.
+- Each quoted part is cut at 256 characters and written with control, bidirectional and invisible characters escaped, because the document controls all of them, in the message and in `error.context` alike.
 - The `<hint>` appears only when the document has no base URI and the reference is relative.
 - When several references cannot be read, the one named is the first in document order (the entry document depth first, then each referenced document as it is read), whatever order the network or the disk answers in.
 - When any read or parse fails (a refused or unreadable reference, or a referenced document that is neither JSON nor YAML), no new read is started, and the rejection settles only after the reads already started have ended. A failed dereference (the `ParseError` of `generateTools()` or `initialize()`, or the `UNREADABLE_REFERENCE` of `validate()`) therefore leaves no request or file read running, and no further reference is read after it. The cost is time: a failure can wait for a slow read that was already in flight, at most `LoadOptions.timeout` for an HTTP one (a slow `/a.json` of 3 s with `timeout: 800` rejected after 831 ms).
@@ -359,7 +364,7 @@ try {
 | `too-large` | The response or local file exceeds 10 MiB (`Response body exceeds 10485760 bytes`), or the referenced documents read hold more than `refResolution.maxTotalBytes` together (default 100 MiB) | Raise `maxTotalBytes` for the second |
 | `timeout` | No answer within `LoadOptions.timeout` (`no answer within 300 ms (LoadOptions.timeout)`), or reading every referenced document takes longer than ten times it | Raise `timeout` |
 | `response` | The server answered with a failure status (`the server answered 404 "Not Found"`). A redirect is not followed for a `$ref`, so a `302` is this too | Fix the reference or the server |
-| `fetch-failed` | The fetch failed for another reason (`connect ECONNREFUSED 127.0.0.1:8080`) | |
+| `fetch-failed` | The fetch failed for another reason: `the request failed (ECONNREFUSED)` with the code of the system or of TLS, without the address that the name led to | |
 | `file-error` | A local file cannot be read (`the file cannot be read (ENOENT)`), is not a regular file, or is named by a `file:` URL with a host | |
 | `missing-target` | A pointer leads nowhere: in the document itself (a reference by its own URI, see [above](#references-to-the-document-itself)), in a referenced document (`Missing $ref pointer "#/nothing". Token "nothing" does not exist.`), or a plain-name fragment | Fix the pointer |
 | `invalid-document` | A referenced document is not JSON or YAML | |
@@ -411,26 +416,28 @@ What it can do is make the library fetch public `http` and `https` URLs of its c
 
 **A relative reference adds no new reach.** Resolving a reference against a base produces an absolute URL that passes the same checks as an absolute `$ref`, and any absolute `$ref` in the document could already name that URL. One thing behaves differently than before because a base now exists: **a document read with `fromURL` has its relative references fetched from its own location under the default options**, where they used to fail (they were read as local files and refused). A document with no retrieval URI and an absolute `$self` (a `fromJSON` document, say) now resolves its relative references against that `$self` too, where it used to resolve them against the working directory. Both are requests the document could already have caused with an absolute `$ref`, through every gate above. A `$self` does not change anything for a document read with `fromFile` or `fromURL`, or one given a `documentUri`.
 
-### Residual risk: `file` and a document from the network
+### Residual risk: `file` and a document you pass as text
 
-With `file` allowed, **a document fetched from the network can read local files through an absolute `file:` reference**. The base only decides what a relative reference means, so it does not help: an absolute reference ignores it.
+A document that came over the network reads no local file, whatever `allowedProtocols` holds: one read with `fromURL` (unless you give it a `file:` `documentUri`, which says that it stands in that folder), one given an http(s) `documentUri`, and one that a `$ref` led to. An absolute `file:` reference in it fails the load (`Cannot resolve local file "file:///..." from remote schema "https://..."`).
+
+The library cannot know where the text or the object came from that you pass to `fromYAML` or `fromJSON`. With `file` allowed, **such a document can read local files through an absolute `file:` reference**. The base only decides what a relative reference means, so it does not help: an absolute reference ignores it.
 
 ```typescript
-// The document served at https://specs.example.com/openapi.json contains:
+// The text was uploaded by a user, and contains:
 //   { "$ref": "file:///home/dev/.config/app/secrets.json" }
-const generator = await OpenAPIToolGenerator.fromURL("https://specs.example.com/openapi.json", {
+const generator = await OpenAPIToolGenerator.fromYAML(uploaded, {
   refResolution: { allowedProtocols: ["https", "file"] },
 });
 const [tool] = await generator.generateTools();
 tool.outputSchema; // holds the contents of /home/dev/.config/app/secrets.json
 ```
 
-The same happens with `fromJSON` and `fromYAML`. The contents of a JSON or YAML file become part of the dereferenced document and so of the generated tools, and a file that is neither (a text file) becomes a character-indexed object. This predates base URIs: `file` has always been a global switch, not scoped to documents read from disk.
+The contents of a JSON or YAML file become part of the dereferenced document and so of the generated tools. So does the text of any other text file, as a string (`"description": { "$ref": "intro.md" }` is a way to use one): what can be read this way is every text file that the process can read.
 
 What to do:
 
 - **Do not allow `file` for documents you do not control.** The default options and `secureDefaults` never read a local file.
-- Use one generator configuration per kind of source: allow `file` only for documents you read yourself with `fromFile` from a directory you trust, and load documents that come from the network or from users with the options you would use for any untrusted spec.
+- Use one generator configuration per kind of source: allow `file` only for documents you read yourself with `fromFile` from a directory you trust, and load documents that come from the network or from users with the options you would use for any untrusted spec. Pass the URL of a document you fetched yourself as `documentUri`.
 - If you must process an untrusted multi-file spec, bundle it into one document in a step that cannot see your filesystem, and give the library that one document.
 
 A `fromJSON` or `fromYAML` document with `file` allowed reads files relative to the working directory, as before (or next to a `file:` `documentUri`, or `file:` `$self`, when it has one), so apply the same rule to documents you assemble from user input.

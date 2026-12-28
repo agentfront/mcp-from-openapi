@@ -8,6 +8,7 @@
  * servers SHOULD NOT elicit secrets over untrusted paths; prefer dedicated
  * credential flows where available.
  */
+import { describeValue } from 'openapi-spec';
 import type { McpOpenAPITool, SecurityParameterInfo } from './types';
 
 /** A flat string property in an elicitation `requestedSchema`. */
@@ -51,6 +52,35 @@ interface SecuritySource {
   apiKeyIn?: string;
 }
 
+/** The longest name of a document a prompt quotes, and the longest list of scopes it shows */
+const MAX_QUOTED_LENGTH = 128;
+const MAX_SCOPES_LENGTH = 1_024;
+
+/** A name of the document as a prompt shows it: in quotes, cut and escaped, so a reader sees where it ends */
+function quoted(name: string): string {
+  return describeValue(name, MAX_QUOTED_LENGTH);
+}
+
+/** A word of the document that stands without quotes when it is one (`bearer`, `JWT`, `Personal access token`) */
+function word(text: string): string {
+  return /^[\w+/ -]{1,40}$/.test(text) ? text : quoted(text);
+}
+
+/** The scopes in a sentence of their own: a scope of RFC 6749 has no space and no quote, so one stands as it is */
+function scopesSentence(scopes: readonly string[] | undefined): string {
+  if (!scopes || scopes.length === 0) return '';
+  const shown: string[] = [];
+  let length = 0;
+  for (const scope of scopes) {
+    const text = /^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/.test(scope) ? scope : quoted(scope);
+    length += text.length + 2;
+    if (length > MAX_SCOPES_LENGTH) break;
+    shown.push(text);
+  }
+  if (shown.length < scopes.length) shown.push(`and ${scopes.length - shown.length} more`);
+  return ` Scopes: ${shown.join(', ')}.`;
+}
+
 function buildElicitation(source: SecuritySource): SecurityElicitation | undefined {
   const { scheme, type } = source;
   if (type === 'http') {
@@ -58,7 +88,7 @@ function buildElicitation(source: SecuritySource): SecurityElicitation | undefin
     if (httpScheme === 'basic' || httpScheme === 'digest') {
       return {
         scheme,
-        message: `Provide HTTP ${httpScheme} credentials for "${scheme}".`,
+        message: `Provide HTTP ${httpScheme} credentials for ${quoted(scheme)}.`,
         requestedSchema: {
           type: 'object',
           properties: {
@@ -69,14 +99,14 @@ function buildElicitation(source: SecuritySource): SecurityElicitation | undefin
         },
       };
     }
-    const format = source.bearerFormat ? ` (${source.bearerFormat})` : '';
+    const format = source.bearerFormat ? ` (${word(source.bearerFormat)})` : '';
     return {
       scheme,
-      message: `Provide the ${httpScheme} token for "${scheme}".`,
+      message: `Provide the ${word(httpScheme)} token for ${quoted(scheme)}.`,
       requestedSchema: {
         type: 'object',
         properties: {
-          token: { type: 'string', title: 'Token', description: `HTTP ${httpScheme} authentication token${format}.` },
+          token: { type: 'string', title: 'Token', description: `HTTP ${word(httpScheme)} authentication token${format}.` },
         },
         required: ['token'],
       },
@@ -87,21 +117,21 @@ function buildElicitation(source: SecuritySource): SecurityElicitation | undefin
     const location = source.apiKeyIn ?? 'header';
     return {
       scheme,
-      message: `Provide the API key for "${scheme}".`,
+      message: `Provide the API key for ${quoted(scheme)}.`,
       requestedSchema: {
         type: 'object',
         properties: {
-          apiKey: { type: 'string', title: 'API key', description: `API key "${keyName}" sent via ${location}.` },
+          apiKey: { type: 'string', title: 'API key', description: `API key ${quoted(keyName)} sent via ${word(location)}.` },
         },
         required: ['apiKey'],
       },
     };
   }
   if (type === 'oauth2' || type === 'openIdConnect') {
-    const scopes = source.scopes && source.scopes.length > 0 ? ` Scopes: ${source.scopes.join(', ')}.` : '';
+    const scopes = scopesSentence(source.scopes);
     return {
       scheme,
-      message: `Provide an OAuth2 access token for "${scheme}".${scopes}`,
+      message: `Provide an OAuth2 access token for ${quoted(scheme)}.${scopes}`,
       requestedSchema: {
         type: 'object',
         properties: {

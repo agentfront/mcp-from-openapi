@@ -54,7 +54,7 @@ collapseNestedUnions({ oneOf: [{ not: {} }, { type: "integer" }, { type: "string
 // { type: 'integer', description: '1 alternative schema variant(s) omitted for client compatibility: type string.' }
 ```
 
-Lossy collapses always leave a trace: omitted variants are described in the `description` and root-level variants are preserved under `x-variants`, so no information silently disappears.
+Lossy collapses always leave a trace: omitted variants are described in the `description` and root-level variants are preserved under `x-variants`, so no information silently disappears. A variant is described by its title, else its description, else its type; the notes of one schema repeat up to a million characters of these, and past that name a variant by its type or number.
 
 ## Output schemas of several responses
 
@@ -85,9 +85,9 @@ import {
 const geminiSafe = applyClientTarget(anyJsonSchema, "gemini");
 ```
 
-All transforms are pure and copy-on-write — inputs are never mutated.
+All transforms are pure and copy-on-write — inputs are never mutated. What a transform does not change, the result shares with the input, so do not write to it below the root; `inlineLocalRefs` and `applyClientTarget` copy everything. A schema that several others hold, as in a dereferenced document, is transformed once and shared in the result too, and one that contains itself does in the result as well.
 
-`inlineLocalRefs` inlines a definition once per `$ref` to it, so definitions that reference each other twice expand exponentially. Pass `{ maxNodes }` to `applyClientTarget` or `inlineLocalRefs` to cap the inlined schema (every JSON value counts; past the budget a `SchemaError` is thrown). The generator passes `maxSchemaNodes`; standalone calls are unbounded unless you pass it. Inlining nests at most 1,000 levels, counting each `$ref` hop, and throws a `SchemaError` past that.
+`inlineLocalRefs` inlines a definition once per `$ref` to it, so definitions that reference each other twice expand exponentially. `{ maxNodes }` caps the inlined schema in `applyClientTarget` and `inlineLocalRefs`: every JSON value counts, and so does text, 400 characters for each node and 10 million in any case. Past the budget a `SchemaError` is thrown. The generator passes `maxSchemaNodes`; the budget of a standalone call is 1,000,000 nodes unless you pass another, and `Infinity` turns it off. Inlining nests at most 1,000 levels, counting each `$ref` hop, and throws a `SchemaError` past that.
 
 ```typescript
 const geminiSafe = applyClientTarget(untrustedSchema, "gemini", { maxNodes: 100_000 });

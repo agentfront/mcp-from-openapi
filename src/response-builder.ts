@@ -42,6 +42,16 @@ export function readStatusKey(key: string): ResponseStatus | undefined {
   return /^[1-5]\d{2}$/.test(key) ? Number(key) : undefined;
 }
 
+/** The responses that have a status, each status once: `2XX` and `2xx` are one range, which the first of them describes */
+function byStatus(responses: ResponsesObject): Map<ResponseStatus, ResponseObject | ReferenceObject> {
+  const found = new Map<ResponseStatus, ResponseObject | ReferenceObject>();
+  for (const [key, response] of Object.entries(responses)) {
+    const status = readStatusKey(key);
+    if (status !== undefined && !found.has(status)) found.set(status, response as ResponseObject | ReferenceObject);
+  }
+  return found;
+}
+
 /** Response media types in order of preference; any other comes after these, in document order. */
 const RESPONSE_MEDIA_TYPE_PREFERENCES: readonly string[] = Object.freeze([
   'application/json',
@@ -232,10 +242,7 @@ export class ResponseBuilder {
     if (!isSpecObject(responses)) return undefined;
 
     const candidates: StreamCandidate[] = [];
-    for (const [statusCode, response] of Object.entries(responses)) {
-      if (statusCode === 'default') continue;
-      const code = readStatusKey(statusCode);
-      if (code === undefined) continue;
+    for (const [code, response] of byStatus(responses)) {
       const stream = this.streamOf(response);
       if (stream) candidates.push({ statusCode: code, ...stream });
     }
@@ -283,14 +290,8 @@ export class ResponseBuilder {
   private collectResponses(responses: ResponsesObject): ResponseCandidate[] {
     const candidates: ResponseCandidate[] = [];
 
-    for (const [statusCode, response] of Object.entries(responses)) {
-      // Skip 'default' for now, we'll handle it separately
-      if (statusCode === 'default') continue;
-
-      // An explicit code, or a range (`2XX`) kept as written, upper-cased
-      const code = readStatusKey(statusCode);
-      if (code === undefined) continue;
-
+    // 'default' is handled separately, below
+    for (const [code, response] of byStatus(responses)) {
       if (this.yieldsSchema(response)) {
         candidates.push({ statusCode: code, response });
       } else if (acceptsAnything(code, response)) {

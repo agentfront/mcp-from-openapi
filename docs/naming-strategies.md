@@ -94,7 +94,8 @@ Every tool name — whether it comes from an `operationId`, an `x-mcp`-family `n
 1. **Character set**: anything outside `[A-Za-z0-9_.-]` becomes `_`; consecutive underscores collapse; leading/trailing underscores are trimmed. `get user (v2)!` → `get_user_v2`.
 2. **Length cap**: names longer than `maxToolNameLength` (default `64`; clamped to MCP's hard limit of `128`) are truncated and given an 8-character FNV-1a hash suffix derived from the *full* original name — so truncated names stay unique and stable across regenerations: `veryLongOperation..._a1b2c3d4`.
 3. **Empty fallback**: if sanitization leaves nothing (e.g. `operationId: "!!!"`), the name becomes `tool_<hash>` seeded from the method + path.
-4. **Collision dedup** (`generateTools()` only): when two operations produce the same name (e.g. duplicate operationIds), the first keeps the clean name and later ones get a stable suffix hashed from their `method + path` — deterministic across runs and spec re-serializations.
+4. **Names every object has**: `toString`, `constructor`, `valueOf` and the other members of `Object.prototype` get a hash suffix seeded from the method + path (`constructor_1a2b3c4d`), as the official MCP SDK takes such a name for one that is registered already.
+5. **Collision dedup** (`generateTools()` only): when two operations produce the same name (e.g. duplicate operationIds), the first keeps the clean name and later ones get a stable suffix hashed from their `method + path` — deterministic across runs and spec re-serializations.
 
 Normalization is not bypassable: MCP name rules are hard client constraints (Claude/Bedrock reject or truncate names over 64 chars; the MCP spec caps names at 128 chars of that character set).
 

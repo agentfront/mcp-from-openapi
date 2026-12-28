@@ -14,7 +14,7 @@
  * @module
  */
 import { isSpecObject, setOwnProperty } from 'openapi-spec';
-import type { Place } from './places';
+import { memberOf, type Place } from './places';
 import { MAX_COPIED_VALUES, ReferenceLimitError } from './reference-limits';
 import { SeenByKeys, keysBelow, type Keys } from './reference-places';
 import { recordReferenceSite, recordReferenceValue, referenceIn } from './reference-sites';
@@ -234,7 +234,7 @@ export class MergedReferences {
     const { tokens, next, value } = pointer;
     const token = tokens[next];
     if (isObject(value)) {
-      const found = Object.hasOwn(value, token) ? value[token] : undefined;
+      const found = memberOf(value, token);
       const isLast = next === tokens.length - 1;
       const count = found === undefined || (found === null && isLast) ? this.joined(value, tokens, next) : 1;
       if (count > 1 || found !== undefined) {
@@ -259,10 +259,13 @@ export class MergedReferences {
     return 1;
   }
 
-  /** `target` with what `reference` has beside its `$ref`, or `target` itself when that is nothing */
+  /**
+   * `target` with what `reference` has beside its `$ref`, or `target` itself when that is nothing, or when `target` is
+   * no object: a list has no place for keys
+   */
   private merge(reference: Container, target: unknown): unknown {
     const { $ref: _, ...own } = reference;
-    if (!isObject(target) || Object.keys(own).length === 0) return target;
+    if (!isObject(target) || Array.isArray(target) || Object.keys(own).length === 0) return target;
     const { copy, isNew } = this.copyOf(reference, target, 'keys');
     if (!isNew) return copy;
     this.count(entriesOf(own) + entriesOf(target));

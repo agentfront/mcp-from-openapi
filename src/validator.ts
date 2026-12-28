@@ -8,10 +8,12 @@ import {
   type ParameterSlot,
 } from './parameter-resolver';
 import { readSelfField } from './base-uri';
-import { printable } from './errors';
-import { readPathKey } from './request-url';
-import { operationTextDiagnostics } from './operation-fields';
+import { ParseError, printable } from './errors';
+import { hasDotSegment, readPathKey } from './request-url';
+import { operationTextDiagnostics, pathEntries } from './operation-fields';
 import { schemaFindings } from './schema-findings';
+import { assertBoundedParts } from './shared-parts';
+import { assertBoundedOperations } from './shared-values';
 import {
   LATEST_SPEC_FAMILY,
   SPEC_DIAGNOSTIC_CODES,
@@ -24,7 +26,6 @@ import {
   diagnosticKey,
   featureNewerThanDeclared,
   getSpecProfile,
-  isDotSegment,
   isSpecObject,
   jsonPointer,
   listOperations,
@@ -38,7 +39,6 @@ import {
   securitySchemeProblem,
   swagger2SkippedOperations,
   wireMethod,
-  withTextName,
   pathTemplateNames,
   type OperationEntry,
   type OperationLayout,
@@ -88,7 +88,7 @@ const METHOD_TEXT_MAX_LENGTH = 64;
 
 /**
  * Document text inside a message: cut to `maxLength` characters (with
- * `...`), each unsafe character (control, separator, bidirectional
+ * `...`), each unsafe character (control, separator, invisible, bidirectional
  * formatting, lone surrogate) replaced by its `\uXXXX` escape, so no
  * newline or terminal escape sequence reaches a log. Ordinary text,
  * quotes included, comes back unchanged.
@@ -102,22 +102,22 @@ function valueText(value: unknown): string {
   return typeof value === 'string' ? messageText(value) : describeValue(value);
 }
 
+/** The last path `operationLabel` wrote, with its text: each operation of a path that has a finding asks for it */
+let lastLabelled = { path: '', text: '' };
+
 /** `GET /pets/{id}`: an operation in a message, its method as sent and its path, bounded and escaped. */
 export function operationLabel(method: string, path: string): string {
-  return `${messageText(wireMethod(method), METHOD_TEXT_MAX_LENGTH)} ${messageText(path)}`;
+  if (path !== lastLabelled.path) lastLabelled = { path, text: messageText(path) };
+  return `${messageText(wireMethod(method), METHOD_TEXT_MAX_LENGTH)} ${lastLabelled.text}`;
 }
 
 /**
  * The historical path of a path item in validation findings: `/paths/` and
- * the key as written, unescaped, cut past `LEGACY_PATH_KEY_MAX_LENGTH`.
+ * the key as a message shows it (`messageText`), which is as written, its
+ * slashes too, unless it is too long or holds a character no one sees.
  */
 function legacyPathBase(path: string): string {
-  return `/paths/${legacyKey(path)}`;
-}
-
-/** A document key in a historical path: as written, unescaped, cut past `LEGACY_PATH_KEY_MAX_LENGTH`. */
-function legacyKey(key: string): string {
-  return key.length > LEGACY_PATH_KEY_MAX_LENGTH ? `${key.slice(0, LEGACY_PATH_KEY_MAX_LENGTH)}...` : key;
+  return `/paths/${messageText(path)}`;
 }
 
 /** A key of bounded length for a set of document strings (see `diagnosticKey`). */
@@ -136,18 +136,26 @@ class FindingList {
 
   constructor(private readonly noun: 'errors' | 'warnings') {}
 
-  push(...findings: ValidationErrorDetail[]): void {
-    for (const finding of findings) {
-      if (this.items.length < MAX_DIAGNOSTICS) {
-        this.items.push(finding);
-      } else if (!this.truncated) {
-        this.truncated = true;
-        this.items.push({
-          message: `Only the first ${MAX_DIAGNOSTICS} ${this.noun} are listed; the document has more`,
-          code: 'DIAGNOSTICS_TRUNCATED',
-        });
-      }
+  /** Whether the list has its final entry: another finding changes nothing, so it need not be made */
+  get complete(): boolean {
+    return this.truncated;
+  }
+
+  push(finding: ValidationErrorDetail): void {
+    if (this.items.length < MAX_DIAGNOSTICS) {
+      this.items.push(finding);
+    } else if (!this.truncated) {
+      this.truncated = true;
+      this.items.push({
+        message: `Only the first ${MAX_DIAGNOSTICS} ${this.noun} are listed; the document has more`,
+        code: 'DIAGNOSTICS_TRUNCATED',
+      });
     }
+  }
+
+  /** Each of `diagnostics`, which can be as many as a document has entries: too many for the arguments of a call */
+  pushAll(diagnostics: Iterable<SpecDiagnostic>): void {
+    for (const diagnostic of diagnostics) this.push(toFinding(diagnostic));
   }
 }
 
@@ -185,6 +193,8 @@ interface ValidationContext {
   warnings: FindingList;
   /** Each `operationId` seen so far, by its bounded key. */
   operationIds: Set<string>;
+  /** What the URL of each Server Object read so far has. */
+  serverMarks: ServerMarks;
 }
 
 /** `Swagger 2.0`, `OpenAPI 3.1`: the name of a family, for a message. */
@@ -220,11 +230,21 @@ export function versionError(version: SpecVersionInfo): ValidationErrorDetail | 
   };
 }
 
+/** The path `pathItemPointer` was last asked for, with its pointer */
+let lastPathItem = { path: '', pointer: jsonPointer('paths', '') };
+
+/** JSON Pointer of a path item. The last one is kept: each operation of a path asks for it several times */
+export function pathItemPointer(path: string): string {
+  if (path !== lastPathItem.path) lastPathItem = { path, pointer: jsonPointer('paths', path) };
+  return lastPathItem.pointer;
+}
+
 /** JSON Pointer of an operation: its fixed field, or its `additionalOperations` entry. */
 export function operationPointer(path: string, entry: Pick<OperationEntry, 'method' | 'source'>): string {
+  const pointer = pathItemPointer(path);
   return entry.source === 'fixed'
-    ? jsonPointer('paths', path, entry.method)
-    : jsonPointer('paths', path, 'additionalOperations', entry.method);
+    ? appendPointer(pointer, entry.method)
+    : appendPointer(pointer, 'additionalOperations', entry.method);
 }
 
 /**
@@ -383,20 +403,25 @@ function serverUrlMark(url: string, variables: unknown): string | undefined {
   return undefined;
 }
 
+/** What `serverUrlMark` gave for each Server Object of one run: thousands of lists and operations can name one */
+export type ServerMarks = WeakMap<object, string | undefined>;
+
 /**
  * The `INVALID_SERVER_URL` warnings for the URLs of a `servers` list that
  * have a query or a fragment, with the defaults of their variables put in:
  * the path of an operation is added to the end, where it would be a part of
  * them, so `buildHttpRequest` refuses such a URL (`readBaseUrl`). A message
  * does not show the URL, which can hold a password or a key. `pointer`
- * locates the list. Shared with the generator.
+ * locates the list. `known` keeps what each server gave, for the time the
+ * document does not change. Shared with the generator.
  */
-export function serverUrlDiagnostics(servers: unknown, pointer: string): SpecDiagnostic[] {
+export function serverUrlDiagnostics(servers: unknown, pointer: string, known: ServerMarks): SpecDiagnostic[] {
   if (!Array.isArray(servers)) return [];
-  return servers.flatMap((server: unknown, index) => {
+  return servers.flatMap((server, index) => {
     const written = ownProperty(server, 'url');
     if (typeof written !== 'string') return [];
-    const mark = serverUrlMark(written, ownProperty(server, 'variables'));
+    if (!known.has(server)) known.set(server, serverUrlMark(written, ownProperty(server, 'variables')));
+    const mark = known.get(server);
     if (mark === undefined) return [];
     const part = mark === '?' ? 'query' : 'fragment';
     return {
@@ -519,16 +544,34 @@ export class Validator {
    * factories.
    */
   async validate(document: object): Promise<ValidationResult> {
-    return this.validateFor(document, true);
+    const refused = this.sharedValuesError(document);
+    return refused === undefined ? this.validateFor(document, true) : { valid: false, errors: [refused] };
   }
 
-  /** `validate`, for requests that go to the document's servers or not */
-  private async validateFor(document: object, usesServers: boolean): Promise<ValidationResult> {
-    // Any object is accepted; read it as an OpenAPI document
-    const doc = document as OpenAPIDocument;
-    const version = detectSpecVersion(document);
+  /**
+   * `TOO_MANY_SHARED_VALUES`: the operations or schemas of `document` share so many values that reading them for each
+   * one could take minutes, as only objects several places hold can say (a YAML alias, a `$ref` already replaced by
+   * what it names). The generator refuses such documents with a `ParseError`: for the operations by the same rule
+   * (`assertBoundedOperations`), for the rest when it copies or dereferences what it loads.
+   */
+  private sharedValuesError(document: unknown): ValidationErrorDetail | undefined {
+    const doc = asDocument(document);
+    const context = this.contextOf(doc, true);
+    try {
+      assertBoundedOperations(doc, context.layout, (value) => this.resolveParameterRef(value, context), false);
+      assertBoundedParts(doc);
+      return undefined;
+    } catch (error: unknown) {
+      /* c8 ignore next -- it throws nothing else */
+      if (!(error instanceof ParseError)) throw error;
+      return { message: error.message, code: 'TOO_MANY_SHARED_VALUES' };
+    }
+  }
+
+  /** What `validateFor` reads and fills for `doc` */
+  private contextOf(doc: OpenAPIDocument, usesServers: boolean, version = detectSpecVersion(doc)): ValidationContext {
     const swagger = version.family === '2.0';
-    const context: ValidationContext = {
+    return {
       version,
       profile: getSpecProfile(version.family) ?? SPEC_PROFILES[LATEST_SPEC_FAMILY],
       swagger,
@@ -539,17 +582,27 @@ export class Validator {
       errors: new FindingList('errors'),
       warnings: new FindingList('warnings'),
       operationIds: new Set(),
+      serverMarks: new WeakMap(),
     };
-    const { errors, warnings } = context;
+  }
+
+  /**
+   * `validate`, for requests that go to the document's servers or not. `version` is the one the document is generated
+   * by, when it was read before a `$ref` in the place of the version was replaced by what it names
+   */
+  private async validateFor(document: object, usesServers: boolean, version?: SpecVersionInfo): Promise<ValidationResult> {
+    const doc = asDocument(document);
+    const context = this.contextOf(doc, usesServers, version);
+    const { swagger, errors, warnings } = context;
 
     // Check OpenAPI version
-    const versionProblem = versionError(version);
+    const versionProblem = versionError(context.version) ?? versionError(detectSpecVersion(doc));
     if (versionProblem !== undefined) errors.push(versionProblem);
-    warnings.push(...version.diagnostics.map(toFinding));
+    warnings.pushAll(context.version.diagnostics);
 
     // `$self` (3.2 and later): a URI reference without a fragment. In an
     // older document it is not read, which the generator reports too
-    const self = readSelfField(document, version);
+    const self = readSelfField(doc, context.version);
     if (self.kind === 'invalid') errors.push(toError(self.diagnostic));
     else if (self.kind === 'not-read' && self.diagnostic !== undefined) warnings.push(toFinding(self.diagnostic));
 
@@ -583,14 +636,15 @@ export class Validator {
     this.validateEntries(ownProperty(doc, 'security'), '/security', context);
 
     // Check paths
-    if (!doc.paths || Object.keys(doc.paths).length === 0) {
+    const paths = pathEntries(doc.paths);
+    if (paths.length === 0) {
       warnings.push({
         message: 'No paths defined in OpenAPI document',
         path: '/paths',
         code: 'NO_PATHS',
       });
     } else {
-      this.validatePaths(doc.paths, context);
+      this.validatePaths(paths, context);
     }
 
     // Swagger 2.0 `basePath`: the official schema requires a leading "/"
@@ -652,8 +706,8 @@ export class Validator {
     }
 
     // Last, so they never take the place of another warning in a list that is cut
-    const findings = schemaFindings(document);
-    warnings.push(...findings.filter(({ severity }) => severity !== 'info').map(toFinding));
+    const findings = schemaFindings(doc);
+    warnings.pushAll(findings.filter(({ severity }) => severity !== 'info'));
 
     const result: ValidationResult = {
       valid: errors.items.length === 0,
@@ -718,7 +772,7 @@ export class Validator {
     const servers = ownProperty(owner, 'servers');
     const listPointer = appendPointer(pointer, 'servers');
     this.validateEntries(servers, listPointer, context, SERVER_FIELD_TYPES, describeServer);
-    if (context.usesServers) context.warnings.push(...serverUrlDiagnostics(servers, listPointer).map(toFinding));
+    if (context.usesServers) context.warnings.pushAll(serverUrlDiagnostics(servers, listPointer, context.serverMarks));
   }
 
   /**
@@ -776,10 +830,10 @@ export class Validator {
   /**
    * Validate paths
    */
-  private validatePaths(paths: Record<string, any>, context: ValidationContext): void {
+  private validatePaths(paths: Array<[string, any]>, context: ValidationContext): void {
     const { errors, warnings } = context;
-    for (const [path, pathItem] of Object.entries(paths)) {
-      const pointer = jsonPointer('paths', path);
+    for (const [path, pathItem] of paths) {
+      const pointer = pathItemPointer(path);
       const legacyBase = legacyPathBase(path);
       // The operations the declared version defines, as the generator reads them
       const listed = listOperations(pathItem, { layout: context.layout, pointer });
@@ -803,10 +857,10 @@ export class Validator {
 
       this.validateFieldTypes(pathItem, PATH_ITEM_FIELD_TYPES, pointer, context);
       this.validateServers(pathItem, pointer, context);
-      warnings.push(...pathFragmentDiagnostics(path, pointer).map(toFinding));
+      warnings.pushAll(pathFragmentDiagnostics(path, pointer));
 
       // Operation fields the declared version does not define: not read, reported
-      warnings.push(...skippedOperationDiagnostics(pathItem, context.layout, context.version, pointer).map(toFinding));
+      warnings.pushAll(skippedOperationDiagnostics(pathItem, context.layout, context.version, pointer));
 
       // Path-item-level parameters apply to every operation (OpenAPI 4.8.9).
       // They get their own validation pass (their location is the path item,
@@ -816,7 +870,7 @@ export class Validator {
       if (pathLevelParameters.length > 0) {
         this.validateParameters(pathLevelParameters, `${legacyBase}/parameters`, pathLevelPointer, context);
       }
-      const resolvedPathLevel = pathLevelParameters.map((p: unknown) => withTextName(this.resolveParameterRef(p, context)));
+      const resolvedPathLevel = pathLevelParameters.map((p: unknown) => listedParameter(this.resolveParameterRef(p, context)));
       const pathLevel = parameterFacts(resolvedPathLevel);
       // A path-level violation is reported once, here, not again for each operation. Swagger 2.0
       // has no `in: querystring` (its body rules are checked per operation instead)
@@ -860,13 +914,13 @@ export class Validator {
     const { method, operation } = entry;
     const legacyBase = legacyPathBase(path);
     const basePath =
-      entry.source === 'fixed' ? `${legacyBase}/${method}` : `${legacyBase}/additionalOperations/${legacyKey(method)}`;
+      entry.source === 'fixed' ? `${legacyBase}/${method}` : `${legacyBase}/additionalOperations/${messageText(method)}`;
     const pointer = operationPointer(path, entry);
     const label = operationLabel(method, path);
     this.validateFieldTypes(operation, OPERATION_FIELD_TYPES, pointer, context);
-    warnings.push(...operationTextDiagnostics(operation, pointer).map(toFinding));
+    warnings.pushAll(operationTextDiagnostics(operation, pointer));
     this.validateServers(operation, pointer, context);
-    if (!context.swagger) warnings.push(...requestBodyTypeDiagnostics(operation, pointer).map(toFinding));
+    if (!context.swagger) warnings.pushAll(requestBodyTypeDiagnostics(operation, pointer));
     for (const field of ['security', 'responses']) {
       this.validateEntries(ownProperty(operation, field), appendPointer(pointer, field), context);
     }
@@ -912,7 +966,7 @@ export class Validator {
       this.validateParameters(operationParameters, `${basePath}/parameters`, appendPointer(pointer, 'parameters'), context);
     }
 
-    const resolvedOperationLevel = operationParameters.map((p) => withTextName(this.resolveParameterRef(p, context)));
+    const resolvedOperationLevel = operationParameters.map((p) => listedParameter(this.resolveParameterRef(p, context)));
     if (context.swagger) {
       this.validateBodyParameters(
         effectiveParameters(resolvedPathLevel, resolvedOperationLevel),
@@ -943,6 +997,8 @@ export class Validator {
     // dereferenced validation pass in initialize().
     if (pathLevel.unresolvable || operationLevel.unresolvable) return;
     for (const [key, name] of templateNames) {
+      // A path can have thousands of names, and thousands of operations
+      if (errors.complete) return;
       if (!operationLevel.pathNames.has(key)) {
         errors.push({
           message: `Path parameter '${messageText(name)}' not defined in parameters: ${label}`,
@@ -1055,7 +1111,7 @@ export class Validator {
 
   /**
    * Validate parameters. `basePath` is the historical path of the list (path
-   * key unescaped), `pointer` its JSON Pointer.
+   * key with its slashes), `pointer` its JSON Pointer.
    */
   private validateParameters(
     parameters: unknown[],
@@ -1190,23 +1246,35 @@ export class Validator {
       }
 
       // `content`: one usable media type, and not together with `schema`
-      warnings.push(...parameterContentDiagnostics(param, appendPointer(pointer, i)).map(toFinding));
+      warnings.pushAll(parameterContentDiagnostics(param, appendPointer(pointer, i)));
     }
 
     // A list must not repeat a parameter (`name` and `in`)
-    for (const { dropped, kept } of analyzeParameters(parameters.map(withTextName), []).duplicates) {
+    for (const { dropped, kept } of analyzeParameters(parameters.map(listedParameter), []).duplicates) {
       warnings.push(toFinding(duplicateParameterDiagnostic(dropped, kept, pointer)));
     }
   }
 }
 
+/** Any value is accepted: one that is no object is read as an empty document, which declares no version */
+function asDocument(document: unknown): OpenAPIDocument {
+  return (isSpecObject(document) ? document : {}) as OpenAPIDocument;
+}
+
+/**
+ * What the rules on a list read of a parameter: its name, a number or boolean one as its text, and its location. Not a
+ * copy of all it holds (`withTextName`), as thousands of operations can name one parameter.
+ */
+function listedParameter(parameter: unknown): unknown {
+  if (!isSpecObject(parameter) || isReferenceObject(parameter)) return parameter;
+  const name = readParameterName(parameter['name']);
+  return name.kind === 'coerced' ? { name: name.name, in: parameter['in'] } : parameter;
+}
+
 /** Why the segments of a path name another resource than they say, or `undefined` */
 function segmentProblem(path: string): string | undefined {
-  const segments = path.split('/');
-  if (segments.slice(1, -1).some((segment) => segment === '')) return 'has an empty segment (`//`)';
-  if (segments.some(isDotSegment)) {
-    return 'has a `.` or `..` segment, which URL parsers resolve to another path';
-  }
+  if (path.split('/').slice(1, -1).includes('')) return 'has an empty segment (`//`)';
+  if (hasDotSegment(path)) return 'has a `.` or `..` segment, which URL parsers and servers resolve to another path';
   return undefined;
 }
 
@@ -1218,7 +1286,10 @@ function pathTemplateProblem(path: string): string | undefined {
   const sent = readPathKey(path).path;
   const problem = segmentProblem(sent);
   if (problem !== undefined) return `is sent as ${messageText(sent)}, which ${problem}`;
-  if (!/^(?:[^{}]|\{[^{}]+\})*$/.test(path)) return 'has a `{` or `}` that is not part of a `{name}` template expression';
+  // Taken out one by one: an expression for the whole key would need the more stack the longer the key is
+  if (/[{}]/.test(path.replace(/\{[^{}]+\}/g, ''))) {
+    return 'has a `{` or `}` that is not part of a `{name}` template expression';
+  }
   return undefined;
 }
 

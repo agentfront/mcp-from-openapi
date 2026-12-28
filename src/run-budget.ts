@@ -7,9 +7,12 @@
 import { applyTargetRules, inlineWithin, inliningBudget, type ClientTarget } from './client-targets';
 import { SchemaError } from './errors';
 import { measure } from './json-copy';
+import { once } from './once';
 import {
+  DEFAULT_MAX_SCHEMA_NODES,
   SECURE_MAX_TOTAL_SCHEMA_NODES,
-  resolveMaxTotalSchemaNodes,
+  positiveOr,
+  resolveSchemaLimits,
   truncateWithin,
   truncationBudget,
 } from './schema-builder';
@@ -28,6 +31,18 @@ const WORK_PER_NODE = 6;
  */
 const TEXT_PER_NODE = 50;
 
+/**
+ * The schema nodes the tools may hold by default, for each character of the document as JSON. The most we know are the
+ * 2.4 of Microsoft Graph, whose tools also hold the most text: 211 characters for each. Other APIs come to 1.4 and 38.
+ */
+const NODES_PER_CHARACTER = 6;
+
+/**
+ * The least a run may work, and its tools may hold beside their schemas, whatever `maxTotalSchemaNodes` says: a small one
+ * is about the schemas
+ */
+export const LEAST_NODES = 3_000_000;
+
 /** Errors that end a whole run instead of one tool */
 const runFailures = new WeakSet<object>();
 
@@ -37,23 +52,65 @@ export function isRunFailure(error: unknown): boolean {
 }
 
 /**
- * Counts what a run makes against `maxTotalSchemaNodes` (`Infinity`: nothing is counted). The work and the text have
- * limits that follow from it, never below those of `secureDefaults`: a small one says what the tools may hold, and
- * not how much is trimmed from them. Past a limit the whole run ends with a `SchemaError`.
+ * How long the JSON of `document` is, each object that is there several times counted once: about what its author wrote.
+ * Its texts and names count with their quotes and comma, anything else as three characters.
+ */
+export function documentLength(document: object): number {
+  const seen = new Set<object>([document]);
+  const objects = [document];
+  let length = 0;
+  for (let object = objects.pop(); object !== undefined; object = objects.pop()) {
+    if (!Array.isArray(object)) for (const name of Object.keys(object)) length += name.length + 3;
+    for (const value of Object.values(object)) {
+      length += typeof value === 'string' ? value.length + 3 : 3;
+      if (typeof value !== 'object' || value === null || seen.has(value)) continue;
+      seen.add(value);
+      objects.push(value);
+    }
+  }
+  return length;
+}
+
+const lengths = new WeakMap<object, number>();
+
+/**
+ * `maxTotalSchemaNodes` when the host gives none. That of `secureDefaults` holds the 300 to 500 tools of an API whose
+ * schemas contain themselves, each of which fills `maxSchemaNodes`, and takes up to 1.7 GB. Without `secureDefaults` it is
+ * more for a long document, and as many times more as the host raised `maxSchemaNodes`.
+ */
+function defaultMaxNodes(documents: readonly object[], secureDefaults: boolean, maxSchemaNodes: number): number {
+  if (secureDefaults) return SECURE_MAX_TOTAL_SCHEMA_NODES;
+  let length = 0;
+  for (const document of documents) {
+    let own = lengths.get(document);
+    if (own === undefined) lengths.set(document, (own = documentLength(document)));
+    length += own;
+  }
+  const nodes = Math.max(SECURE_MAX_TOTAL_SCHEMA_NODES, NODES_PER_CHARACTER * length);
+  return nodes * Math.max(1, maxSchemaNodes / DEFAULT_MAX_SCHEMA_NODES);
+}
+
+/**
+ * Counts what a run makes against `maxTotalSchemaNodes` (`Infinity`: nothing is counted). The work, the text and what
+ * the tools hold beside their schemas have limits that follow from it, and from `LEAST_NODES` when that is more. Past a limit the whole run ends with a
+ * `SchemaError`.
  */
 export class RunBudget {
+  private readonly maxValues: number;
   private readonly maxWork: number;
   private readonly maxText: number;
   private nodes = 0;
+  /** `nodes`, with what the tools hold beside their schemas */
+  private values = 0;
   private work = 0;
   private text = 0;
   /** The part of `text` that the tool at hand holds */
   private held = 0;
 
   constructor(private readonly maxNodes: number) {
-    const base = Math.max(maxNodes, SECURE_MAX_TOTAL_SCHEMA_NODES);
-    this.maxWork = base * WORK_PER_NODE;
-    this.maxText = base * TEXT_PER_NODE;
+    this.maxValues = Math.max(maxNodes, LEAST_NODES);
+    this.maxWork = this.maxValues * WORK_PER_NODE;
+    this.maxText = this.maxValues * TEXT_PER_NODE;
   }
 
   /** The next tool is made: what the one before holds stays counted, also when it was not finished */
@@ -97,18 +154,34 @@ export class RunBudget {
   /** `tool` is made, and kept */
   keep(tool: McpOpenAPITool): void {
     if (this.maxNodes === Infinity) return;
-    const { responseStream, workflow, typescript } = tool.metadata;
-    const { nodes, text } = measure([
-      tool.inputSchema,
-      tool.outputSchema,
-      responseStream?.itemSchema,
-      workflow?.inputSchema,
-    ]);
-    if ((this.nodes += nodes) > this.maxNodes) {
+    const { inputSchema, outputSchema, metadata, ...rest } = tool;
+    const { responseStream, workflow, ...described } = metadata;
+    const schemas = measure([inputSchema, outputSchema, responseStream?.itemSchema, workflow?.inputSchema]);
+    if ((this.nodes += schemas.nodes) > this.maxNodes) {
       this.stop(`The generated tools hold more than ${this.maxNodes} schema nodes (maxTotalSchemaNodes)`);
     }
-    this.holdText(text + measure([tool.title, tool.description, typescript]).text);
+    // Its name, its texts, its mapper, and what it says of servers, security and extensions
+    const steps = workflow?.steps.map((step) => ({ ...step, operation: undefined }));
+    const others = measure([rest, described, workflow && { ...workflow, inputSchema: undefined, steps }]);
+    this.holdValues(schemas.nodes + others.nodes);
+    let text = schemas.text + others.text;
+    // The steps of one operation share it, and each has it once the tool is JSON
+    const sizeOf = once((part: unknown) => measure([part]));
+    for (const step of workflow?.steps ?? []) {
+      if (step.kind !== 'operation') continue;
+      for (const part of Object.values(step.operation)) {
+        const size = sizeOf(part);
+        this.holdValues(size.nodes);
+        text += size.text;
+      }
+    }
+    this.holdText(text);
     this.next();
+  }
+
+  private holdValues(values: number): void {
+    if ((this.values += values) <= this.maxValues) return;
+    this.stop(`The generated tools hold more than ${this.maxValues} values, which maxTotalSchemaNodes limits too`);
   }
 
   private holdText(text: number): void {
@@ -133,9 +206,19 @@ export class RunBudget {
 
 const shared = new WeakMap<object, RunBudget>();
 
-/** The budget of a run with `options`: a new one, or the one they have (`shareRunBudget`) */
-export function runBudget(options: { maxTotalSchemaNodes?: number }, secureDefaults: boolean): RunBudget {
-  return shared.get(options) ?? new RunBudget(resolveMaxTotalSchemaNodes(options.maxTotalSchemaNodes, secureDefaults));
+/**
+ * The budget of a run with `options` over `documents`: a new one, or the one they have (`shareRunBudget`). An option that
+ * is no positive number is none.
+ */
+export function runBudget(
+  options: { maxTotalSchemaNodes?: number; maxSchemaNodes?: number },
+  secureDefaults: boolean,
+  documents: readonly object[],
+): RunBudget {
+  const known = shared.get(options);
+  if (known !== undefined) return known;
+  const given = positiveOr(options.maxTotalSchemaNodes, 0);
+  return new RunBudget(given > 0 ? given : defaultMaxNodes(documents, secureDefaults, resolveSchemaLimits(options).maxNodes));
 }
 
 /** Makes every `generateTool` with these `options` a part of the run that has `budget`: the operations of a workflow */

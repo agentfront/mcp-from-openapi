@@ -3,6 +3,7 @@ import { isReferenceObject } from './types';
 import { analyzeParameters, textOf } from './parameter-resolver';
 import { isSuccessStatus, readStatusKey } from './response-builder';
 import { LONGEST_KEY, once } from './once';
+import { pathEntries } from './operation-fields';
 import { undescribed } from './reference-sites';
 import { messageText, operationLabel } from './validator';
 import {
@@ -327,14 +328,28 @@ const NOT_THE_DATA = new Set(['errors', 'messages', 'included']);
  * with its tags has nothing to page. Shared with the score, which reads all
  * responses of a document within one limit. Internal.
  */
-export function returnsList(response: unknown, reads = UNLIMITED): boolean {
+export function returnsList(response: unknown, reads = UNLIMITED, known: KnownPages = new Map()): boolean {
   const schemas = composedSchemas([response], reads);
   if (isUnboundedArray(schemas)) return true;
 
+  const described = [...new Set(schemas.map(({ properties }) => properties).filter(isSpecObject))];
+  // Many operations can wrap one large object, each in a schema of its own
+  const alone = described.length === 1 ? described[0] : undefined;
+  const isKnownPage = alone && known.get(alone);
+  if (isKnownPage !== undefined) return isKnownPage;
+  const isPage = describesPage(described, reads);
+  if (alone) known.set(alone, isPage);
+  return isPage;
+}
+
+/** Whether the `properties` of an object, in one or several parts, are those of a page */
+type KnownPages = Map<SchemaRecord, boolean>;
+
+function describesPage(parts: SchemaRecord[], reads: Reads): boolean {
   // By name, as several members of a composition can describe one property
   const properties = new Map<string, unknown[]>();
-  for (const { properties: described } of schemas) {
-    if (!isSpecObject(described) || reads.left < 0) continue;
+  for (const described of parts) {
+    if (reads.left < 0) break;
     const entries = Object.entries(described);
     reads.left -= entries.length;
     for (const [name, property] of entries) {
@@ -476,7 +491,8 @@ export function lintDocument(document: object): LintResult {
   // What operations share (a path item, a response, a schema) is read once
   const shapes = new Map<object, MeasuredSchema>();
   const measure = onceBySchema((schema) => measureSchema(schema, shapes, reads));
-  const isList = onceBySchema((schema) => returnsList(schema, reads));
+  const pages: KnownPages = new Map();
+  const isList = onceBySchema((schema) => returnsList(schema, reads, pages));
   const shapeOf = once((content: unknown) =>
     mediaTypes(content)
       .map((media) => largerShape(measure(media['schema']), { ...NO_SHAPE, hasExample: showsExample(media) }))
@@ -528,7 +544,7 @@ export function lintDocument(document: object): LintResult {
   // The operations, and the lists of additional ones, of the paths so far
   const seen = new WeakSet<object>();
   const paths = ownProperty(document, 'paths');
-  for (const [pathStr, pathItem] of Object.entries(isSpecObject(paths) ? paths : {}).sort(([a], [b]) =>
+  for (const [pathStr, pathItem] of pathEntries(isSpecObject(paths) ? paths : {}).sort(([a], [b]) =>
     a < b ? -1 : 1,
   )) {
     if (!isSpecObject(pathItem) || isReferenceObject(pathItem)) continue;

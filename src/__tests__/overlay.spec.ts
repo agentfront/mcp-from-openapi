@@ -386,6 +386,17 @@ describe('applyOverlay', () => {
       );
     });
 
+    it('refuses an update that repeats texts to more characters than the limit', () => {
+      const update = Array.from({ length: 101 }, () => 't'.repeat(500_001));
+      expect(() => applyOverlay(baseDoc(), overlayWith([{ target: '$.info', update }]))).toThrow(
+        expect.objectContaining({
+          message:
+            'The update of overlay action #0 cannot be copied to apply the overlay: its texts are repeated to more than 50000000 characters',
+          context: { maxRepeatedCharacters: 50_000_000 },
+        }),
+      );
+    });
+
     it('takes a dereferenced document, where each use of a component is the same object', async () => {
       const properties = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`p${i}`, { type: 'string' }]));
       const content = { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } };

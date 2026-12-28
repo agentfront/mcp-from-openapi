@@ -3,8 +3,6 @@ import { OpenAPIToolGenerator } from '../generator';
 import { ParameterResolver } from '../parameter-resolver';
 import {
   DEFAULT_MAX_SCHEMA_NODES,
-  SECURE_MAX_TOTAL_SCHEMA_NODES,
-  resolveMaxTotalSchemaNodes,
   resolveSchemaLimits,
 } from '../schema-builder';
 import { toJsonSchema } from '../types';
@@ -103,24 +101,11 @@ describe('maxTotalSchemaNodes', () => {
     await expect(generator.generateTools({ maxTotalSchemaNodes: 100_000 })).resolves.toHaveLength(3);
   });
 
-  it('is unlimited by default', async () => {
+  it('is far above what an ordinary document makes', async () => {
     const generator = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(20, 200));
     await expect(generator.generateTools()).resolves.toHaveLength(20);
-  });
-
-  it(`defaults to ${SECURE_MAX_TOTAL_SCHEMA_NODES} under secureDefaults, and an explicit value wins`, () => {
-    expect(resolveMaxTotalSchemaNodes(undefined, true)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
-    expect(resolveMaxTotalSchemaNodes(7, true)).toBe(7);
-    expect(resolveMaxTotalSchemaNodes(undefined, false)).toBe(Infinity);
-  });
-
-  it('applies the secureDefaults value to generation', async () => {
-    const generator = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(2, 2), { secureDefaults: true });
-    await expect(generator.generateTools()).resolves.toHaveLength(2);
-  });
-
-  it.each([Number.NaN, 'many', {}, -5, 0])('reads %p as unlimited', (value) => {
-    expect(resolveMaxTotalSchemaNodes(value, true)).toBe(Infinity);
+    const strict = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(2, 2), { secureDefaults: true });
+    await expect(strict.generateTools()).resolves.toHaveLength(2);
   });
 
   it('counts a streamed response item schema', async () => {
@@ -148,6 +133,47 @@ describe('maxTotalSchemaNodes', () => {
     const generator = await OpenAPIToolGenerator.fromJSON(manyOperationsDocument(1, 200));
     await expect(generator.generateTool('/r0', 'get', { maxTotalSchemaNodes: 50 })).rejects.toThrow(
       /maxTotalSchemaNodes/,
+    );
+  });
+});
+
+describe('a schema with more text than its budget allows', () => {
+  const long = { type: 'string', description: 'word '.repeat(40_000) };
+  const manyLong = Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [`p${i}`, { $ref: '#/components/schemas/Long' }]),
+  );
+  const documentWith = (schema: object): object => ({
+    openapi: '3.0.3',
+    info: { title: 'Notes', version: '1' },
+    components: { schemas: { Long: long } },
+    paths: {
+      '/notes': {
+        post: {
+          operationId: 'addNote',
+          requestBody: { content: { 'application/json': { schema } } },
+          responses: { 204: { description: 'Added' } },
+        },
+      },
+    },
+  });
+  const tooMuch = 'has more than 10000000 characters of text, the most a node budget of 25000 (maxSchemaNodes) allows,';
+
+  it('is cut shallower, and the finding names the text', async () => {
+    const nested = { type: 'object', properties: { note: { type: 'object', properties: manyLong } } };
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith(nested));
+    const [tool] = await generator.generateTools();
+    expect(Object.keys(tool.inputSchema.properties!)).toEqual(['note']);
+    expect(generator.getDiagnostics().map(({ code, message }) => [code, message])).toContainEqual([
+      'SCHEMA_DEPTH_REDUCED',
+      `POST /notes: its input schema ${tooMuch} at maxSchemaDepth 10, so it is cut at depth 1; raise maxSchemaNodes to keep more of it`,
+    ]);
+  });
+
+  it('is refused when its first level has too much already', async () => {
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith({ type: 'object', properties: manyLong }));
+    await expect(generator.generateTool('/notes', 'post')).rejects.toThrow(
+      `The input schema of POST /notes ${tooMuch} even cut at depth 1 (maxSchemaDepth 10 was tried first): many of ` +
+        'its schemas share a long text, and each holds it. Shorten the text or raise maxSchemaNodes.',
     );
   });
 });

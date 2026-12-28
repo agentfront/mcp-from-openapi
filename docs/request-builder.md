@@ -88,9 +88,11 @@ Things to know:
 
 ## Server URLs
 
-The tool's first server URL is used as the base, with `{variable}` templates substituted from their spec-declared defaults. Templates without defaults throw a `RequestBuildError` — pass an explicit `baseUrl` in that case (it always wins over the spec's servers).
+The tool's first server URL is used as the base, with `{variable}` templates substituted from their spec-declared defaults. Templates without defaults throw a `RequestBuildError` — pass an explicit `baseUrl` in that case (it always wins over the spec's servers). A default can name another variable, in any order; a name put together from pieces (`{{a}}`) is not one.
 
 The path is added to the end of the base URL. A server URL of the document with a query (`https://api.example.com/v1?key=k`) is a `RequestBuildError`, because the path would become a part of the query, and OpenAPI 3.2 forbids such a server URL. So is a fragment (`https://api.example.com/#top`), in a server URL and in a `baseUrl`: it is never sent, and the path with it.
+
+The base is read as a URL parser reads it, so the host you see is the host that is called: tabs and line breaks are dropped, and a base with a backslash in its host, or one that is no URL, is refused. A server URL of the document with a user name or a password (`https://user:pass@api.example.com`) is refused too: a document has no credentials to give, and the text before an `@` can look like a host. Your own `baseUrl` can have them.
 
 A `baseUrl` of yours (the option here, or that of `fromURL` and the other loaders) can have a query, and the path and the query of the request stand behind it as text. `https://api.example.com/v1?key=k` sends `GET /v1?key=k/items`, which is no request the API knows. A proxy that takes the URL in a parameter (`https://proxy.example.com/?url=`) gets the path, but with two or more query parameters all but the first go to the proxy. This form is right for every request:
 
@@ -99,7 +101,7 @@ const request = buildHttpRequest(tool, input, { baseUrl: "https://api.example.co
 const url = `https://proxy.example.com/?url=${encodeURIComponent(request.url)}`;
 ```
 
-A name the input chooses cannot be one of the names in the query of a `baseUrl`, as it cannot be one of a path key ([Names the input chooses](#names-the-input-chooses)).
+The names in the query of a `baseUrl` are yours. A request that would send one of them a second time is a `RequestBuildError` (`RESERVED_NAME`), whether the second is a parameter or a credential of the document, a pair of its path key, or a name the input chooses ([Names the input chooses](#names-the-input-chooses)). They are compared decoded, in any case, and up to a first `[`. A document can still add a name that your `baseUrl` does not have. When the proxy reads more parameters than the one you give, use the form above.
 
 A base without a host (`https://`) is refused too: a request needs a host. A message shows the URL only up to its `?` or `#`, and `***` for a user name and a password in it.
 
@@ -119,6 +121,17 @@ The names of such a query belong to the operation:
 - **A parameter or a credential with the same name** takes the place of the pair when it has a value, so the name is sent once. Without a value the pair of the document is sent.
 - **A name the input chooses** (a property of an exploded object or of a form whole query) cannot be one of them ([Names the input chooses](#names-the-input-chooses)). A path parameter that stands for a name (`/feed?{field}=1`) is such an input too: it cannot give the name of a credential, of another query parameter or of another pair.
 - **A whole query that is one value** (JSON) cannot stand beside it and is a `RequestBuildError`.
+
+## Limits
+
+Two limits keep the size of a request near the size of its input. Both are far above what a server takes, and an ordinary call does not come near them:
+
+| Limit | Value | Why this value |
+| --- | --- | --- |
+| A name on the wire: of a parameter, a field, a cookie or a header, with its brackets | 8,192 characters | The longest request line most servers take |
+| Text the builder writes again: a name and a separator for each item of a list and each property below it, the headers a document gives the parts of a multipart body, about 130 characters around each part of one the builder writes itself (a boundary and the names of the headers), and a path value for each further place that names it | 4,194,304 characters for a request | A server refuses a query or a form of that size: nginx takes 1 MB of a body by default, and PHP 1,000 fields |
+
+A request past one of them is a `RequestBuildError` (`UNSUPPORTED_VALUE`), before the text is written. The values themselves are not counted: a body can be as long as you give it. A long list is best sent as JSON, which writes no names.
 
 ## Path values
 
@@ -540,7 +553,7 @@ An input that names a property `api_key` would add a query pair or a cookie of t
 - **a credential** (a security entry in the query or a cookie), whether or not this call supplies it, because a framework may add the credential after the request is built;
 - **a sibling parameter** (another `query` or `cookie` entry), whether or not it has a value, so one parameter's input cannot override another.
 
-An entry's own name is allowed (the exploded object `filter` may have a property `filter`). Names are compared as common servers read them: a space and a dot are `_` (`page.size` is `page_size`), what follows the first `[` does not count (`page[]` is `page`), and upper and lower case differ, but for the name of a credential. The names of a query in the path key are compared too ([The key of a path](#the-key-of-a-path)), and those of a query in your `baseUrl`. For cookies, two exploded objects that name the same cookie are refused as well, instead of one replacing the other. `context` holds `param`, `inputKey`, `location`, `name` and `reservedBy` (the input key of the entry that holds the name). The `deepObject` names are checked like the others: a query parameter `filter` with `style: deepObject` and a property `a` next to a sibling query parameter literally named `filter[a]` is refused (the input key `filter` names `filter[a]`, which `filter[a]` holds), and in a form body or multipart body a field named `meta[a]` next to a `deepObject` field `meta` that has a property `a` is refused the same way. Only a JSON whole query has no names to check, because its value is one serialized text.
+An entry's own name is allowed (the exploded object `filter` may have a property `filter`). Names are compared as common servers read them: a space and a dot are `_` (`page.size` is `page_size`), what follows the first `[` does not count (`page[]` is `page`), and upper and lower case differ, but for the name of a credential. The names of a query in the path key are compared too ([The key of a path](#the-key-of-a-path)), and those of a query in your `baseUrl`, in any case ([Server URLs](#server-urls)). For cookies, two exploded objects that name the same cookie are refused as well, instead of one replacing the other. `context` holds `param`, `inputKey`, `location`, `name` and `reservedBy` (the input key of the entry that holds the name). The `deepObject` names are checked like the others: a query parameter `filter` with `style: deepObject` and a property `a` next to a sibling query parameter literally named `filter[a]` is refused (the input key `filter` names `filter[a]`, which `filter[a]` holds), and in a form body or multipart body a field named `meta[a]` next to a `deepObject` field `meta` that has a property `a` is refused the same way. Only a JSON whole query has no names to check, because its value is one serialized text.
 
 ```typescript
 // An `apiKey` scheme `key` in the query (named api_key) and an exploded `filter` object in the query
@@ -571,6 +584,10 @@ Values are sent as they are, but for a cookie in the default style, so the build
 | A form as `content` | Any object: its text is percent-encoded as a whole |
 | `style: cookie` and any other `content` cookie | RFC 6265 cookie-octets only: printable ASCII except space, `"`, `,`, `;` and `\`. No non-ASCII character |
 
+**Header names.** A mapper entry cannot name a header the HTTP client writes (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, ...), and that of a credential none a proxy or a framework routes by either (`X-Forwarded-*`, `X-HTTP-Method-Override`, ...): it is a `RequestBuildError` (`INVALID_HEADER_NAME`). The generator makes no such entry: it leaves out the parameter, and the security scheme ([Security](./security.md#requirements-that-name-an-undefined-scheme)).
+
+**The apostrophe.** In a query it is `%27`, as a URL parser writes it, so `request.url` is what `fetch` sends. With `allowReserved` it stays.
+
 **Lone surrogates.** A lone surrogate (an unpaired UTF-16 code unit) has no UTF-8 encoding. Every encoder the builder runs refuses it with a `RequestBuildError` naming the parameter, instead of throwing a bare `URIError` (`encodeURIComponent`) or silently writing U+FFFD (`URLSearchParams`): path, query names and values, a whole query, and form-encoded bodies and parameters. A JSON body writes it as the escape `\ud800`, which is valid JSON, and a multipart part is not checked (`FormData` writes U+FFFD).
 
 ## Cookies and `style: cookie`
@@ -579,6 +596,7 @@ A cookie parameter without `style: cookie` is serialized as it always was (the d
 
 - **A value the `Cookie` header can carry is sent as it is**, `%`, `=`, a comma and U+0080 to U+00FF included: `100%` is `note=100%`.
 - **Any other value is percent-encoded** (one with a space, `;`, `"`, `\`, a control character or a character above U+00FF), a `%` in it as `%25`, and each item of an array on its own, joined with raw commas: `a b;c` is `note=a%20b%3Bc`, `50% off` is `note=50%25%20off` and `["a,b", "c d"]` is `note=a%2Cb,c%20d`. Decoded once, it is the value again.
+- **A comma before the name of a credential cookie**: some servers split the `Cookie` header at commas too, and would read `x,session=1` as two cookies. When the tool has a credential cookie `session`, such a value is percent-encoded as well: `x%2Csession%3D1`. When the credential is a whole `Cookie` header that is not in the input, its names are not known, and every value with a `name=` behind a comma is.
 - **A credential sent as a whole `Cookie` header** (an `apiKey` scheme `in: header` named `Cookie`) stands before the cookies of the parameters, in one header: `session=s1; theme=dark`. `cookies` holds the parameters only. The names in it are the credential's: a cookie parameter of one of them is left out, and an input that chooses one is refused ([Names the input chooses](#names-the-input-chooses)).
 - **A server that decodes its cookies** also decodes a value that was sent as it is: it reads `%41` as `A`. Give such a server a value with a `%` already encoded (`%2541`).
 
@@ -629,7 +647,7 @@ request.cookies; // { id: 'abc', color: 'blue', R: '100', G: '200', B: '150' }
 
 ## Errors
 
-Every failure is a `RequestBuildError` with a `code`, so a program need not read the message, and a `context` object. A code keeps its meaning; a later release can add one, so treat a code you do not know like any other refusal. The type is `RequestBuildErrorCode`.
+Every failure is a `RequestBuildError` with a `code`, so a program need not read the message, and a `context` object. A message names the parameter and the kind of its value (`received a string`), never the value, which can be a credential. It shows a long name cut, and control and invisible characters escaped. `context` holds names as they are: escape them before you write them to a log. A code keeps its meaning; a later release can add one, so treat a code you do not know like any other refusal. The type is `RequestBuildErrorCode`.
 
 ```typescript
 import { RequestBuildError, buildHttpRequest } from "mcp-from-openapi";
@@ -647,17 +665,17 @@ try {
 | --- | --- |
 | `INVALID_TOOL` | The tool is not of the shape the generator makes: its metadata, its path, or an entry of its mapper |
 | `INVALID_METHOD` | The method is no HTTP token, or is `CONNECT` |
-| `INVALID_BASE_URL` | The base URL is not http(s), has no host, or has a fragment; or it is a server URL of the document with a query, or one the defaults of its variables make longer than 65,536 characters |
+| `INVALID_BASE_URL` | The base URL is not http(s), has no host, is no URL, or has a fragment or a backslash in its host; or it is a server URL of the document with a query, a user name or a password, or one the defaults of its variables make longer than 65,536 characters |
 | `UNRESOLVED_SERVER_VARIABLE` | A variable of the server URL has no default |
 | `INVALID_MEDIA_TYPE` | The `contentType` of a mapper entry names no media type |
 | `INVALID_ENCODING_OBJECT` | An Encoding Object that cannot be read |
-| `INVALID_HEADER_NAME`, `INVALID_COOKIE_NAME` | A name that is no token |
+| `INVALID_HEADER_NAME`, `INVALID_COOKIE_NAME` | A name that is no token, or a header the HTTP client or a proxy sets |
 | `UNSUPPORTED_RUNTIME` | The runtime has no `FormData` or `Blob` |
-| `INVALID_INPUT` | The input is not an object |
+| `INVALID_INPUT` | The input is not an object, or a value in it throws while it is read (a getter, a proxy) |
 | `MISSING_PARAMETER` | A required parameter has no value |
 | `UNRESOLVED_PATH_PARAMETER` | A `{name}` of the path has no value |
-| `INVALID_PATH` | The path would name another resource: a value that is empty, `.` or `..`, or holds a `/` or `\` |
-| `UNSUPPORTED_VALUE` | A value its place, `style` or media type has no form for, such as an object where a text goes |
+| `INVALID_PATH` | The path would name another resource: a value that is empty, `.` or `..`, or holds a `/` or `\`. The message shows the template of the path (`context.template`), not the path |
+| `UNSUPPORTED_VALUE` | A value its place, `style` or media type has no form for, such as an object where a text goes, a function or a symbol; or a request past one of the [limits](#limits) |
 | `UNSUPPORTED_FILE` | A file or bytes where only a text or JSON can be sent |
 | `INVALID_JSON` | A value JSON has no text for: a cycle, a BigInt, too deep or too long |
 | `INVALID_TEXT` | A text with a lone surrogate |
@@ -678,7 +696,9 @@ Among the refusals: a missing required parameter, `null` where a primitive is ne
 - **A value its media type cannot carry**: an `application/x-www-form-urlencoded` parameter that is not an object, or any other media type given something that is not a string, number, boolean or bigint (`context.contentType` holds the media type).
 - **A file or bytes** where a text or JSON is written ([Body media types](#body-media-types)).
 - **A base URL that is refused**: `context.baseUrl` holds it as the message shows it, up to its `?` or `#` and with `***` for a user name and a password.
-- **A value that is not JSON**: a cycle, a nesting deeper than 1,000 levels, a JSON text longer than V8's maximum string length, a BigInt, a function, or whatever a throwing `toJSON`, getter or proxy raises while the value is read (a getter that throws used to escape as its own error; it is a `RequestBuildError` now). `context` holds `param` and `location`.
+- **A value that is not JSON**: a cycle, a nesting deeper than 1,000 levels, a JSON text longer than V8's maximum string length, a BigInt, a function, a symbol, or whatever a throwing `toJSON`, getter or proxy raises while the value is read (a getter that throws used to escape as its own error; it is a `RequestBuildError` now). `context` holds `param` and `location`.
+- **A list with a place left out** (`Array(3)`, `[1, , 2]`) where each item is a text: such a place is read as `undefined`, which has none. A list in a JSON text has `null` there, as `JSON.stringify` writes it.
+- **A value that throws while it is read**: `INVALID_INPUT` with the first line of what it throws. `context` holds `param`, `inputKey` and `location`.
 - **A credential added to a whole query that has no pairs** (JSON or other media type): `context` holds `param`, `location` and `wholeQuery` (the whole-query parameter's name).
 - **A name the input chooses that the tool reserves**: a form whole query, an exploded form object in the query, an exploded `style: cookie` object or a form or multipart field with an Encoding Object that names a credential or a sibling parameter or field, or two cookie objects naming one cookie (`context` holds `param`, `inputKey`, `location`, `name`, `reservedBy`; see [Names the input chooses](#names-the-input-chooses)).
 - **An Encoding Object that cannot be applied**: a map or an entry that is not an object, a `style` that is not a string, an `explode` or `allowReserved` that is not a boolean, a `contentType` that names no media type, or `headers` that is not an object (for these, `context` holds `param`, `inputKey`, `location` and `field`); a `deepObject` field that holds an array of objects, or an array item that is an object under any other style; an object under a `contentType` that needs a string (`text/plain`); a part header with an invalid name or value (see [Encoding Objects](#encoding-objects)).

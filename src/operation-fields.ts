@@ -1,6 +1,17 @@
 import { appendPointer, describeValue, isSpecObject, ownProperty, type SpecDiagnostic } from 'openapi-spec';
+import { isExtensionKey } from './reference-sites';
 import { readStatusKey } from './response-builder';
 import { DIAGNOSTIC_CODES, type OperationObject } from './types';
+
+/** The paths of a Paths Object with their path items: every entry but the specification extensions (`x-...`) */
+export function pathEntries(paths: object | null | undefined): Array<[string, unknown]> {
+  return Object.entries(paths ?? {}).filter(([path]) => !isExtensionKey(path));
+}
+
+/** The path item of `path` in a Paths Object, `undefined` when it has none (`pathEntries`) */
+export function pathItemOf(paths: unknown, path: string): unknown {
+  return isExtensionKey(path) ? undefined : ownProperty(paths, path);
+}
 
 /**
  * The `INVALID_FIELD_TYPE` warning for a field whose `value` is of another

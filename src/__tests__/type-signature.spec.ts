@@ -1,4 +1,5 @@
 /** Tests for TypeScript call-signature emission */
+import { SchemaError } from '../errors';
 import { emitToolTypeScript, toPascalIdentifier } from '../type-signature';
 import type { JsonSchema } from '../types';
 
@@ -128,6 +129,10 @@ describe('emitToolTypeScript type printing', () => {
     );
   });
 
+  it('prints a list whose prefixItems are empty', () => {
+    expect(outputType({ type: 'array', prefixItems: [], items: { type: 'string' } })).toBe('[...string[]]');
+  });
+
   it('prints tuples from prefixItems and legacy array items', () => {
     expect(outputType({ type: 'array', prefixItems: [{ type: 'string' }, { type: 'number' }] })).toBe(
       '[string, number]',
@@ -187,6 +192,73 @@ describe('emitToolTypeScript type printing', () => {
     expect(outputType(deep, { maxDepth: 2 })).toBe('{ l1?: { l2?: unknown } }');
     expect(outputType(deep, { maxDepth: 1 })).toBe('{ l1?: unknown }');
     expect(outputType(deep, { maxDepth: Number.NaN })).toBe('{ l1?: { l2?: string } }');
+  });
+});
+
+describe('emitToolTypeScript text', () => {
+  const declared = (property: object, options?: any): string =>
+    emitToolTypeScript('t', undefined, { type: 'object', properties: { a: property } } as JsonSchema, undefined, options)
+      .declaration.split('\n\ntype TOutput')[0];
+
+  it('writes characters no one sees as their escapes, in comments, names and literals', () => {
+    const text = 'a\u200b\u202eb\u0085\ud83d\ud83d\ude00';
+    const escaped = 'a\\u200b\\u202eb\\u0085\\ud83d\ud83d\ude00';
+    expect(sig({ type: 'object', properties: { [text]: { enum: [text, 'é "x"'] } } })).toBe(
+      `(input?: { "${escaped}"?: "${escaped}" | "é \\"x\\"" }) => Promise<unknown>`,
+    );
+    expect(declared({ type: 'string', description: text, format: text, default: text })).toBe(
+      ['interface TInput {', '  /**', `   * ${escaped}`, `   * @format ${escaped}`, `   * @default "${escaped}"`, '   */', '  a?: string;', '}'].join('\n'),
+    );
+    const { declaration } = emitToolTypeScript('t', text, {}, { anyOf: [{ 'x-status-code': 200, 'x-content-type': 'a\nb' }] } as any);
+    expect(declaration.split('\n')[0]).toBe(`/** ${escaped} */`);
+    expect(declaration).toContain('  | /** status 200 (a\\u000ab) */ unknown;');
+  });
+
+  it('starts a line of a comment at every line break, and keeps tabs', () => {
+    expect(declared({ type: 'string', description: 'one\r\n\ttwo\rthree\nfour' })).toBe(
+      ['interface TInput {', '  /**', '   * one', '   * \ttwo', '   * three', '   * four', '   */', '  a?: string;', '}'].join('\n'),
+    );
+  });
+
+  it('leaves out a default JSON has no form for', () => {
+    const own: any = {};
+    own.own = own;
+    for (const value of [own, undefined, NaN]) expect(declared({ type: 'string', default: value })).toBe('interface TInput {\n  a?: string;\n}');
+  });
+
+  it('leaves out a comment, a default or a literal there is no room for, and what comes after it is unknown', () => {
+    const tooLong = 'x'.repeat(10_000_000);
+    const lines = '\n'.repeat(2_000_000);
+    const escaped = '\u200b'.repeat(2_000_000);
+    for (const property of [{ description: tooLong }, { description: lines }, { description: escaped }, { default: tooLong }, { const: tooLong }, { enum: ['a', escaped] }]) {
+      expect(declared({ type: 'string', ...property })).toBe('interface TInput {\n  a?: unknown;\n}');
+    }
+    for (const description of [`${tooLong}x`, `${lines}${lines}`, escaped]) {
+      expect(emitToolTypeScript('t', description, {}).declaration).toBe(emitToolTypeScript('t', undefined, {}).declaration);
+    }
+  });
+
+  it('has room for 10 million characters, then types are unknown and without comments', () => {
+    const long = { type: 'string', description: 'x'.repeat(6_000_000) };
+    const properties = { a: long, b: long, c: long, d: { type: 'object', properties: { e: long } } };
+    const { signature, declaration } = emitToolTypeScript('t', undefined, { type: 'object', properties } as any, { type: 'object', properties } as any);
+    // The signature has no comments
+    const type = '{ a?: string; b?: string; c?: string; d?: { e?: string } }';
+    expect(signature).toBe(`(input?: ${type}) => Promise<${type}>`);
+    const comment = `  /** ${long.description} */\n`;
+    const body = `{\n${comment}  a?: string;\n  b?: unknown;\n  c?: unknown;\n  d?: unknown;\n}`;
+    expect(declaration === `interface TInput ${body}\n\ninterface TOutput ${body}\n\ndeclare function t(input?: TInput): Promise<TOutput>;`).toBe(true);
+  });
+
+  it('refuses a type nested too deeply to write', () => {
+    let schema: any = { type: 'string' };
+    for (let level = 0; level < 100_000; level++) schema = { type: 'array', items: schema };
+    expect(() => sig(schema, undefined, { maxDepth: 1e6 })).toThrow(
+      new SchemaError(
+        'A schema is nested too deeply to write its type; lower maxSchemaDepth or maxDepth 1000000 (maximum call stack size exceeded).',
+      ),
+    );
+    expect(sig(schema)).toBe(`(input: unknown${'[]'.repeat(8)}) => Promise<unknown>`);
   });
 });
 
@@ -372,6 +444,11 @@ describe('emitToolTypeScript assembly', () => {
     } as JsonSchema);
     expect(declaration).toContain('/** status 200 (*\\/*) */ string');
     expect(declaration).not.toContain('(*/*)');
+  });
+
+  it.each(['undefined', 'globalThis'])('suffixes %s, which names something in every program', (name) => {
+    const { declaration } = emitToolTypeScript(name, undefined, { type: 'object' }, undefined);
+    expect(declaration).toContain(`declare function ${name}_(`);
   });
 
   it('suffixes reserved words used as function names', () => {

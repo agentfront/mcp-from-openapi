@@ -96,6 +96,7 @@ import {
 } from './response-builder';
 import {
   SchemaBuilder,
+  budgetProblem,
   fitSchemaDepth,
   positiveOr,
   resolveSchemaLimits,
@@ -121,8 +122,10 @@ import {
   operationPointer,
   parameterContentDiagnostics,
   pathFragmentDiagnostics,
+  pathItemPointer,
   requestBodyTypeDiagnostics,
   serverUrlDiagnostics,
+  type ServerMarks,
   skippedOperationDiagnostics,
   validationInfos,
   versionError,
@@ -135,12 +138,12 @@ import {
   blockListIncludes,
   isBlockedHostname,
   normalizeSsrfOptions,
+  assertAccessOptions,
   safeFetch,
   safeFetchWithFinalUrl,
   DEFAULT_MAX_RESPONSE_BYTES,
 } from './ssrf';
 import {
-  asUrlPath,
   findRelativeReference,
   findSelfReferences,
   localReferenceReader,
@@ -161,6 +164,7 @@ import {
 } from './base-uri';
 import { ExampleReferences } from './example-references';
 import { assertBoundedExpansion, copyJsonValue, type CopyBudget } from './json-copy';
+import { isCredentialHeader } from './header-names';
 import { parseYamlText } from './yaml-document';
 import { MergedReferences, documentOf } from './merged-references';
 import { MAX_COPIED_VALUES, ReferenceLimitError } from './reference-limits';
@@ -196,6 +200,8 @@ import { classifyMediaType } from './media-type';
 import { once } from './once';
 import {
   fieldTypeDiagnostic,
+  pathEntries,
+  pathItemOf,
   readOperationFields,
   readScopes,
   scalarText,
@@ -241,6 +247,13 @@ type FoundSecurityScheme =
 function sendableScheme(name: string, scheme: Record<string, unknown>): FoundSecurityScheme {
   const found = securitySchemeProblem(scheme, getSpecProfile(LATEST_SPEC_FAMILY));
   if (found !== undefined) return { problem: found.problem, code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME };
+  const header = scheme['type'] === 'apiKey' && scheme['in'] === 'header' ? (scheme['name'] as string) : undefined;
+  if (header !== undefined && !isCredentialHeader(header)) {
+    return {
+      problem: `is sent in the header ${describeValue(header)}, which the HTTP client or a proxy sets`,
+      code: DIAGNOSTIC_CODES.UNSUPPORTED_SECURITY_SCHEME,
+    };
+  }
   // A falsy `scheme` is read as absent, which is `bearer`. Any other value would only be a guess at how to sign in
   const httpScheme = ownProperty(scheme, 'scheme');
   if (scheme['type'] !== 'http' || !httpScheme || typeof httpScheme === 'string') return { name, scheme };
@@ -296,6 +309,9 @@ function fromValidationWarning(warning: ValidationWarning): SpecDiagnostic {
     path: warning.path,
   };
 }
+
+/** The operations without a tool that a run prints a line for each: a document can have thousands */
+const MAX_PRINTED_FAILURES = 100;
 
 /** Longest stretch of an overlay target quoted in a diagnostic: a target holds a path key and often a filter. */
 const OVERLAY_TARGET_MAX_LENGTH = 256;
@@ -364,10 +380,12 @@ const SHARED_CONVERSION_BUDGET_FACTOR = 4;
 /**
  * Apply the `secureDefaults` load preset: redirects off, external `$ref`
  * resolution disabled. Explicitly-set options always win over the preset.
+ * An option that says what may be read and has another type is a `LoadError`.
  */
 function applySecureDefaults(given: LoadOptions | null): LoadOptions {
   // `null`, from a caller without types, is no options
   const options = given ?? {};
+  assertAccessOptions(options);
   if (!options.secureDefaults) return options;
   return {
     ...options,
@@ -519,20 +537,30 @@ const SSRF_REASON_RULES: ReadonlyMap<unknown, RefRule> = new Map<unknown, RefRul
   ['too-large', 'too-large'],
 ]);
 
+/** The error with which a request ends that took too long. By name: Node's own can come from another realm. */
+const isTimeout = (error: unknown): boolean => (Object(error) as { name?: unknown }).name === 'AbortError';
+
+/**
+ * Why a request failed, from the error it threw: the code of the system or of TLS when it has one, as its message can
+ * name the address that a name leads to, or the names in a certificate. Node.js's own mistakes of use have a message.
+ */
+function requestProblem(error: unknown, timeoutMs: number): string {
+  if (isTimeout(error)) return `no answer within ${timeoutMs} ms (LoadOptions.timeout)`;
+  const { code, message } = Object(error) as { code?: unknown; message?: unknown };
+  return typeof code === 'string' && !/^ERR_(?!TLS_|SSL_)/.test(code)
+    ? `the request failed (${messageText(code, 64)})`
+    : messageText(String(message), REF_TEXT_MAX_LENGTH);
+}
+
 /** Why fetching a reference failed, from the error the fetch threw. */
 function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
-  // By name and fields: Node's own errors can come from another realm, where `instanceof Error` is false
-  const { name, message } = Object(error) as { name?: unknown; message?: unknown };
   if (error instanceof SsrfError) {
     // Every reason the guard gives for an allowed URL has a rule; the others cannot happen here
     const rule = SSRF_REASON_RULES.get(error.context?.['reason']);
     /* c8 ignore next */
     return { rule: rule ?? 'fetch-failed', reason: messageText(error.message, REF_TEXT_MAX_LENGTH) };
   }
-  if (name === 'AbortError') {
-    return { rule: 'timeout', reason: `no answer within ${timeoutMs} ms (LoadOptions.timeout)` };
-  }
-  return { rule: 'fetch-failed', reason: messageText(String(message), REF_TEXT_MAX_LENGTH) };
+  return { rule: isTimeout(error) ? 'timeout' : 'fetch-failed', reason: requestProblem(error, timeoutMs) };
 }
 
 /** Escapes of characters in a file path that `decodeURI` keeps */
@@ -554,11 +582,25 @@ async function readUpTo(handle: FileHandle, limit: number): Promise<Buffer | und
 }
 
 /**
- * The local file a reference names, read only when it is a regular file of at most `DEFAULT_MAX_RESPONSE_BYTES`: a device never ends, and opening a pipe waits for a writer
- * (it is opened without waiting). A `file:` URL naming a host (a network share) is refused.
+ * What `read` makes of the local file `path`, which must be a regular file: a device never ends, and opening a pipe
+ * waits for a writer (it is opened without waiting).
  */
+async function withRegularFile<T>(path: string, read: (handle: FileHandle, size: number) => Promise<T>): Promise<T> {
+  const { promises, constants } = await import('node:fs');
+  // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
+  const handle = await promises.open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) throw new Error('it is not a regular file');
+    return await read(handle, stats.size);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The local file a reference names, of at most `DEFAULT_MAX_RESPONSE_BYTES`. A `file:` URL naming a host (a network share) is refused. */
 async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
-  const [{ promises, constants }, { fileURLToPath }] = await Promise.all([import('node:fs'), import('node:url')]);
+  const { fileURLToPath } = await import('node:url');
   try {
     let path: string;
     if (/^file:/i.test(reference)) {
@@ -569,20 +611,14 @@ async function readLocalFile(reference: string): Promise<Buffer | RefRefusal> {
       const escaped = reference.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
       path = decodeURI(escaped.replace(RESERVED_PATH_ESCAPES, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16))));
     }
-    // `O_NONBLOCK` is undefined on Windows, which `|` reads as 0
-    const handle = await promises.open(path.replace(/[\\/]$/, ''), constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      const stats = await handle.stat();
-      if (!stats.isFile()) return { rule: 'file-error', reason: 'it is not a regular file' };
-      const tooLarge: RefRefusal = {
-        rule: 'too-large',
-        reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
-      };
-      if (stats.size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
+    const tooLarge: RefRefusal = {
+      rule: 'too-large',
+      reason: `the file exceeds ${DEFAULT_MAX_RESPONSE_BYTES} bytes`,
+    };
+    return await withRegularFile(path.replace(/[\\/]$/, ''), async (handle, size) => {
+      if (size > DEFAULT_MAX_RESPONSE_BYTES) return tooLarge;
       return (await readUpTo(handle, DEFAULT_MAX_RESPONSE_BYTES)) ?? tooLarge;
-    } finally {
-      await handle.close();
-    }
+    });
   } catch (error: unknown) {
     const { code, message } = Object(error) as { code?: unknown; message?: unknown };
     return {
@@ -611,10 +647,31 @@ const WORKING_DIRECTORY = '<working directory>/';
 /** The most stretches of user information an error hides one by one: a reference that holds more is shown as `***` */
 const MAX_HIDDEN_STRETCHES = 16;
 
-/** The working directory as a reference resolved against it holds it, written out and as a URL path writes it */
-function workingDirectoryForms(): string[] {
-  const directory = `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
-  return directory === '/' ? [] : [...new Set([directory, asUrlPath(directory)])];
+/** The working directory with `/` between and behind its folders */
+function workingDirectory(): string {
+  return `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
+}
+
+/**
+ * A pattern for `folder`, as an address or an error of the system holds it: what writes a path as a URL escapes some
+ * characters and leaves others, so each may be either. `folder` has `/` for a `\`, which is a separator or not.
+ */
+function folderPattern(folder: string): string {
+  const encoder = new TextEncoder();
+  return folder.replace(/[^A-Za-z0-9]/gu, (character) => {
+    if (character === '/') return '(?:[/\\\\]|%5C)';
+    const escapes = [...encoder.encode(character)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`);
+    return `(?:${character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|${escapes.join('')})`;
+  });
+}
+
+/** `text` with the working directory shown by a name, unless it is the root, which tells nothing */
+function hideWorkingDirectory(text: string): string {
+  const directory = workingDirectory();
+  if (directory === '/') return text;
+  // The parser of URLs writes the letter of a drive small
+  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  return text.replace(new RegExp(folderPattern(directory), flags), () => WORKING_DIRECTORY);
 }
 
 /**
@@ -625,19 +682,10 @@ function hideFoldersAbove(text: string): string {
   const above = (folder: string): string => folder.slice(0, folder.lastIndexOf('/', folder.length - 2) + 1);
   let hidden = text;
   let label = WORKING_DIRECTORY;
-  for (
-    let folders = workingDirectoryForms().map(above);
-    folders.some((folder) => folder.length > 1);
-    folders = folders.map(above)
-  ) {
+  for (let folder = above(workingDirectory()); folder.length > 1; folder = above(folder)) {
     label += '../';
-    for (const folder of folders) {
-      const pattern = folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      hidden = hidden.replace(
-        new RegExp(`(^|[\\s"]|file://)${pattern}`, 'g'),
-        (_match, before: string) => before + label,
-      );
-    }
+    const pattern = new RegExp(`(^|[\\s"]|file://)${folderPattern(folder)}`, 'g');
+    hidden = hidden.replace(pattern, (_match, before: string) => before + label);
   }
   return hidden;
 }
@@ -647,8 +695,7 @@ function hideFoldersAbove(text: string): string {
  * `ExternalRefError` it shows no query, no user information and no working directory.
  */
 function scrubMessage(message: string): string {
-  const relative = workingDirectoryForms().reduce((text, form) => text.split(form).join(WORKING_DIRECTORY), message);
-  return hideFoldersAbove(relative).replace(/[^\s"]+/g, (word) =>
+  return hideFoldersAbove(hideWorkingDirectory(message)).replace(/[^\s"]+/g, (word) =>
     word.includes('/') ? redactUserInfo(withoutQuery(word)) : word,
   );
 }
@@ -671,17 +718,11 @@ class ExternalRefError extends Error {
     // User information may be a real credential: never quoted, also where resolving moved it into a path
     // (`https:u:p@h/x` read as the local file `<cwd>/u:p@h/x`); nor are queries or the working directory
     const secrets = userInfoOf(target.reference);
-    const hidden = [
-      ...secrets.map((secret): [string, string] => [secret, '***']),
-      ...workingDirectoryForms().map((form): [string, string] => [form, WORKING_DIRECTORY]),
-    ];
-    const scrub = (text: string): string =>
-      secrets.length > MAX_HIDDEN_STRETCHES
-        ? '***'
-        : hidden.reduce(
-            (scrubbed, [secret, label]) => scrubbed.split(secret).join(label),
-            redactUserInfo(withoutQuery(text)),
-          );
+    const scrub = (text: string): string => {
+      if (secrets.length > MAX_HIDDEN_STRETCHES) return '***';
+      const shown = redactUserInfo(withoutQuery(text));
+      return hideWorkingDirectory(secrets.reduce((scrubbed, secret) => scrubbed.split(secret).join('***'), shown));
+    };
     const base = target.baseUrl === undefined ? undefined : hideFoldersAbove(scrub(target.baseUrl));
     // What an absolute reference resolves to is what the document says, and stays: another text would confirm a guess
     const isAbsolute = /^([A-Za-z][A-Za-z0-9+.-]*:|[\\/])/.test(target.reference);
@@ -898,17 +939,14 @@ function hasUnboundedArray(node: unknown, seen = new Set<unknown>()): boolean {
   const isArray = type === 'array' || (Array.isArray(type) && type.includes('array'));
   if (isArray && record['maxItems'] === undefined) return true;
 
-  const children: unknown[] = [];
+  const holds = (child: unknown): boolean => hasUnboundedArray(child, seen);
   const properties = record['properties'];
-  if (properties && typeof properties === 'object') children.push(...Object.values(properties));
-  for (const key of ['items', 'additionalProperties', 'contentSchema']) {
-    const value = record[key];
-    if (value && typeof value === 'object') children.push(value);
-  }
-  for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
-    if (Array.isArray(record[key])) children.push(...(record[key] as unknown[]));
-  }
-  return children.some((child) => hasUnboundedArray(child, seen));
+  if (properties && typeof properties === 'object' && Object.values(properties).some(holds)) return true;
+  if (['items', 'additionalProperties', 'contentSchema'].some((key) => holds(record[key]))) return true;
+  return ['allOf', 'anyOf', 'oneOf', 'prefixItems'].some((key) => {
+    const members = record[key];
+    return Array.isArray(members) && members.some(holds);
+  });
 }
 
 /**
@@ -1110,6 +1148,23 @@ function matchesGlob(glob: string, path: string): boolean {
   return positions.has(tokens.length);
 }
 
+/** The part of a tool name a path gives, before the limits on a name: `/pets/{id}` is `pets_By_id` */
+function pathNamePart(path: string): string {
+  return trimUnderscores(
+    path
+      .replace(/\{([^{}]+)\}/g, 'By_$1')
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .replace(/_+/g, '_'),
+  );
+}
+
+/** What the operations of a path item have from its key alone */
+interface PathFacts {
+  readonly path: string;
+  readonly namePart: string;
+  readonly templateNames: ReadonlySet<string>;
+}
+
 /** One UTF-8 character as its escapes, or an ASCII character a URL parser escapes in a path, but for `{` and `}` */
 const ESCAPED_CHARACTER =
   /%[CD][0-9A-F]%[89AB][0-9A-F]|%E[0-9A-F](?:%[89AB][0-9A-F]){2}|%F[0-4](?:%[89AB][0-9A-F]){3}|%(?:20|22|3C|3E|5E|60)/g;
@@ -1228,7 +1283,8 @@ export function dedupedToolName(
  * `maxLength` are truncated with a hash suffix derived from the FULL original
  * name, keeping truncated names unique and stable across regenerations.
  * `fallbackSeed` names the operation (method + path) when sanitization leaves
- * nothing usable.
+ * nothing usable, and gives the name of a member every object has
+ * (`toString`, `constructor`) its suffix.
  */
 export function normalizeToolName(raw: string, maxLength: number, fallbackSeed: string): string {
   // Hash the RAW name, not the sanitized one: two raws differing only in
@@ -1242,7 +1298,10 @@ export function normalizeToolName(raw: string, maxLength: number, fallbackSeed: 
   }
 
   const cap = Math.min(Math.max(1, maxLength), MCP_MAX_TOOL_NAME_LENGTH);
-  if (name.length > cap) {
+  // A server or client that keeps its tools in an object finds `toString` in it before any tool is there
+  const inherited = name in Object.prototype;
+  if (inherited) hashSeed = fallbackSeed;
+  if (name.length > cap || inherited) {
     // 9 = '_' + 8-char hash. Below that there is no room for a readable base.
     if (cap >= 13) {
       name = `${name.slice(0, cap - 9)}_${fnv1aHex(hashSeed)}`;
@@ -1308,6 +1367,8 @@ export class OpenAPIToolGenerator {
   private readonly localReference: ReturnType<typeof localReferenceReader>;
   /** With `dereference: false`: each path item with the references of its parameters read */
   private readonly readPathItems = new WeakMap<object, PathItemObject>();
+  /** What the last path key says, for all operations of its path item (`factsOf`) */
+  private pathFacts?: PathFacts;
   /** Paths (`pathKey`) whose Path Item diagnostics are recorded */
   private readonly walkedPaths = new Set<string>();
 
@@ -1391,6 +1452,21 @@ export class OpenAPIToolGenerator {
     if (this.swagger && entry.path !== undefined) entry.document ??= 'source';
     this.diagnostics.set(key, entry);
     if (entry.severity === 'info') this.infoKeys.push(key);
+  }
+
+  /** What is read of a path key, read once for the operations of one path item after another */
+  private factsOf(path: string): PathFacts {
+    if (this.pathFacts?.path !== path) {
+      this.pathFacts = { path, namePart: pathNamePart(path), templateNames: new Set(pathTemplateNames(path)) };
+    }
+    return this.pathFacts;
+  }
+
+  /** `addDiagnostic`, for a finding that thousands of operations can have: made only while it can still be told apart */
+  private addRepeated(severity: SpecDiagnostic['severity'], make: () => SpecDiagnostic): void {
+    const full = this.diagnostics.size >= MAX_DIAGNOSTICS && (severity === 'info' || this.infoKeys.length === 0);
+    if (full && this.droppedKeys.size >= MAX_DROPPED_KEYS) this.dropped[severity]++;
+    else this.addDiagnostic(make());
   }
 
   /** Counts a finding left out of the full list, once per finding as far as `MAX_DROPPED_KEYS` allows. */
@@ -1508,7 +1584,7 @@ export class OpenAPIToolGenerator {
    * `path` comes in two forms, like `ValidationErrorDetail.path`: a
    * forwarded validator warning whose code predates OpenAPI 3.2 support
    * (`NO_OPERATION_ID`, `NO_OPERATIONS`) keeps its historical form, the path
-   * key unescaped (`/paths//pets/get/operationId`); every other diagnostic
+   * key with its slashes (`/paths//pets/get/operationId`); every other diagnostic
    * carries an RFC 6901 JSON Pointer (`/paths/~1pets/get`), whose segments
    * are escaped for display and capped, so a capped one does not resolve.
    *
@@ -1552,6 +1628,7 @@ export class OpenAPIToolGenerator {
    */
   static async fromURL(url: string, rawOptions: LoadOptions = {}): Promise<OpenAPIToolGenerator> {
     const options = applySecureDefaults(rawOptions);
+    const timeoutMs = options.timeout ?? 30000;
     try {
       // A bad option fails before anything is fetched
       if (options.documentUri !== undefined) parseDocumentUri(options.documentUri);
@@ -1560,9 +1637,13 @@ export class OpenAPIToolGenerator {
       // instead of letting the HTTP client follow 3xx blindly. See ssrf.ts.
       const { response, url: finalUrl } = await safeFetchWithFinalUrl(url, {
         headers: options.headers,
-        timeoutMs: options.timeout ?? 30000,
+        timeoutMs,
         followRedirects: options.followRedirects ?? true,
         ssrf: normalizeSsrfOptions(options.refResolution),
+      }).catch((error: unknown) => {
+        if (error instanceof LoadError) throw error;
+        const context = { url: shownUrl(url), originalError: error };
+        throw new LoadError(`Failed to load OpenAPI spec from URL: ${requestProblem(error, timeoutMs)}`, context);
       });
 
       if (!response.ok) {
@@ -1607,12 +1688,13 @@ export class OpenAPIToolGenerator {
   static async fromFile(filePath: string, options: LoadOptions = {}): Promise<OpenAPIToolGenerator> {
     try {
       // A bad option fails before anything is read
-      if (options?.documentUri !== undefined) parseDocumentUri(options.documentUri);
+      const { documentUri } = applySecureDefaults(options);
+      if (documentUri !== undefined) parseDocumentUri(documentUri);
       // Lazy-load Node builtins so the module is importable off-Node (Workers).
-      const [path, fs, url] = await Promise.all([import('path'), import('fs/promises'), import('url')]);
+      const [path, url] = await Promise.all([import('path'), import('url')]);
       /* c8 ignore next -- both branches tested but V8 source-map misaligns ternary */
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(process.cwd(), filePath);
-      const content = await fs.readFile(absolutePath, 'utf-8');
+      const content = await withRegularFile(absolutePath, (handle) => handle.readFile('utf-8'));
       const ext = path.extname(filePath).toLowerCase();
 
       let document: OpenAPIDocument;
@@ -1721,9 +1803,12 @@ export class OpenAPIToolGenerator {
     return document;
   }
 
-  /** Validates `document`. With `LoadOptions.baseUrl` no request goes to its servers, so their URLs give no warning */
+  /**
+   * Validates `document` as the version generation reads it by. With `LoadOptions.baseUrl` no request goes to its
+   * servers, so their URLs give no warning
+   */
   private validated(document: OpenAPIDocument): Promise<ValidationResult> {
-    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl);
+    return new Validator()['validateFor'](this.bounded(document, false), !this.options.baseUrl, this.specVersion);
   }
 
   /**
@@ -2268,7 +2353,7 @@ export class OpenAPIToolGenerator {
     });
     try {
       const documents = new ReferencedDocuments(this.documentReader(reads), (document) => examples.takeOut(document, true));
-      await documents.load(copy, entryAddress(await this.entryRoot()));
+      await documents.load(copy, entryAddress(await this.entryRoot()), this.documentBase?.isRemote);
       const references = new MergedReferences(documents, namedReferences(copy, targets));
       const document = documentOf(references.replaceIn(copy)) as OpenAPIDocument;
       examples.putBack(document);
@@ -2398,7 +2483,10 @@ export class OpenAPIToolGenerator {
   private *generateOperations(options: GenerateOptions): Generator<GeneratedOperation, void> {
     const document = this.bounded(this.getDocument(), true, resolveSchemaLimits(options).maxNodes);
     const usedNames = new Set<string>();
-    const run = runBudget(options, this.options.secureDefaults);
+    let failures = 0;
+    const run = runBudget(options, this.options.secureDefaults, [this.declaredDocument()]);
+    this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     // A naming callback receives the operation once its schemas are made, and may take a response out of it
     const copyOf = once((responses: OperationObject['responses']) => withValuesRead(responses, (response) => response));
 
@@ -2414,7 +2502,7 @@ export class OpenAPIToolGenerator {
     // OpenAPI 3.2, `query` and `additionalOperations` sorted by method. Stable
     // output across spec re-serializations keeps clients' prompt caches
     // effective. (object keys are unique, so the comparator never sees equal paths)
-    const sortedPaths = Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
+    const sortedPaths = pathEntries(paths).sort(([a], [b]) => (a < b ? -1 : 1));
 
     for (const [pathStr, pathItem] of sortedPaths) {
       // A path item that is still a reference (not read, or dereferencing off) holds no operation to read
@@ -2424,11 +2512,14 @@ export class OpenAPIToolGenerator {
           severity: 'warning',
           code: DIAGNOSTIC_CODES.UNRESOLVED_REFERENCE,
           message,
-          path: jsonPointer('paths', pathStr),
+          path: pathItemPointer(pathStr),
         });
         if (matchesPathFilters(pathStr, options)) yield { path: pathStr, reason: message };
         continue;
       }
+      // The globs say the same of all its operations
+      let selected: boolean | undefined;
+      const pathSelected = (): boolean => (selected ??= matchesPathFilters(pathStr, options));
 
       for (const entry of this.walkPathItem(pathStr, pathItem, true)) {
         // Fixed methods are lowercase field names (names and dedup hashes are
@@ -2439,7 +2530,7 @@ export class OpenAPIToolGenerator {
         // Apply filters
         const writtenId = ownProperty(entry.operation, 'operationId');
         const item = pathItem as PathItemObject;
-        if (!this.shouldIncludeOperation(operation, writtenId, pathStr, method, options, document, item)) {
+        if (!this.shouldIncludeOperation(operation, writtenId, pathStr, method, options, document, item, pathSelected)) {
           continue;
         }
 
@@ -2494,7 +2585,7 @@ export class OpenAPIToolGenerator {
           const label = operationLabel(method, pathStr);
           // The reason of one skipped on purpose starts with the operation too
           const said = reason.startsWith(`${label}: `) ? reason.slice(label.length + 2) : reason;
-          console.warn(`Failed to generate tool for ${label}:`, said);
+          if (failures++ < MAX_PRINTED_FAILURES) console.warn(`Failed to generate tool for ${label}:`, said);
           // One skipped on purpose has its reason in a diagnostic already
           if (!skippedOperations.has(error as object)) {
             this.addDiagnostic({
@@ -2508,6 +2599,9 @@ export class OpenAPIToolGenerator {
         }
         yield generated;
       }
+    }
+    if (failures > MAX_PRINTED_FAILURES) {
+      console.warn(`Failed to generate ${failures - MAX_PRINTED_FAILURES} more tools; getDiagnostics() has the reasons`);
     }
   }
 
@@ -2523,7 +2617,7 @@ export class OpenAPIToolGenerator {
     const key = pathKey(pathStr);
     const walked = this.walkedPaths.has(key);
     if (walked && !list) return [];
-    const pointer = jsonPointer('paths', pathStr);
+    const pointer = pathItemPointer(pathStr);
     const listed = listOperations(pathItem, { layout: this.operationLayout, pointer });
     if (!walked) {
       this.walkedPaths.add(key);
@@ -2540,7 +2634,8 @@ export class OpenAPIToolGenerator {
   /** Records what is wrong with the server URLs of the document, a path item or an operation (`owner`, at `pointer`) */
   private checkServers(owner: unknown, pointer: string): void {
     if (this.options.baseUrl) return;
-    for (const diagnostic of serverUrlDiagnostics(ownProperty(owner, 'servers'), appendPointer(pointer, 'servers'))) {
+    const servers = ownProperty(owner, 'servers');
+    for (const diagnostic of serverUrlDiagnostics(servers, appendPointer(pointer, 'servers'), this.serverMarks)) {
       this.addDiagnostic(diagnostic);
     }
   }
@@ -2575,14 +2670,16 @@ export class OpenAPIToolGenerator {
 
     // Own-property lookups: a path or method named `constructor` must not
     // resolve through the prototype chain. One lookup, constant time.
-    const pathItem = ownProperty(document.paths, pathStr);
+    const pathItem = pathItemOf(document.paths, String(pathStr));
     if (pathItem !== undefined) this.walkPathItem(pathStr, pathItem, false);
     const entry = getOperation(pathItem, method, { layout: this.operationLayout });
 
     if (!entry) {
       throw new GenerationError(`Operation not found: ${operationLabel(String(method), pathStr)}`, { path: pathStr, method });
     }
-    const run = runBudget(options, this.options.secureDefaults);
+    const run = runBudget(options, this.options.secureDefaults, [this.declaredDocument()]);
+    this.textNamed = new WeakMap();
+    this.serverMarks = new WeakMap();
     const tool = this.buildToolGuarded(pathStr, pathItem, entry, options, run);
     run.keep(tool);
     return tool;
@@ -2780,7 +2877,7 @@ export class OpenAPIToolGenerator {
    */
   private unmappableParameter(pathStr: string, entry: OperationEntry, pathItem: unknown): SpecDiagnostic | undefined {
     const lists: Array<[unknown, string]> = [
-      [ownProperty(pathItem, 'parameters'), jsonPointer('paths', pathStr, 'parameters')],
+      [ownProperty(pathItem, 'parameters'), appendPointer(pathItemPointer(pathStr), 'parameters')],
       [ownProperty(entry.operation, 'parameters'), appendPointer(operationPointer(pathStr, entry), 'parameters')],
     ];
     let unnamed: SpecDiagnostic | undefined;
@@ -2788,9 +2885,9 @@ export class OpenAPIToolGenerator {
       if (!Array.isArray(parameters)) continue;
       for (let index = 0; index < parameters.length; index++) {
         const parameter: unknown = parameters[index];
-        const at = appendPointer(pointer, this.sourceIndex(parameters, index));
+        const at = (): string => appendPointer(pointer, this.sourceIndex(parameters, index));
         if (isReferenceObject(parameter)) {
-          return this.unresolvedReference(entry, pathStr, parameter, at, 'the operation makes no tool');
+          return this.unresolvedReference(entry, pathStr, parameter, at(), 'the operation makes no tool');
         }
         const name = ownProperty(parameter, 'name');
         if (unnamed === undefined && readParameterName(name).kind === 'invalid') {
@@ -2800,7 +2897,7 @@ export class OpenAPIToolGenerator {
             message:
               `${operationLabel(entry.method, pathStr)}: a parameter's name must be a non-empty string, found ` +
               `${describeValue(name)}, so it cannot be sent; the operation makes no tool`,
-            path: appendPointer(at, 'name'),
+            path: appendPointer(at(), 'name'),
           };
         }
         const location = ownProperty(parameter, 'in');
@@ -2812,12 +2909,18 @@ export class OpenAPIToolGenerator {
             `${operationLabel(entry.method, pathStr)}: parameter ${describeValue(name)} has ` +
             `location (in) ${describeValue(location)}, which is not mapped to a request ` +
             `(supported: ${MAPPED_PARAMETER_LOCATIONS.join(', ')}); the operation makes no tool`,
-          path: at,
+          path: at(),
         };
       }
     }
     return unnamed;
   }
+
+  /** The copies `withTextNames` made in this run, by parameter: thousands of operations can name one */
+  private textNamed = new WeakMap<object, object>();
+
+  /** What the URL of each Server Object has, for one run (`serverUrlDiagnostics`) */
+  private serverMarks: ServerMarks = new WeakMap();
 
   /**
    * A parameter list with each number or boolean `name` read as its text,
@@ -2838,7 +2941,9 @@ export class OpenAPIToolGenerator {
           appendPointer(pointer, this.sourceIndex(list, index)),
         ),
       );
-      return { ...parameter, name: name.name };
+      let copy = this.textNamed.get(parameter);
+      if (copy === undefined) this.textNamed.set(parameter, (copy = { ...parameter, name: name.name }));
+      return copy;
     });
     return changed ? named : list;
   }
@@ -2894,7 +2999,7 @@ export class OpenAPIToolGenerator {
     const listOf = (level: ParameterSlot['level']): unknown => (level === 'path' ? pathList : operationList);
     const listPointer = (level: ParameterSlot['level']): string =>
       level === 'path'
-        ? jsonPointer('paths', pathStr, 'parameters')
+        ? appendPointer(pathItemPointer(pathStr), 'parameters')
         : appendPointer(operationPointer(pathStr, entry), 'parameters');
     // A slot as the user wrote it: its index in the source list
     const source = (slot: ParameterSlot): ParameterSlot => ({ ...slot, index: this.sourceIndex(listOf(slot.level), slot.index) });
@@ -2909,24 +3014,27 @@ export class OpenAPIToolGenerator {
       return { skip: this.querystringDiagnostic(pathStr, entry, analysis.querystring, pointerOf(analysis.querystring.slot)) };
     }
     // A path parameter the path has no template expression for would never be sent: it is no input
-    const templateNames = new Set(pathTemplateNames(pathStr));
+    const { templateNames } = this.factsOf(pathStr);
     const unsent = new Set<string>();
     for (const slot of analysis.effective) {
-      const pointer = pointerOf(slot);
-      for (const problem of parameterContentDiagnostics(slot.parameter, pointer)) this.addDiagnostic(problem);
-      const generationOnly = this.parameterUseDiagnostic(slot.parameter, pointer);
-      if (generationOnly !== undefined) this.addDiagnostic(generationOnly);
+      // Every operation of the path has the path item's: a pointer is made for those that have something to say
+      if (ownProperty(slot.parameter, 'content') !== undefined) {
+        const pointer = pointerOf(slot);
+        for (const problem of parameterContentDiagnostics(slot.parameter, pointer)) this.addDiagnostic(problem);
+        const generationOnly = this.parameterUseDiagnostic(slot.parameter, pointer);
+        if (generationOnly !== undefined) this.addDiagnostic(generationOnly);
+      }
       const name = ownProperty(slot.parameter, 'name');
       if (ownProperty(slot.parameter, 'in') !== 'path' || typeof name !== 'string' || templateNames.has(name)) continue;
       unsent.add(name);
-      this.addDiagnostic({
+      this.addRepeated('warning', () => ({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.PARAMETER_IGNORED,
         message:
           `${operationLabel(entry.method, pathStr)}: the path parameter ${describeValue(name)} is not an input of ` +
           `the tool: the path has no template expression for it, so its value would never be sent`,
-        path: pointer,
-      });
+        path: pointerOf(slot),
+      }));
     }
     const sent = (list: unknown[]): unknown[] =>
       unsent.size === 0
@@ -3127,7 +3235,7 @@ export class OpenAPIToolGenerator {
     const writtenPathItem = this.swagger ? ownProperty(this.declaredDocument().paths, pathStr) : pathItem;
     const written = this.swagger ? ownProperty(writtenPathItem, readEntry.method) : readEntry.operation;
     const unreadable =
-      unreadableParameters(writtenPathItem, jsonPointer('paths', pathStr)) ??
+      unreadableParameters(writtenPathItem, pathItemPointer(pathStr)) ??
       unreadableParameters(written, operationPointer(pathStr, readEntry));
     if (unreadable !== undefined) {
       throw this.skipOperation(unreadable, { path: pathStr, method: readEntry.method });
@@ -3152,7 +3260,7 @@ export class OpenAPIToolGenerator {
     const pathParameterList = ownProperty(pathItem, 'parameters') ?? [];
     if (!Array.isArray(pathParameterList)) {
       fields.diagnostics.push(
-        fieldTypeDiagnostic('parameters must be an array', pathParameterList, jsonPointer('paths', pathStr, 'parameters')),
+        fieldTypeDiagnostic('parameters must be an array', pathParameterList, appendPointer(pathItemPointer(pathStr), 'parameters')),
       );
     }
     for (const diagnostic of fields.diagnostics) this.addDiagnostic(diagnostic);
@@ -3248,9 +3356,9 @@ export class OpenAPIToolGenerator {
       convert: (conversion: SchemaConversionOptions) => T,
       schemaOf: (converted: T) => JsonSchema | undefined,
       lighter: (converted: T, schema: JsonSchema) => JsonSchema | undefined = () => undefined,
-    ): { converted: T; finished: JsonSchema | undefined; depth: number } => {
+    ): { converted: T; finished: JsonSchema | undefined; depth: number; reason?: SchemaError } => {
       let atMaxDepth: { converted: T; formatted: JsonSchema | undefined } | undefined;
-      const { value, depth } = fitSchemaDepth(
+      const { value, depth, error: reason } = fitSchemaDepth(
         maxSchemaDepth,
         (depth) => {
           let prepared = atMaxDepth;
@@ -3273,15 +3381,15 @@ export class OpenAPIToolGenerator {
           return { converted, finished };
         },
         (error) => {
+          const { is, because } = budgetProblem(error, maxSchemaNodes);
           throw new SchemaError(
-            `The ${what} of ${operationLabel(method, pathStr)} exceeds the node budget of ${maxSchemaNodes} ` +
-              `(maxSchemaNodes) even cut at depth 1 (maxSchemaDepth ${maxSchemaDepth} was tried first): shared or ` +
-              `recursive $refs expand into more schema nodes than allowed. Raise maxSchemaNodes.`,
+            `The ${what} of ${operationLabel(method, pathStr)} ${is} even cut at depth 1 (maxSchemaDepth ` +
+              `${maxSchemaDepth} was tried first): ${because}`,
             { ...error.context, maxNodes: maxSchemaNodes, maxSchemaDepth, schema: what },
           );
         },
       );
-      return { ...value, depth };
+      return { ...value, depth, reason };
     };
 
     // Filter out ReferenceObjects from parameters (an operation was found, so
@@ -3317,26 +3425,36 @@ export class OpenAPIToolGenerator {
     const { inputSchema, mapper, ignored } = input.converted;
     for (const diagnostic of this.requiredInputDiagnostics(pathStr, entry, inputSchema)) this.addDiagnostic(diagnostic);
     for (const parameter of ignored) {
-      this.addDiagnostic({
+      this.addRepeated('warning', () => ({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.PARAMETER_IGNORED,
         message:
           `${operationLabel(entry.method, pathStr)}: the ${parameter.in} parameter ${describeValue(parameter.name)} ` +
           `is not an input of the tool: ${parameter.reason}`,
         path: operationPointer(pathStr, entry),
-      });
+      }));
     }
 
     // Build response schema, and the streamed response's item schema (OpenAPI
     // 3.2 `itemSchema`), which is reported in metadata, never as outputSchema
+    const statusesRead = new Set<ResponseStatus>();
     for (const key of Object.keys(isSpecObject(operation.responses) ? operation.responses : {})) {
-      if (key === 'default' || key.startsWith('x-') || readStatusKey(key) !== undefined) continue;
+      if (key === 'default' || key.startsWith('x-')) continue;
+      const status = readStatusKey(key);
+      if (status !== undefined && !statusesRead.has(status)) {
+        statusesRead.add(status);
+        continue;
+      }
+      const problem =
+        status === undefined
+          ? 'is no status code (three digits from 100 to 599), range (2XX) or default'
+          : `repeats the range ${status}`;
       this.addDiagnostic({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.INVALID_RESPONSE_KEY,
         message:
-          `${operationLabel(entry.method, pathStr)}: the response key ${describeValue(key)} is no status code (three ` +
-          `digits from 100 to 599), range (2XX) or default; the response is ignored`,
+          `${operationLabel(entry.method, pathStr)}: the response key ${describeValue(key)} ${problem}; ` +
+          `the response is ignored`,
         path: appendPointer(operationPointer(pathStr, entry), 'responses', key),
       });
     }
@@ -3357,11 +3475,11 @@ export class OpenAPIToolGenerator {
     // A schema cut shallower than maxSchemaDepth is reported once the tool is made (see the end)
     const reducedDepths = (
       [
-        ['input schema', input.depth],
-        ['output schema', output.depth],
-        ['stream item schema', stream.depth],
+        ['input schema', input],
+        ['output schema', output],
+        ['stream item schema', stream],
       ] as const
-    ).filter(([, depth]) => depth !== maxSchemaDepth);
+    ).flatMap(([what, { depth, reason }]) => (reason ? [{ what, depth, ...budgetProblem(reason, maxSchemaNodes) }] : []));
     const pointerOf = (what: ToolSchemaName): string => {
       const pointer = operationPointer(pathStr, entry);
       return what === 'input schema' ? pointer : appendPointer(pointer, 'responses');
@@ -3585,7 +3703,10 @@ export class OpenAPIToolGenerator {
     const icons =
       overrides.icons ?? (options.inheritDocumentIcons ? iconsFromInfoLogo(document.info) : undefined);
 
-    const toolMetadata = copyValue(metadata, 'The tool metadata');
+    // Hosts merge what an extension says into their own options, like `_meta`
+    const { frontmcp } = metadata;
+    const toolMetadata = copyValue(frontmcp === undefined ? metadata : { ...metadata, frontmcp: null }, 'The tool metadata') as ToolMetadata;
+    if (frontmcp !== undefined) toolMetadata.frontmcp = copyValue(frontmcp, 'The x-frontmcp extension', true);
     if (responseStream) {
       // The item schema is a fresh tree already (depth truncation copies), like the output schema
       toolMetadata.responseStream = {
@@ -3609,14 +3730,13 @@ export class OpenAPIToolGenerator {
     };
 
     // The tool is made: a schema cut shallower is a finding about it, never about a skipped operation
-    for (const [what, depth] of reducedDepths) {
+    for (const { what, depth, is } of reducedDepths) {
       this.addDiagnostic({
         severity: 'warning',
         code: DIAGNOSTIC_CODES.SCHEMA_DEPTH_REDUCED,
         message:
-          `${operationLabel(method, pathStr)}: its ${what} exceeds the node budget of ${maxSchemaNodes} ` +
-          `(maxSchemaNodes) at maxSchemaDepth ${maxSchemaDepth}, so it is cut at depth ${depth}; raise ` +
-          `maxSchemaNodes to keep more of it`,
+          `${operationLabel(method, pathStr)}: its ${what} ${is} at maxSchemaDepth ${maxSchemaDepth}, so it is cut at ` +
+          `depth ${depth}; raise maxSchemaNodes to keep more of it`,
         path: pointerOf(what),
       });
     }
@@ -3649,6 +3769,7 @@ export class OpenAPIToolGenerator {
     options: GenerateOptions,
     document: OpenAPIDocument,
     pathItem: PathItemObject,
+    pathSelected: () => boolean,
   ): boolean {
     // Extension enable/exclude with root < path < operation precedence
     // (x-mcp at every level; the whole family at the operation level)
@@ -3669,7 +3790,7 @@ export class OpenAPIToolGenerator {
       return false;
     }
 
-    if (!matchesPathFilters(path, options)) {
+    if (!pathSelected()) {
       return false;
     }
 
@@ -3735,19 +3856,18 @@ export class OpenAPIToolGenerator {
     let rawName: string;
 
     if (options.namingStrategy?.toolNameGenerator) {
-      rawName = options.namingStrategy.toolNameGenerator(path, method, operationId, operation);
+      const given: unknown = options.namingStrategy.toolNameGenerator(path, method, operationId, operation);
+      if (typeof given !== 'string') {
+        throw new GenerationError(
+          `namingStrategy.toolNameGenerator must return a string, returned ${describeValue(given)} for ${operationLabel(method, path)}`,
+          { path, method },
+        );
+      }
+      rawName = given;
     } else if (operationId) {
       rawName = operationId;
     } else {
-      // Generate from path and method
-      const sanitized = trimUnderscores(
-        path
-          .replace(/\{([^{}]+)\}/g, 'By_$1')
-          .replace(/[^a-zA-Z0-9_]/g, '_')
-          .replace(/_+/g, '_'),
-      );
-
-      rawName = `${method}_${sanitized}`;
+      rawName = `${method}_${this.factsOf(path).namePart}`;
     }
 
     // MCP name rules are hard client constraints, so they apply to every
@@ -3791,8 +3911,8 @@ export class OpenAPIToolGenerator {
     const servers = [operation.servers, pathItemServers, document.servers]
       .find((list): list is unknown[] => Array.isArray(list) && list.some(isSpecObject))
       ?.filter(isSpecObject);
-    // A request may have a query in the host's URL, and none in a document's
-    const mark = /^[^#]*\?/.test(this.options.baseUrl) && { fromBaseUrl: true };
+    // A request may have a query, or a user name and a password, in the host's URL, and none in a document's
+    const mark = /^(?:[^#]*\?|[^/]*\/{2,}[^/?#]*@)/.test(this.options.baseUrl) && { fromBaseUrl: true };
     if (servers) {
       metadata.servers = servers.map((server) => {
         // OpenAPI 3.2 `name`, when the document gives a string
@@ -3876,7 +3996,11 @@ export class OpenAPIToolGenerator {
     if (!Array.isArray(security)) {
       // Not a list: without schemes there was never anything to read; with
       // them the tool fails, as it always has (now with a typed error)
-      if (schemes === undefined) return { requirements: [], alternatives: [], unreadable: [], unsatisfiable: false };
+      if (schemes === undefined) {
+        const rule = `${pointer} must be an array of Security Requirement Objects`;
+        this.addDiagnostic(fieldTypeDiagnostic(rule, security, pointer, 'the tools have no credentials'));
+        return { requirements: [], alternatives: [], unreadable: [], unsatisfiable: false };
+      }
       throw new GenerationError(
         `${pointer} must be an array of Security Requirement Objects, found ${describeValue(security)}`,
         { pointer },
@@ -4042,9 +4166,9 @@ export class OpenAPIToolGenerator {
     // Add HTTP-specific metadata
     if (securityScheme.type === 'http') {
       // Of the values that are not text, `sendableScheme` lets only falsy ones through
-      const httpScheme: unknown = ownProperty(found, 'scheme') ?? undefined;
+      const httpScheme: unknown = ownProperty(found, 'scheme');
       result.httpScheme = textOf(httpScheme);
-      if (httpScheme !== undefined && result.httpScheme === undefined) {
+      if (!result.httpScheme) {
         const rule = `The scheme of security scheme ${describeValue(scheme)} must be a string`;
         const path = jsonPointer('components', 'securitySchemes', scheme, 'scheme');
         this.addDiagnostic(fieldTypeDiagnostic(rule, httpScheme, path, 'it is read as absent, which is bearer'));

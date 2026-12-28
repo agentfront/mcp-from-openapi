@@ -34,6 +34,9 @@ describe('OpenAPIToolError', () => {
     ['a terminal escape', '\u001b[2Jx', '\\u001b[2Jx'],
     ['a character that turns the text around', 'a\u202eb', 'a\\u202eb'],
     ['an invisible character', 'a\u200bb', 'a\\u200bb'],
+    ['a soft hyphen', 'a\u00adb', 'a\\u00adb'],
+    ['a filler', 'a\u3164b', 'a\\u3164b'],
+    ['a tag character', 'a\u{e0041}b', 'a\\udb40\\udc41b'],
     ['a lone surrogate', '\ud800x\udc00', '\\ud800x\\udc00'],
   ])('writes %s of a message as its escape, and leaves the context as it is', (_, text, shown) => {
     for (const Kind of [OpenAPIToolError, SchemaError, RequestBuildError, GenerationError]) {
@@ -44,7 +47,7 @@ describe('OpenAPIToolError', () => {
   });
 
   it('leaves other text of a message as it is', () => {
-    const text = `'é' "😀" \\ /a/{b} \u00a0 日本`;
+    const text = `'é' "😀" \\ /a/{b} \u00a0 日本 \u2764\ufe0f 1\ufe0f\u20e3 e\u0301 \u0939\u093f\u0928\u094d\u0926\u0940`;
     expect(new OpenAPIToolError(text).message).toBe(text);
   });
 

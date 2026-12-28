@@ -9,6 +9,7 @@ import { Composer, parse, parseDocument, type Document } from 'yaml';
 import {
   MAX_REPEATED_CHARACTERS,
   MAX_YAML_LEVELS,
+  MAX_YAML_TOKENS,
   parseYamlText,
 } from '../yaml-document';
 import { createLoopbackServer, type LoopbackHandler } from './helpers/loopback';
@@ -32,6 +33,12 @@ function sharedGraph(depth: number): Record<string, unknown> {
   for (let level = 0; level < depth; level++) shared = [shared, shared];
   return { openapi: '3.0.3', info: { title: 't', version: '1' }, paths: {}, 'x-shared': shared };
 }
+
+/** The CPU time since `started`: what else the machine does has no part in it */
+const cpuMs = (started: NodeJS.CpuUsage): number => {
+  const { user, system } = process.cpuUsage(started);
+  return (user + system) / 1000;
+};
 
 describe('parseYamlText', () => {
   it('parses a document with a few aliases like yaml.parse', () => {
@@ -120,21 +127,21 @@ describe('parseYamlText', () => {
 
   it('reads a map of many keys in one pass', () => {
     const keys = Array.from({ length: 60_000 }, (_, i) => `k${i}`);
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(Object.keys(parseYamlText(`x: {${keys.join(',')}}\n`) as object)).toEqual(['x']);
     expect(() => parseYamlText(`x: {${keys.join(',')},k59999}\n`)).toThrow(
       /^Map keys must be unique at line 1, column/,
     );
-    expect(Date.now() - started).toBeLessThan(8000);
+    expect(cpuMs(started)).toBeLessThan(8000);
   });
 
   it.each(['', '%YAML 1.1\n---\n'])('reads an ordered map as the list of its pairs (%j)', (version) => {
     const text = `${version}x: !!omap [a: 1, b: 2]\n`;
     expect(parseYamlText(text)).toEqual({ x: [{ a: 1 }, { b: 2 }] });
     const pairs = Array.from({ length: 60_000 }, (_, i) => `k${i}: 1`);
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(parseYamlText(`${version}x: !!omap [${pairs.join(',')}]\n`)).toHaveProperty(['x', 59_999, 'k59999'], 1);
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it.each(['', '# nothing\n', '---\n', '~'])('reads a text without a value as null (%j)', (text) => {
@@ -203,6 +210,15 @@ describe('parseYamlText', () => {
       expect(() => parseYamlText(text(200))).toThrow('expand to more than');
     });
 
+    it('counts where it is a part of keys, which become their text', () => {
+      const text = (levels: number) => {
+        const maps = Array.from({ length: levels }, (_, i) => `x${i + 1}: &x${i + 1} {*x${i} : 1, *x${i} : 2}\n`);
+        return `x0: &x0 {a: 1}\n${maps.join('')}y: *x${levels}\n`;
+      };
+      expect(parseYamlText(text(1))).toHaveProperty('y', { '*x0': 2 });
+      for (const levels of [30, 1_100]) expect(() => parseYamlText(text(levels))).toThrow('expand to more than');
+    });
+
     it('is the one its name had last', () => {
       const text = `x: &x ${'t'.repeat(1_000_000)}\ny: &x a\nz: ${uses('*x', 1_000)}\n`;
       expect(parseYamlText(text)).toHaveProperty('z', Array(1_000).fill('a'));
@@ -226,7 +242,7 @@ describe('parseYamlText', () => {
 
     it('may have comments behind them, up to a limit', () => {
       const text = (levels: number, comments: number) => `x:\n  ${'- '.repeat(levels)}a\n${'# b\n'.repeat(comments)}`;
-      const started = Date.now();
+      const started = process.cpuUsage();
       expect(() => parseYamlText(text(20, 100_000))).not.toThrow();
       const message = 'The YAML document has too many comment lines behind nested values';
       expect(() => parseYamlText(text(400, 100_000))).toThrow(message);
@@ -234,7 +250,38 @@ describe('parseYamlText', () => {
       const groups = Array.from({ length: 100 }, (_, i) => `x${i}:\n  ${'- '.repeat(400)}a\n${'# b\n'.repeat(200)}`);
       expect(() => parseYamlText(groups.join(''))).toThrow(message);
       expect(() => parseYamlText(groups.slice(0, 50).join(''))).not.toThrow();
-      expect(Date.now() - started).toBeLessThan(8000);
+      expect(cpuMs(started)).toBeLessThan(8000);
+    });
+  });
+
+  describe('its tokens', () => {
+    const totals = (tokens = 0) => ({ values: 0, tokens });
+
+    it.each([
+      // The beginning of the document is one, and one for each 4 characters is not counted
+      ['a list in brackets', 'x: [a, b,c, "d"]', 1 + 11 - 4],
+      ['a list', 'x:\n  - a\n  - b\n', 1 + 6 - 3],
+      ['comments and blank lines', '# a, b\n\n\n#c\nx: 1 # [d]\n', 0],
+      ['a long text', `x: ${'a, [b] '.repeat(50)}`, 0],
+    ])('count beside those its size allows: %s', (_, text, tokens) => {
+      const counted = totals();
+      parseYamlText(text, counted);
+      expect(counted.tokens).toBe(tokens);
+    });
+
+    it(`are ${MAX_YAML_TOKENS} at most, over all documents of a caller`, () => {
+      const text = 'x: [a, b,c, "d"]';
+      const counted = totals(MAX_YAML_TOKENS - 16);
+      parseYamlText(text, counted);
+      expect(parseYamlText(text, counted)).toEqual({ x: ['a', 'b', 'c', 'd'] });
+      expect(() => parseYamlText(text, counted)).toThrow(
+        'The YAML document has more than 500000 tokens beside one for each 4 characters',
+      );
+    });
+
+    it('may be as many as those of a large document of short values', () => {
+      const text = `x: [${Array(120_000).fill('{a: 1}').join(', ')}]\n`;
+      expect(parseYamlText(text)).toHaveProperty(['x', 119_999], { a: 1 });
     });
   });
 
@@ -250,18 +297,18 @@ describe('parseYamlText', () => {
 
   it('resolves the aliases of an alias graph without reading the document again for each', () => {
     const uses = (name: string) => `[${Array(500).fill(name).join(', ')}]`;
-    const started = Date.now();
+    const started = process.cpuUsage();
     const parsed = parseYamlText(`x: &x []\na: &a ${uses('*x')}\nb: ${uses('*a')}\n`) as Record<string, unknown[]>;
     expect(parsed['b']).toEqual(Array(500).fill(Array(500).fill([])));
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it('reads many unknown tags on a long line', () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(parseYamlText(`x: [${'!a 1,'.repeat(2_000)}] # ${'\r'.repeat(8_000)}x`)).toEqual({
       x: Array(2_000).fill('1'),
     });
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 
   it.each(['', '\ufeff', '# a comment\n'])('refuses a tag prefix every tag would write out (%j)', (start) => {
@@ -282,9 +329,37 @@ describe('parseYamlText', () => {
   });
 
   it('refuses an alias graph that expands past the limit', () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(() => parseYamlText(aliasGraphYaml(30))).toThrow(/expand to more than/);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
+  });
+});
+
+describe('assertBoundedExpansion: the characters of texts and names', () => {
+  const text = 'a description of more than 32 characters';
+  const failure = (limit: number) => ({
+    name: 'ParseError',
+    message: `The document repeats texts, or shared objects with texts, that expand to more than ${limit} characters when copied`,
+    context: { maxRepeatedCharacters: limit },
+  });
+
+  it.each<[string, unknown, number]>([
+    ['a text in three places', [text, text, { text }], 2 * text.length],
+    ['a name in two', [{ [text]: 1 }, { [text]: 2 }], text.length],
+    ['a name that is a text elsewhere', { [text]: text }, text.length],
+    ['a shared object, with its names and short texts', ((shared) => [shared, shared])({ ab: 'cde', f: [1, 'g'] }), 7],
+    ['a text of 10,000 characters', ['x'.repeat(10_000), 'x'.repeat(10_000)], 10_000],
+  ])('counts %s', (_label, value, repeated) => {
+    expect(() => assertBoundedExpansion(value, 100, repeated)).not.toThrow();
+    expect(() => assertBoundedExpansion(value, 100, repeated - 1)).toThrow(
+      expect.objectContaining(failure(repeated - 1)),
+    );
+  });
+
+  it('does not count texts that differ, or short ones', () => {
+    const long = 'x'.repeat(10_000);
+    const values = [text, `${text}.`, 'type', 'type', long, `${long}.`, `${long}y`, `y${long.slice(1)}`];
+    expect(() => assertBoundedExpansion(values, 100, 0)).not.toThrow();
   });
 });
 
@@ -383,19 +458,19 @@ describe('merge keys', () => {
     ['a map around the one it is in', `a: &a {k: ${list(10_000)}, l: {m: {<<: [*a]}}}\n`],
     ['maps with aliases behind many anchors', `n: [${anchors}]\nl0: &a0 {k: *n0}\n${doubled.slice(0, 16).join('')}`],
   ])('refuses merge keys that repeat %s, quickly', (_, text) => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     expect(() => parseYamlText(text)).toThrow(
       `The merge keys of the YAML document repeat more than ${MAX_REPEATED_VALUES} values`,
     );
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(cpuMs(started)).toBeLessThan(4000);
   });
 });
 
 describe('loaders refuse values that expand without bound', () => {
   it('fromYAML rejects an alias graph with a ParseError', async () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     await expect(OpenAPIToolGenerator.fromYAML(aliasGraphYaml(30))).rejects.toThrow(ParseError);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
   });
 
   it('fromArazzo shows a YAML error in one line, like fromYAML', async () => {
@@ -409,9 +484,9 @@ describe('loaders refuse values that expand without bound', () => {
   });
 
   it('fromJSON rejects a shared object graph instead of expanding it', async () => {
-    const started = Date.now();
+    const started = process.cpuUsage();
     await expect(OpenAPIToolGenerator.fromJSON(sharedGraph(40))).rejects.toThrow(/expand to more than/);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(cpuMs(started)).toBeLessThan(2000);
   });
 
   it('fromJSON still loads a document that reuses one object', async () => {

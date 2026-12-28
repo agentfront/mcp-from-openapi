@@ -42,6 +42,24 @@ describe('a path value cannot change which resource a request names', () => {
     },
   );
 
+  it.each([
+    [memberTool, { projectId: '42', memberId: '..' }, 'has an empty or dot segment', 'memberId'],
+    [memberTool, { projectId: '', memberId: '42' }, 'has an empty or dot segment', 'projectId'],
+    [toolFor('/{a}/b/{memberId}', [pathParameter('a'), pathParameter('memberId')]), { a: '', memberId: '42' }, "must start with a single '/'", 'a'],
+    [toolFor('{a}/{memberId}', [pathParameter('a'), pathParameter('memberId')]), { a: '42', memberId: '7' }, "must start with a single '/'", 'a'],
+  ])('names the parameter and shows the template, not the values of the others: %#', (tool, input, problem, param) => {
+    const build = () => buildHttpRequest(tool, input);
+
+    expect(build).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_PATH',
+        message: expect.stringMatching(new RegExp(`${problem}.*: path parameter '${param}' \\(input key '${param}'\\)$`)),
+        context: { template: JSON.stringify(tool.metadata.path), param, inputKey: param, location: 'path' },
+      }),
+    );
+    expect(build).not.toThrow(/42/);
+  });
+
   it('keeps a value with a `;` when a segment stands before it', () => {
     for (const [memberId, sent] of [
       ['a;v=1', 'a%3Bv%3D1'],
@@ -67,7 +85,7 @@ describe('a path value cannot change which resource a request names', () => {
     [{ k: '7' }, false, (name) => `;${name}=k,7`],
   ])('encodes the name style matrix writes, so it adds nothing to the path: %j, explode %p', (value, explode, sent) => {
     for (const [name, encoded] of [
-      ['a/../../b?c', 'a%2F..%2F..%2Fb%3Fc'],
+      ['a/b?c', 'a%2Fb%3Fc'],
       ['a;b=c#d', 'a%3Bb%3Dc%23d'],
       ['user id', 'user%20id'],
     ]) {
@@ -94,14 +112,27 @@ describe('a path value cannot change which resource a request names', () => {
     }
   });
 
-  it.each(['/files/%3B', '/files/;/notes', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
+  it('refuses a name of style matrix with a dot segment in it, as validation does in the key', () => {
+    const tool = toolFor('/{a/../../b}', [pathParameter('a/../../b', 'matrix')]);
+    expect(() => buildHttpRequest(tool, { 'a/../../b': '7' })).toThrow(/has an empty or dot segment/);
+  });
+
+  it.each(['/files/%3B', '/files/;/notes', '/files/group%2Fname', '/files/...%2Fname', '/files/.;v=1', '/files/.%3Bv=1/notes'])(
     'keeps %s, which has no value',
     (path) => {
       expect(buildHttpRequest(toolFor(path, []), {}).url).toBe(`https://api.example.com${path}`);
     },
   );
 
-  it.each(['/files/..;v={id}', '/files/..%3Bv={id}', '/files/%2e.;v={id}'])(
+  it.each([
+    '/files/..;v={id}',
+    '/files/..%3Bv={id}',
+    '/files/%2e.;v={id}',
+    '/files/..%2F{id}',
+    '/files/{id}%2f%2E%2e',
+    '/files/.%5C{id}',
+    '/files/;v=1%2F..%2F{id}',
+  ])(
     'refuses %s, which leaves the path',
     (path) => {
       expect(() => buildHttpRequest(toolFor(path, [pathParameter('id')]), { id: '7' })).toThrow(

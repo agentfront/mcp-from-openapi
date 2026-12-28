@@ -237,6 +237,12 @@ const unread = (holder: string, name: string): Case[] => {
 };
 
 const SHOWN = 'in the text it shows: the summary';
+const manyNames = Array.from({ length: 8_000 }, (_, i) => `field${i}`);
+/** An answer of its own around one large schema */
+const shopOf = (index: number) => ({
+  description: 'ok',
+  content: { 'application/json': { schema: { description: `Shop ${index}`, allOf: [{ $ref: '#/components/schemas/Shop' }] } } },
+});
 /** For every check, one case or more. The type asks for an entry when a check is added. */
 const HINTS: Record<keyof typeof CHECKS, Case[]> = {
   'invalid-document': [
@@ -260,6 +266,18 @@ const HINTS: Record<keyof typeof CHECKS, Case[]> = {
       {
         'Add operations under paths': does(set('$.paths', { '/shops': { get: { responses: { '200': answer } } } })),
         'select more of them: deprecated ones are left out by default': generatesWith({ includeDeprecated: true }),
+      },
+    ],
+  ],
+  'unread-schemas': [
+    [
+      does(
+        set('$.components', { schemas: { Shop: { type: 'object', properties: Object.fromEntries(manyNames.map((name) => [name, { type: 'string' }])) } } }),
+        set('$.paths', Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`/shops/${i}`, { get: { tags: ['shops'], responses: { '200': shopOf(i) } } }]))),
+      ),
+      {
+        'Make large schemas smaller': does(drop('$.components.schemas.Shop.properties'), set('$.components.schemas.Shop', { properties: { name: { type: 'string' } } })),
+        'score the document in parts': generatesWith({ includeTags: ['orders', 'checkout'] }),
       },
     ],
   ],
@@ -642,9 +660,11 @@ describe('story: the score needs little more memory than the tools it reads', ()
   const fields = { a: { type: 'string' }, b: { type: 'string' } };
 
   // A note joined to a long text takes no room, until something reads the whole and so writes it out: here for 0.5 GB
+  // The tools have more text than the default budget of a schema allows
+  const maxSchemaNodes = 1e9;
   it.each<[string, GenerateOptions, object]>([
-    ['leaves out properties', { maxProperties: 1 }, uses('Some')],
-    ['cuts off what is too deep', { maxSchemaDepth: 10 }, levels(6, uses('Some'))],
+    ['leaves out properties', { maxSchemaNodes, maxProperties: 1 }, uses('Some')],
+    ['cuts off what is too deep', { maxSchemaNodes, maxSchemaDepth: 10 }, levels(6, uses('Some'))],
   ])('when a note says 90,000 times that the tool %s', (_, options, schema) => {
     const operation = { parameters: [{ name: 'q', in: 'query', schema }], responses: { '200': answer } };
     const document = {
@@ -656,7 +676,7 @@ describe('story: the score needs little more memory than the tools it reads', ()
     const script = `
       const { OpenAPIToolGenerator } = require(${JSON.stringify(join(__dirname, '..', 'dist'))});
       OpenAPIToolGenerator.fromJSON(${JSON.stringify(document)})
-        .then((generator) => generator.score(${JSON.stringify(options)}))
+        .then((generator) => generator.score({ ...${JSON.stringify(options)}, maxTotalSchemaNodes: Infinity }))
         .then(({ toolCount, tokens }) => console.log(toolCount, tokens > 1e8));`;
     const { stdout } = spawnSync(process.execPath, ['--max-old-space-size=150', '-e', script], { encoding: 'utf8' });
     expect(stdout).toBe('25 true\n');

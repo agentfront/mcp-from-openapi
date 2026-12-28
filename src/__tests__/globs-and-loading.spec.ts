@@ -1,8 +1,11 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { ParseError, SsrfError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
+import type { LoadOptions } from '../types';
+import { onWindows } from './helpers/on-windows';
 import {
   assertUrlSafe,
   blockListIncludes,
@@ -230,6 +233,36 @@ describe('a refused reference tells nothing about the host it runs on', () => {
     }
   });
 
+  it.each(['/work [1]', '/50%', '/a|b', '/tab\there', '/a#b', '/what?', '/a\\b', '/%41', '/日 é', '/~me+you'])(
+    'knows the working directory %j in every form an address has it',
+    async (folder) => {
+      jest.spyOn(process, 'cwd').mockReturnValue(`/srv${folder}/app`);
+      try {
+        const openapi = documentReferencing('../other.json');
+        const documentUri = pathToFileURL(`/srv${folder}/app/openapi.json`).href.replace(/[|]/g, encodeURIComponent);
+        for (const options of [{}, { documentUri }]) {
+          const generator = await OpenAPIToolGenerator.fromJSON(openapi, options);
+          const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+          const base = `<working directory>/${'documentUri' in options ? 'openapi.json' : ''}`;
+          expect(failure.context).toMatchObject({ base, resolved: '<working directory>/../other.json' });
+        }
+      } finally {
+        jest.restoreAllMocks();
+      }
+    },
+  );
+
+  it('knows it on Windows, where an address has other separators and a small drive letter', async () => {
+    await onWindows('C:\\Users\\me\\my app', async () => {
+      const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing('sub\\other.json'));
+      const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
+      expect(failure.context).toMatchObject({
+        base: '<working directory>/',
+        resolved: '<working directory>/sub/other.json',
+      });
+    });
+  });
+
   it('shows no folder above it for a document that is read from there', async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'above-')));
     fs.mkdirSync(path.join(root, 'app'));
@@ -261,6 +294,73 @@ describe('a refused reference tells nothing about the host it runs on', () => {
     const generator = await OpenAPIToolGenerator.fromJSON(documentReferencing('other.json'));
     const failure = (await generator.generateTools().catch((error: unknown) => error)) as ParseError;
     expect(failure.context).toMatchObject({ resolved: '<working directory>/other.json' });
+  });
+});
+
+describe('a load option of another type', () => {
+  const openapi = { openapi: '3.0.3', info: { title: 't', version: '1' }, paths: {} };
+  const cases: [object, string][] = [
+    [{ refResolution: { allowedProtocols: 'https' } }, 'refResolution.allowedProtocols must be a list of strings, found "https"'],
+    [{ refResolution: { allowedHosts: new Set() } }, 'refResolution.allowedHosts must be a list of strings, found an object'],
+    [{ refResolution: { allowInternalIPs: 0 } }, 'refResolution.allowInternalIPs must be a boolean, found 0'],
+    [{ followRedirects: 'false' }, 'followRedirects must be a boolean, found "false"'],
+    [{ secureDefaults: 'yes' }, 'secureDefaults must be a boolean, found "yes"'],
+  ];
+
+  it.each(cases)('%j fails the load', async (given, problem) => {
+    const options = given as LoadOptions;
+    const failure = { name: 'LoadError', message: `LoadOptions.${problem}` };
+    await expect(OpenAPIToolGenerator.fromJSON(openapi, options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromYAML(JSON.stringify(openapi), options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromURL('http://127.0.0.1:1/', options)).rejects.toMatchObject(failure);
+    await expect(OpenAPIToolGenerator.fromFile('/none/api.json', options)).rejects.toMatchObject(failure);
+  });
+
+  it('is not one that is null or undefined', async () => {
+    const refResolution = { allowedHosts: null, blockedHosts: undefined, allowInternalIPs: null };
+    const options = { refResolution, followRedirects: null } as unknown as LoadOptions;
+    await expect(OpenAPIToolGenerator.fromJSON(openapi, options)).resolves.toBeDefined();
+    await expect(OpenAPIToolGenerator.fromFile('/none/api.json', null as never)).rejects.toThrow('ENOENT');
+  });
+});
+
+describe('a request that fails', () => {
+  const inside = { refResolution: { allowInternalIPs: true } };
+  const documentWith = (reference: string) => ({
+    openapi: '3.0.3',
+    info: { title: 't', version: '1' },
+    paths: {},
+    components: { schemas: { A: { $ref: reference } } },
+  });
+
+  it('is told by the code of the system, without the address', async () => {
+    const url = 'http://127.0.0.1:1/api.json';
+    const said = 'the request failed (ECONNREFUSED)';
+    await expect(OpenAPIToolGenerator.fromURL(url, inside)).rejects.toMatchObject({
+      name: 'LoadError',
+      message: `Failed to load OpenAPI spec from URL: ${said}`,
+      context: { url, originalError: { code: 'ECONNREFUSED' } },
+    });
+    const generator = await OpenAPIToolGenerator.fromJSON(documentWith(url), inside);
+    await expect(generator.generateTools()).rejects.toMatchObject({
+      message: expect.stringMatching(/: the request failed \(ECONNREFUSED\)$/),
+      context: { rule: 'fetch-failed' },
+    });
+  });
+
+  it('is told by the message when the request cannot be made, and by the code when TLS fails', async () => {
+    const headers = { 'x-a': 'b\nc' };
+    await expect(OpenAPIToolGenerator.fromURL('http://127.0.0.1:1/', { ...inside, headers })).rejects.toThrow(
+      'Failed to load OpenAPI spec from URL: Invalid character in header content ["x-a"]',
+    );
+    const server = createLoopbackServer(() => (_request, response) => response.destroy());
+    const url = await server.listen();
+    try {
+      const secure = url.replace('http:', 'https:');
+      await expect(OpenAPIToolGenerator.fromURL(secure, inside)).rejects.toThrow(/\((EPROTO|ERR_SSL_\w+)\)$/);
+    } finally {
+      await server.close();
+    }
   });
 });
 

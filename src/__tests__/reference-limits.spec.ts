@@ -304,7 +304,9 @@ describe('the limits for the references of a document', () => {
         components: { schemas: { k0: schema } },
         ...file,
       });
-      const generate = async (schema: Values, uses: number) => (await load(describing(schema, uses))).generateTools();
+      // Without the limit of a run: what a reference repeats is judged
+      const generate = async (schema: Values, uses: number) =>
+        (await load(describing(schema, uses))).generateTools({ maxTotalSchemaNodes: Infinity });
 
       it('are not counted in an `enum`, however long it is and often used', async () => {
         const currencies = list(1_000, (index) => `C${index}`);

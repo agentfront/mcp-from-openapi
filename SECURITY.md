@@ -8,9 +8,9 @@ seriously and handled with priority.
 
 | Version | Supported                |
 | ------- | ------------------------ |
-| 2.6.x   | ✅                       |
-| 2.5.x   | ✅ (security fixes only) |
-| < 2.5   | ❌                       |
+| 2.13.x  | ✅                       |
+| 2.12.x  | ✅ (security fixes only) |
+| < 2.12  | ❌                       |
 
 ## Reporting a vulnerability
 
@@ -46,8 +46,18 @@ Security-relevant surfaces of this library include:
   untrusted specs (redirects off, external `$ref` resolution disabled).
 - **Request building** — header/cookie injection guards and RFC 7230/6265
   validation in `buildHttpRequest`.
+- **Resource limits** — what a document can make the library read, repeat,
+  convert and keep in its tools is bounded by default: `maxSchemaNodes`,
+  `maxTotalSchemaNodes` and the limits listed in
+  [docs/error-handling.md](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/error-handling.md).
+  A document that passes them is refused with an error of the library.
 - **Overlay application** — prototype-pollution guards on JSONPath matching
   and merging.
+
+What a document says is written into tool names, descriptions and schemas for
+an agent to read. The library escapes what a terminal or a log obeys in its own
+messages, and does not judge what a description asks an agent to do: review the
+tools of a document you do not trust before an agent gets them.
 
 Prior advisories for this package are listed under
 [GitHub advisories](https://github.com/agentfront/mcp-from-openapi/security/advisories)

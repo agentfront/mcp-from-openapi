@@ -62,12 +62,12 @@ const SELF_POINTER = '/$self';
 const PARSE_CHECK_BASE = 'https://base.invalid/';
 
 /**
- * Every character a URI reference may hold (RFC 3986 section 2: unreserved,
- * reserved, and `%` followed by two hex digits). Spaces, controls, non-ASCII
- * and `"<>\^`{|}` are not URI characters. Checked before parsing because the
- * WHATWG URL parser silently drops tabs and line breaks and trims spaces.
+ * What a URI reference may not hold: any character but those of RFC 3986
+ * section 2 (unreserved, reserved, and `%` followed by two hex digits), so
+ * spaces, controls, non-ASCII and `"<>\^`{|}`. Checked before parsing because
+ * the WHATWG URL parser silently drops tabs and line breaks and trims spaces.
  */
-const URI_REFERENCE_CHARACTERS = /^(?:[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})*$/;
+const NO_URI_CHARACTER = /[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]|%(?![0-9A-Fa-f]{2})/;
 
 /** A URI that starts with a scheme (RFC 3986 section 3.1), so it is not a relative reference. */
 const HAS_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
@@ -97,6 +97,8 @@ export interface DocumentBase {
    * refused rather than resolved against anything else.
    */
   readonly retrievalTooLong: boolean;
+  /** Whether the document was retrieved over the network, also when that URI is too long to be used */
+  readonly isRemote: boolean;
 }
 
 /** `%7e` becomes `~` (unreserved, RFC 3986 section 6.2.2.2) and `%2f` becomes `%2F` (section 6.2.2.1). */
@@ -278,7 +280,7 @@ export function userInfoOf(text: string): string[] {
 }
 
 /** `text` as a URL path writes it: `a b` is `a%20b`, `/a b/` is `/a%20b/`. */
-export function asUrlPath(text: string): string {
+function asUrlPath(text: string): string {
   return new URL(`http://h/${text}`).pathname.slice(1);
 }
 
@@ -317,7 +319,7 @@ export function parseDocumentUri(value: unknown): string {
   };
   if (typeof value !== 'string') throw problem('must be a string');
   if (value.length > MAX_BASE_URI_LENGTH) throw problem(`must be at most ${MAX_BASE_URI_LENGTH} characters`);
-  if (!URI_REFERENCE_CHARACTERS.test(value)) throw problem('must be a URI (RFC 3986 characters only)');
+  if (NO_URI_CHARACTER.test(value)) throw problem('must be a URI (RFC 3986 characters only)');
   const url = HAS_SCHEME.test(value) ? parseUri(value) : undefined;
   if (url === undefined) throw problem('must be an absolute URI, such as https://example.com/openapi.yaml');
   if (!BASE_PROTOCOLS.has(url.protocol)) throw problem('must be an http, https or file URI');
@@ -402,7 +404,7 @@ export function readSelfField(document: unknown, version: SpecVersionInfo): Self
       ),
     };
   }
-  if (!URI_REFERENCE_CHARACTERS.test(value) || parseUri(value, PARSE_CHECK_BASE) === undefined) {
+  if (NO_URI_CHARACTER.test(value) || parseUri(value, PARSE_CHECK_BASE) === undefined) {
     return {
       kind: 'invalid',
       diagnostic: selfDiagnostic(
@@ -477,12 +479,13 @@ export function resolveDocumentBase(
     });
   }
   const retrieval = retrievalUri === undefined || retrievalTooLong ? undefined : new URL(retrievalUri);
+  const isRemote = retrievalUri !== undefined && !retrievalUri.startsWith('file:');
   let self: URL | undefined;
   const field = readSelfField(document, version);
   if (field.kind === 'not-read' || field.kind === 'invalid') {
     if (field.diagnostic !== undefined) diagnostics.push(field.diagnostic);
   } else if (field.kind === 'reference') {
-    self = usableSelf(field.value, retrieval, retrievalTooLong, diagnostics);
+    self = usableSelf(field.value, retrieval, { retrievalTooLong, isRemote }, diagnostics);
   }
 
   if (retrieval === undefined && self === undefined && !retrievalTooLong) return { diagnostics };
@@ -500,6 +503,7 @@ export function resolveDocumentBase(
       ...(self === undefined ? {} : { selfUri: self.href }),
       identities,
       retrievalTooLong,
+      isRemote,
     },
     diagnostics,
   };
@@ -509,7 +513,7 @@ export function resolveDocumentBase(
 function usableSelf(
   value: string,
   retrieval: URL | undefined,
-  retrievalTooLong: boolean,
+  { retrievalTooLong, isRemote }: Pick<DocumentBase, 'retrievalTooLong' | 'isRemote'>,
   diagnostics: SpecDiagnostic[],
 ): URL | undefined {
   const refuse = (problem: string): undefined => {
@@ -543,9 +547,10 @@ function usableSelf(
     );
   }
   if (resolved.protocol === 'file:') {
-    if (retrieval !== undefined && retrieval.protocol !== 'file:') {
+    if (isRemote) {
+      const over = retrieval?.protocol.slice(0, -1) ?? 'the network';
       return refuse(
-        `is a file URI, but the document was retrieved over ${retrieval.protocol.slice(0, -1)}: a document read ` +
+        `is a file URI, but the document was retrieved over ${over}: a document read ` +
           'from the network cannot name itself with a local file',
       );
     }

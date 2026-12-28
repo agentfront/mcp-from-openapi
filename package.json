@@ -81,12 +81,13 @@
     "test:integration": "jest --testPathPatterns='integration'",
     "test:e2e": "jest -c jest.e2e.config.js",
     "test:coverage": "jest --coverage",
+    "test:security": "node scripts/security-tests.mjs",
     "typecheck": "tsc -p e2e/tsconfig.json --noEmit",
     "clean": "rm -rf dist coverage",
     "prepublishOnly": "yarn clean && yarn build && yarn test"
   },
   "dependencies": {
-    "openapi-spec": "^1.0.1",
+    "openapi-spec": "^1.1.0",
     "yaml": "^2.9.0"
   },
   "peerDependencies": {
@@ -107,6 +108,17 @@
     "tslib": "^2.8.1",
     "typescript": "^5.0.0",
     "zod": "^4.0.0"
+  },
+  "dependenciesMeta": {
+    "@swc/core": {
+      "built": true
+    },
+    "esbuild": {
+      "built": true
+    },
+    "unrs-resolver": {
+      "built": true
+    }
   },
   "resolutions": {
     "@istanbuljs/load-nyc-config/js-yaml": "^5.4.2",

@@ -36,6 +36,8 @@ interface KeywordReading {
   readonly tuples: boolean;
   /** Whether it accepts values the schema as written would refuse */
   loosened: boolean;
+  /** Whether the `type` left out is a list that has `file`, the upload of Swagger 2.0 */
+  isUpload: boolean;
 }
 
 const lostKeywords = new WeakMap<object, SchemaRecord>();
@@ -138,8 +140,12 @@ function leaveOut(reading: KeywordReading, keyword: string, reason: string, path
 const NEEDLESS_ESCAPE = /^\\(?:[ !"#%&',:;<=>@_`~-]|[^\0-\x7f])$/;
 /** The escape of many characters, which cannot be the end of a range (`[\w-.]`) */
 const CLASS_ESCAPE = /^\\[dDsSwW]$/;
-/** One character of a pattern, however it is written. `\p{L}` and `\u{1F600}` are what the author means by them */
-const PATTERN_CHARACTER = /\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|u\{[\da-fA-F]+\}|[pP]\{[^{}]*\}|c[A-Za-z]|[^])|[^]/g;
+/**
+ * One character of a pattern, however it is written. `\p{L}` and `\u{1F600}` are what the author means by them. What the
+ * braces hold is what a name or a number can have, so no `]` is taken for a part of a character
+ */
+const PATTERN_CHARACTER = /\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|u\{[\da-fA-F]+\}|[pP]\{[\w=]*\}|c[A-Za-z]|[^])|[^]/g;
+const PROPERTY_ESCAPE = /^\\[pP]\{/;
 /** `{2}`, `{2,}` and `{2,3}` */
 const COUNT = /\{\d+(?:,\d*)?\}/y;
 /**
@@ -158,6 +164,32 @@ function compiles(pattern: string, flags: string): boolean {
   }
 }
 
+/** The property escapes (`\p{L}`) that were compiled and are right. There are some thousands of them */
+const properties = new Set<string>();
+
+function isProperty(escape: string): boolean {
+  if (properties.has(escape)) return true;
+  const known = compiles(escape, 'u');
+  if (known) properties.add(escape);
+  return known;
+}
+
+/**
+ * Whether `pattern` compiles with the `u` flag. An engine looks up all the
+ * characters of a property for each escape it reads, which takes longer than
+ * the rest of the pattern. Each is looked up once here, and `\d` stands in its
+ * place: the two can be written in the same places.
+ */
+function compilesWithUnicode(pattern: string): boolean {
+  let known = true;
+  const lighter = pattern.replace(PATTERN_CHARACTER, (character) => {
+    if (!PROPERTY_ESCAPE.test(character)) return character;
+    known &&= isProperty(character);
+    return '\\d';
+  });
+  return known && compiles(lighter, 'u');
+}
+
 /**
  * `pattern` as a validator can compile it, or `undefined` when it cannot be
  * said that way. OpenAPI 3.0 asks for the regular expressions of ECMA-262 5.1,
@@ -171,7 +203,7 @@ function compiles(pattern: string, flags: string): boolean {
  * language, not the letter. The same goes for `{,3}`, `[^]]` and `[[:alpha:]]`.
  */
 export function unicodePattern(pattern: string): string | undefined {
-  if (compiles(pattern, 'u')) return pattern;
+  if (compilesWithUnicode(pattern)) return pattern;
   if (!compiles(pattern, '')) return undefined;
   const characters = pattern.match(PATTERN_CHARACTER) as string[];
   const written: string[] = [];
@@ -180,6 +212,8 @@ export function unicodePattern(pattern: string): string | undefined {
     const character = characters[index];
     if (character === '[') {
       const end = characters.indexOf(']', index);
+      /* c8 ignore next -- a pattern that compiles closes its classes; if this reading ever differs, the pattern is left out */
+      if (end === -1) return undefined;
       const content = characters.slice(index + 1, end);
       at += content.join('').length + 2;
       const negation = content[0] === '^' ? (content.shift() as string) : '';
@@ -198,7 +232,7 @@ export function unicodePattern(pattern: string): string | undefined {
     if (count !== undefined) index += count.length - 1;
   }
   const rewritten = written.join('');
-  return compiles(rewritten, 'u') ? rewritten : undefined;
+  return compilesWithUnicode(rewritten) ? rewritten : undefined;
 }
 
 /** The names of a map of patterns, and each as a validator can compile it (`unicodePattern`) */
@@ -283,8 +317,9 @@ function keepNames(reading: KeywordReading, keyword: string, value: unknown): vo
 function mendType(reading: KeywordReading, keyword: string, value: unknown): void {
   const wrong = Array.isArray(value) ? value.findIndex((name) => !KNOWN_TYPES.has(name)) : -1;
   if (wrong !== -1) {
-    const found = describeValue((value as unknown[])[wrong]);
-    leaveOut(reading, keyword, mustBe(keyword, found), [keyword, String(wrong)]);
+    const names = value as unknown[];
+    reading.isUpload = names.includes('file');
+    leaveOut(reading, keyword, mustBe(keyword, describeValue(names[wrong])), [keyword, String(wrong)]);
   } else if (isFilledList(value)) keepNames(reading, keyword, value);
   else leaveOut(reading, keyword, mustBe(keyword, foundValue(value)));
 }
@@ -386,7 +421,7 @@ const RULES: ReadonlyMap<string, Rule> = new Map([
   ...same(
     {
       expected: 'a regular expression a validator can compile (JSON Schema reads it with the `u` flag)',
-      holds: (value) => typeof value === 'string' && compiles(value, 'u'),
+      holds: (value) => typeof value === 'string' && compilesWithUnicode(value),
       mend: mendPattern,
     },
     'pattern',
@@ -479,7 +514,7 @@ export function readKeywords(schema: object, tuples = false): KeywordReading | u
     if (rule === undefined) continue;
     const value = (schema as SchemaRecord)[keyword];
     if (value === undefined || rule.holds(value)) continue;
-    reading ??= { schema: { ...schema }, problems: [], lost: {}, tuples, loosened: false };
+    reading ??= { schema: { ...schema }, problems: [], lost: {}, tuples, loosened: false, isUpload: false };
     if (rule.mend) rule.mend(reading, keyword, value);
     else leaveOut(reading, keyword, mustBe(keyword, foundValue(value)));
   }
