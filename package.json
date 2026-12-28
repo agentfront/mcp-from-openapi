@@ -87,7 +87,7 @@
     "prepublishOnly": "yarn clean && yarn build && yarn test"
   },
   "dependencies": {
-    "openapi-spec": "file:./vendor/openapi-spec-1.1.0.tgz",
+    "openapi-spec": "^1.1.0",
     "yaml": "^2.9.0"
   },
   "peerDependencies": {
