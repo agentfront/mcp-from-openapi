@@ -1,3 +1,46 @@
+## [2.13.0] - 2026-12-28
+
+### Changed
+- **The library reads the references of an API over several files itself** (#180). `yaml` and `openapi-spec` are its only dependencies now.
+  - The order of the keys in a file no longer changes the result, except in rare cases where references lead in circles.
+  - More documents load: chains of more than 500 references, and schemas that contain themselves with keys beside the `$ref`. At most 1,000,000 values may be copied to merge keys beside a `$ref`.
+  - The files a `$ref` leads to are read by `yaml`, as the first one is. A few rare texts read differently: `1e400` is a number, and an unknown tag (`!x`) is no error.
+  - YAML aliases have no limit on their number (it was 2,000). What they may repeat is still limited.
+- Needs `openapi-spec` 1.1.0. Its messages and JSON Pointers write every invisible character as an escape.
+- **Limits by default.** No public description we test with, Microsoft Graph with its 17,919 tools among them, reaches one.
+  - `maxTotalSchemaNodes` has a default for every run: 10,000,000 values, or 6 for each character of a longer document, and more when you raise `maxSchemaNodes`. It was unlimited without `secureDefaults`. An API whose schemas contain themselves (FHIR resources, filters with `AND` and `OR`) reaches it with about 500 operations: filter them, lower `maxSchemaNodes`, or set the option. The texts of the tools have a limit that follows from it. `Infinity` turns it off.
+  - One schema of a tool may hold 400 characters of text for each node of `maxSchemaNodes`, and at least 10,000,000. A schema with more is cut shallower.
+  - The operations of a document may share 500,000 values that are read again for each of them.
+  - A YAML text may have one token for each 4 characters, and 500,000 more.
+  - An object given to `fromJSON` or `fromArazzo` may repeat 50,000,000 characters of long texts.
+  - The actions of an overlay may look at 200,000,000 values together, a list or map counted as five, and 20 more for each character of the document. An overlay with one action for each operation searches the document once.
+  - A name in a query or form has at most 8,192 characters. What a request repeats (a name for each item of a list, the lines around each part of a multipart body) has at most 4,194,304.
+- A load option of another type than documented (`allowedHosts: 'example.com'`, `followRedirects: 'no'`) is a `LoadError` that names it. `null` and `undefined` are the default.
+- `fromFile` and a `$ref` to a file read regular files only, no pipe or device.
+- `safeFetch` with a `fetchImpl` of your own applies `maxResponseBytes` and `timeoutMs` to the body, and returns a new `Response` with it.
+- A name that an `$id` gives holds for the references of its own document. A document from the network reads no local file.
+- Behind a `baseUrl` with a query, a parameter cannot add a second pair of a name it has (`RESERVED_NAME`).
+- `'` in a query is written as `%27`, which `fetch` sends in any case.
+- A cookie value is percent-encoded when a name behind a comma in it is that of a credential cookie, or when the credential is a whole `Cookie` header that is not in the input.
+- `168.63.129.16`, the address of Azure's service for its virtual machines, is an internal address.
+- An `apiKey` scheme that names a header the client or a proxy writes (`Host`, `Content-Length`, `X-Forwarded-*`, ...) is `UNSUPPORTED_SECURITY_SCHEME`. `Authorization`, `Cookie`, `Accept` and `Proxy-Authorization` are allowed.
+- `SecurityResolver` takes a credential that is no string, number or boolean as missing or refuses it. `checkMissingSecurity` reports a `mutualTLS` scheme without a certificate and digest credentials without a `username`.
+- A path key with a `.` or `..` segment behind an encoded slash is refused, as one with a plain slash is. `x-` keys of `paths` are extensions and make no tools.
+- With `maxProperties`, a schema that lost properties accepts all that the document accepts: `oneOf` above it becomes `anyOf`, and a closing `additionalProperties` is left out.
+- A tool named like a member of `Object.prototype` (`constructor`) gets a hash at its end. A `toolNameGenerator` that returns no text is a `GenerationError`.
+- Icons of `x-mcp`: at most 32, `https:` or `data:image/`.
+- `fromArazzo` refuses a `goto` to a step or workflow that does not exist, and takes `secureDefaults` and `refResolution` in `loadOptions`.
+- Errors quote a part of long names, targets and URLs, and no input values. A failed request is told by its code (`ECONNREFUSED`), without the address. More than 100 failed operations are printed in one line.
+- Generated TypeScript writes invisible characters as escapes, and gives a tool named `undefined` or `globalThis` a function name that compiles.
+
+### Fixed
+- Keys beside a `$ref` to a list in another file no longer turn the list into a map. A pointer into a list takes the number of a member only.
+- With a client target, the `else` of one `allOf` member is no longer read with the `if` of another one, nor any other keyword that is read with one beside it.
+- `null` as `clientCertificate` or `signatureGenerator` is none, in a choice of credentials too.
+- An overlay filter reads the properties an object has of its own: `[?(@.constructor)]` matched every object.
+- The public functions of `SchemaBuilder` and `applyClientTarget` throw a `SchemaError` for a schema that is nested too deeply or contains itself, not an error of the engine.
+- `score()` warns about a document with more to read than its limit (`unread-schemas`), as `lint()` does.
+
 ## [2.12.2] - 2026-12-27
 
 ### Changed
