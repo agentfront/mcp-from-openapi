@@ -49,7 +49,7 @@ The categories, with the layer that owns each one and what its tests hold it to:
 | `ATK-YAML` | 1 | Reading YAML costs what the size of the text allows, whatever its aliases and brackets. |
 | `ATK-COPY` | 1 | What a copy of an object may repeat has a limit, texts included. |
 | `ATK-OVERLAY` | 1 | What an overlay may search has a limit, and it reads only the properties an object has of its own. |
-| `ATK-VALID` | 2 | Validation costs what the size of the document says, always answers with a result, and agrees with generation. |
+| `ATK-VALID` | 2 | Validation stays within its limits and agrees with generation. A document over a limit gets a finding or an error of the library, never a raw exception. |
 | `ATK-SCHEMA` | 3 | Converting or changing a schema costs what the schema holds, whatever shares, contains or nests it. |
 | `ATK-PATTERN` | 3 | Reading a regular expression of a document ends, and costs what its length says. |
 | `ATK-TEXT` | 3 | A text of a document is not repeated in a tool without a limit. |
@@ -60,7 +60,7 @@ The categories, with the layer that owns each one and what its tests hold it to:
 | `ATK-FILTER` | 3 | A path filter compares the same path that a request is sent to. |
 | `ATK-SCORE` | 4 | A score keeps no copy of the texts of a document, and says what it did not read. |
 | `ATK-ESTIMATE` | 4 | The size of a tool is estimated without writing the tool out. |
-| `ATK-ARAZZO` | 4 | A workflow document costs what its size says, and is refused with an error of the library. |
+| `ATK-ARAZZO` | 4 | A workflow document stays within the limits of the library, and is refused with its own error. |
 | `ATK-SERIALIZE` | 5 | Building a request costs what its input and its tool hold. |
 | `ATK-REQUEST` | 5 | An input changes neither the host nor a credential of a request. A document changes neither the host an application sets with `baseUrl` nor a header the client writes. |
 | `ATK-CREDENTIAL` | 5 | A credential that is needed and missing is reported, and one that cannot be sent is refused. |
