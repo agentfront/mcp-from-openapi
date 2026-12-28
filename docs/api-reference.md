@@ -216,7 +216,7 @@ Errors (`valid: false`):
 | --- | --- |
 | `MISSING_OPENAPI_VERSION` | The document has neither `openapi` nor `swagger` |
 | `INVALID_OPENAPI_VERSION` | The version cannot be processed: another major or minor version of Swagger (`1.2`, `2.1`) or OpenAPI, a malformed value |
-| `TOO_MANY_SHARED_VALUES` | The operations, or the schemas and other objects, share more than 500,000 values, so the document is not read: the one error, without a `path`. Only a document in which several places hold one object can (YAML parsed with its aliases kept, or `$ref`s already replaced by what they name), or one of many megabytes that repeats a very long text. The generator throws a `ParseError` for such documents ([Error Handling](./error-handling.md#parseerror)) |
+| `TOO_MANY_SHARED_VALUES` | The operations, or the schemas and other objects, share more than 500,000 values, so the document is not read: the one error, without a `path`. Only a document in which several places hold one object can (YAML parsed with its aliases kept, or `$ref`s already replaced by what they name), or one with thousands of operations under a path of hundreds of thousands of characters. The generator throws a `ParseError` for such documents ([Error Handling](./error-handling.md#parseerror)) |
 | `MISSING_INFO`, `MISSING_TITLE`, `MISSING_VERSION` | `info`, `info.title` or `info.version` is missing |
 | `INVALID_PATH_FORMAT` | A path does not start with `/` (a key of `paths` that starts with `x-` is an extension, not a path: nothing reads it) |
 | `NO_RESPONSES` | An operation has no `responses` (required in Swagger 2.0 and 3.0 only) or has an empty `responses` (any version) |
