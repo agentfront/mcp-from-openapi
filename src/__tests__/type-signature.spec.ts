@@ -129,6 +129,10 @@ describe('emitToolTypeScript type printing', () => {
     );
   });
 
+  it('prints a list whose prefixItems are empty', () => {
+    expect(outputType({ type: 'array', prefixItems: [], items: { type: 'string' } })).toBe('[...string[]]');
+  });
+
   it('prints tuples from prefixItems and legacy array items', () => {
     expect(outputType({ type: 'array', prefixItems: [{ type: 'string' }, { type: 'number' }] })).toBe(
       '[string, number]',
@@ -440,6 +444,11 @@ describe('emitToolTypeScript assembly', () => {
     } as JsonSchema);
     expect(declaration).toContain('/** status 200 (*\\/*) */ string');
     expect(declaration).not.toContain('(*/*)');
+  });
+
+  it.each(['undefined', 'globalThis'])('suffixes %s, which names something in every program', (name) => {
+    const { declaration } = emitToolTypeScript(name, undefined, { type: 'object' }, undefined);
+    expect(declaration).toContain(`declare function ${name}_(`);
   });
 
   it('suffixes reserved words used as function names', () => {

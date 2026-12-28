@@ -121,6 +121,30 @@ describe('collapseRootCompositions', () => {
     expect(result.allOf).toBeUndefined();
   });
 
+  it('keeps together the keywords of an allOf member that are read with one another', () => {
+    const merged = (...allOf: object[]) => collapseRootCompositions({ allOf } as any);
+    const [one, two, three] = [{ minimum: 1 }, { minimum: 2 }, { minimum: 3 }];
+
+    expect(merged({ if: one, then: two, else: three }, { if: two, then: three })).toEqual({ if: two, then: three });
+    expect(merged({ if: one, else: three }, { title: 'a' })).toEqual({ if: one, else: three, title: 'a' });
+    // Without an `if` beside it, a `then` says nothing
+    expect(merged({ if: one, else: three }, { then: two })).toEqual({ if: one, else: three });
+    expect(merged({ contains: one, minContains: 2, maxContains: 3 }, { contains: two })).toEqual({ contains: two });
+    expect(merged({ maxContains: 1, title: 'a' }, { contains: two })).toEqual({ contains: two, title: 'a' });
+    expect(merged({ prefixItems: [one, two], items: false }, { prefixItems: [one] })).toEqual({ prefixItems: [one] });
+    expect(merged({ prefixItems: [one], items: false }, { minItems: 1 })).toEqual({ prefixItems: [one], items: false, minItems: 1 });
+    expect(merged({ patternProperties: { '^a': one }, additionalProperties: false }, { patternProperties: { '^b': two } })).toEqual({
+      patternProperties: { '^b': two },
+    });
+    expect(merged({ dependentSchemas: { a: one }, unevaluatedProperties: false }, { dependentSchemas: { a: two } })).toEqual({
+      dependentSchemas: { a: two },
+    });
+    expect(merged({ contains: one, unevaluatedItems: false }, { contains: two, unevaluatedItems: false })).toEqual({
+      contains: two,
+      unevaluatedItems: false,
+    });
+  });
+
   it('unwraps the nullable anyOf wrapper with a note', () => {
     const result = collapseRootCompositions({
       anyOf: [{ type: 'string', maxLength: 5 }, { type: 'null' }],

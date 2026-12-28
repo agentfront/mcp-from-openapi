@@ -334,6 +334,38 @@ function appliedSchemas(node: SchemaRecord): SchemaRecord[] {
   return [...applied].reverse();
 }
 
+/** Keywords that say nothing without another one beside them */
+const NEEDS: ReadonlyArray<readonly [keyword: string, needed: string]> = [
+  ['then', 'if'],
+  ['else', 'if'],
+  ['minContains', 'contains'],
+  ['maxContains', 'contains'],
+];
+
+/** Keywords that say something of what others beside them leave over, or decide */
+const READ_WITH: ReadonlyArray<readonly [keyword: string, others: readonly string[]]> = [
+  ['then', ['if']],
+  ['else', ['if']],
+  ['minContains', ['contains']],
+  ['maxContains', ['contains']],
+  ['items', ['prefixItems']],
+  ['additionalProperties', ['patternProperties']],
+  ['unevaluatedItems', ['items', 'prefixItems', 'contains', 'anyOf', 'oneOf', 'if']],
+  ['unevaluatedProperties', ['patternProperties', 'additionalProperties', 'anyOf', 'oneOf', 'if', 'dependentSchemas']],
+];
+
+/**
+ * Leaves out of `merged` what no longer holds once the keywords of `later` take the place of its own: the `else` of one
+ * condition says nothing of another one. The result accepts more, never less.
+ */
+function dropReplaced(merged: SchemaRecord, later: SchemaRecord): void {
+  for (const [keyword, needed] of NEEDS) if (!Object.hasOwn(later, needed)) delete later[keyword];
+  const isReplaced = (other: string): boolean => Object.hasOwn(later, other) && Object.hasOwn(merged, other);
+  for (const keyword of READ_WITH.filter(([, others]) => others.some(isReplaced)).map(([name]) => name)) {
+    delete merged[keyword];
+  }
+}
+
 /**
  * Merge `allOf` members into one node (properties/required union, later
  * scalar keywords win), those of a member's own `allOf` with them, so nested
@@ -347,6 +379,7 @@ function mergeAllOf(node: SchemaRecord): SchemaRecord {
     const { allOf, properties: ownProps, required: ownRequired, ...rest } = applied;
     // One that is no list is no composition, and stays as it is
     if (allOf !== undefined && !Array.isArray(allOf)) rest['allOf'] = allOf;
+    dropReplaced(merged, rest);
     assignOwn(merged, rest);
     if (isSchemaObject(ownProps)) assignOwn(properties, ownProps);
     if (Array.isArray(ownRequired)) for (const field of ownRequired) required.add(String(field));

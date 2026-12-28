@@ -134,12 +134,12 @@ function literalOf(value: unknown): string {
   return 'unknown';
 }
 
-/** Words that cannot name a `declare function` in a strict-mode module. */
+/** Words that cannot name a `declare function`, in a module or not */
 const RESERVED_WORDS = new Set([
   'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'enum',
   'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'null',
   'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
-  'implements', 'interface', 'let', 'package', 'private', 'protected', 'public', 'static', 'yield', 'await',
+  'undefined', 'globalThis', 'implements', 'interface', 'let', 'package', 'private', 'protected', 'public', 'static', 'yield', 'await',
 ]);
 
 /** A line of a comment: it cannot end the comment, and characters are written as in a literal, a tab as it is */
@@ -327,12 +327,11 @@ function arrayExpr(r: SchemaRecord, ctx: PrintContext, depth: number, indent: st
   const prefix = Array.isArray(r['prefixItems']) ? (r['prefixItems'] as unknown[]) : Array.isArray(items) ? items : undefined;
   if (prefix) {
     const parts = prefix.map((m) => typeExpr(m, ctx, depth + 1, indent));
-    let rest = '';
     // 2020-12: `items` beside `prefixItems` types the remaining elements
     if (Array.isArray(r['prefixItems']) && items !== undefined && !Array.isArray(items)) {
-      rest = `, ...${paren(typeExpr(items, ctx, depth + 1, indent))}[]`;
+      parts.push(`...${paren(typeExpr(items, ctx, depth + 1, indent))}[]`);
     }
-    return `[${parts.join(', ')}${rest}]`;
+    return `[${parts.join(', ')}]`;
   }
   if (items === undefined) {
     return 'unknown[]';
