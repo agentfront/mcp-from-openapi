@@ -1,5 +1,16 @@
 ## [2.13.0] - 2026-12-28
 
+### Added
+- Automatically manage multi-file API references without using `json-schema-ref-parser`.
+- New security tests to ensure safe releases.
+
+### Changed
+- Removed `@apidevtools/json-schema-ref-parser` dependency.
+
+### Fixed
+- Limits applied on documents, overlays, and requests to handle large inputs securely.
+- Improved handling of keys beside `$ref` pointers, ensuring accurate parsing.
+
 ## [2.12.2] - 2026-12-27
 
 ### Changed
