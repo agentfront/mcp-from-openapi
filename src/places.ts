@@ -19,8 +19,15 @@ export function rootPlace(document: object): Place {
   return { value: document, within: null, key: '', depth: 0 };
 }
 
+/** What a step of a pointer leads to in `value`: an own property, or a member of a list, which has no other names */
+export function memberOf(value: unknown, step: string): unknown {
+  return Array.isArray(value) && !/^(?:0|[1-9]\d*)$/.test(step) ? undefined : ownProperty(value, step);
+}
+
 export function at(place: Place, key: string | number): Place {
-  return { value: ownProperty(place.value, String(key)), within: place, key: String(key), depth: place.depth + 1 };
+  const { value: within } = place;
+  const value = typeof key === 'number' ? ownProperty(within, String(key)) : memberOf(within, key);
+  return { value, within: place, key: String(key), depth: place.depth + 1 };
 }
 
 /** The JSON Pointer of `place`, for a message */

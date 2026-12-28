@@ -40,6 +40,14 @@ describe('MergedReferences', () => {
       expect(await replaced(root, { 'x.json': values })).toEqual(values);
     });
 
+    it('reads a list by the numbers of its members only', async () => {
+      const files = { 'x.json': { list: ['a', 'b'] } };
+      expect(await replaced({ a: { $ref: 'x.json#/list/1' } }, files)).toEqual({ a: 'b' });
+      for (const step of ['length', '01', '-1', '2', '1.0', '']) {
+        await expect(replaced({ a: { $ref: `x.json#/list/${step}` } }, files)).rejects.toThrow(MissingTargetError);
+      }
+    });
+
     it('leaves a schema that contains itself an object that does', async () => {
       const node: Values = { next: { $ref: '#/node' }, all: { $ref: 'x.json' } };
       const root = await replaced({ node }, { 'x.json': [{ $ref: 'api.json#/node' }] });
@@ -115,6 +123,11 @@ describe('MergedReferences', () => {
   });
 
   describe('with keys beside a `$ref`', () => {
+    it('leaves a list the list it is, as a document alone does', async () => {
+      const root = { a: { $ref: 'x.json', description: 'Own' }, b: { $ref: '#/list', title: 'Own' }, list: [2] };
+      expect(await replaced(root, { 'x.json': [{ type: 'string' }] })).toEqual({ ...root, a: [{ type: 'string' }], b: [2] });
+    });
+
     it('merges them with what it leads to, which stays as it is', async () => {
       const x = { type: 'object', title: 'X', required: ['a'], properties: { a: { type: 'string', title: 'A' }, b: {} } };
       const beside = { title: 'Own', required: ['b'], properties: { a: { title: 'Own a' }, c: {} }, extra: 1 };
