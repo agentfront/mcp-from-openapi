@@ -1038,7 +1038,7 @@ interface GenerateOptions {
   includeAllResponses?: boolean; // default: true
   maxSchemaDepth?: number; // default: 10 (deeper structures truncated)
   maxSchemaNodes?: number; // default: 25000 (per schema; over it a schema is cut shallower; Infinity disables)
-  maxTotalSchemaNodes?: number; // default: 3000000, more for a long document (all tools together; past it generation stops)
+  maxTotalSchemaNodes?: number; // default: 10000000, more for a long document (all tools together; past it generation stops)
   includeExamples?: boolean; // default: false (parameter/media-type examples)
   includeSecurityInInput?: boolean | string[]; // default: false; array = per-scheme selection
   target?: ClientTarget; // per-client schema dialect transforms

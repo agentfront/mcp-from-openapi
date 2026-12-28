@@ -8,7 +8,14 @@ import { applyTargetRules, inlineWithin, inliningBudget, type ClientTarget } fro
 import { SchemaError } from './errors';
 import { measure } from './json-copy';
 import { once } from './once';
-import { SECURE_MAX_TOTAL_SCHEMA_NODES, positiveOr, truncateWithin, truncationBudget } from './schema-builder';
+import {
+  DEFAULT_MAX_SCHEMA_NODES,
+  SECURE_MAX_TOTAL_SCHEMA_NODES,
+  positiveOr,
+  resolveSchemaLimits,
+  truncateWithin,
+  truncationBudget,
+} from './schema-builder';
 import type { JsonSchema, McpOpenAPITool } from './types';
 
 /**
@@ -31,11 +38,10 @@ const TEXT_PER_NODE = 50;
 const NODES_PER_CHARACTER = 6;
 
 /**
- * What the tools of a short document may hold by default, about 0.5 GB of memory at the most: one can refer to itself,
- * and each of 60 tools then fill `maxSchemaNodes` twice. The real ones we know with less than 500,000 characters hold
- * at most 530,000.
+ * The least a run may work, and its tools may hold beside their schemas, whatever `maxTotalSchemaNodes` says: a small one
+ * is about the schemas
  */
-export const SHORT_DOCUMENT_NODES = 3_000_000;
+export const LEAST_NODES = 3_000_000;
 
 /** Errors that end a whole run instead of one tool */
 const runFailures = new WeakSet<object>();
@@ -67,22 +73,26 @@ export function documentLength(document: object): number {
 
 const lengths = new WeakMap<object, number>();
 
-/** `maxTotalSchemaNodes` when the host gives none: more for a long document, with `secureDefaults` up to its value */
-function defaultMaxNodes(documents: readonly object[], secureDefaults: boolean): number {
+/**
+ * `maxTotalSchemaNodes` when the host gives none. That of `secureDefaults` holds the 300 to 500 tools of an API whose
+ * schemas contain themselves, each of which fills `maxSchemaNodes`, and takes up to 1.7 GB. Without `secureDefaults` it is
+ * more for a long document, and as many times more as the host raised `maxSchemaNodes`.
+ */
+function defaultMaxNodes(documents: readonly object[], secureDefaults: boolean, maxSchemaNodes: number): number {
+  if (secureDefaults) return SECURE_MAX_TOTAL_SCHEMA_NODES;
   let length = 0;
   for (const document of documents) {
     let own = lengths.get(document);
     if (own === undefined) lengths.set(document, (own = documentLength(document)));
     length += own;
   }
-  const nodes = Math.max(SHORT_DOCUMENT_NODES, NODES_PER_CHARACTER * length);
-  return secureDefaults ? Math.min(nodes, SECURE_MAX_TOTAL_SCHEMA_NODES) : nodes;
+  const nodes = Math.max(SECURE_MAX_TOTAL_SCHEMA_NODES, NODES_PER_CHARACTER * length);
+  return nodes * Math.max(1, maxSchemaNodes / DEFAULT_MAX_SCHEMA_NODES);
 }
 
 /**
  * Counts what a run makes against `maxTotalSchemaNodes` (`Infinity`: nothing is counted). The work, the text and what
- * the tools hold beside their schemas have limits that follow from it, never below those of a short document: a small
- * one says what the schemas may hold, and not how much is trimmed from them. Past a limit the whole run ends with a
+ * the tools hold beside their schemas have limits that follow from it, and from `LEAST_NODES` when that is more. Past a limit the whole run ends with a
  * `SchemaError`.
  */
 export class RunBudget {
@@ -98,7 +108,7 @@ export class RunBudget {
   private held = 0;
 
   constructor(private readonly maxNodes: number) {
-    this.maxValues = Math.max(maxNodes, SHORT_DOCUMENT_NODES);
+    this.maxValues = Math.max(maxNodes, LEAST_NODES);
     this.maxWork = this.maxValues * WORK_PER_NODE;
     this.maxText = this.maxValues * TEXT_PER_NODE;
   }
@@ -201,14 +211,14 @@ const shared = new WeakMap<object, RunBudget>();
  * is no positive number is none.
  */
 export function runBudget(
-  options: { maxTotalSchemaNodes?: number },
+  options: { maxTotalSchemaNodes?: number; maxSchemaNodes?: number },
   secureDefaults: boolean,
   documents: readonly object[],
 ): RunBudget {
   const known = shared.get(options);
   if (known !== undefined) return known;
   const given = positiveOr(options.maxTotalSchemaNodes, 0);
-  return new RunBudget(given > 0 ? given : defaultMaxNodes(documents, secureDefaults));
+  return new RunBudget(given > 0 ? given : defaultMaxNodes(documents, secureDefaults, resolveSchemaLimits(options).maxNodes));
 }
 
 /** Makes every `generateTool` with these `options` a part of the run that has `budget`: the operations of a workflow */

@@ -1,7 +1,7 @@
 import { SchemaError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
-import { RunBudget, SHORT_DOCUMENT_NODES, documentLength, isRunFailure, runBudget, shareRunBudget } from '../run-budget';
-import { SECURE_MAX_TOTAL_SCHEMA_NODES } from '../schema-builder';
+import { LEAST_NODES, RunBudget, documentLength, isRunFailure, runBudget, shareRunBudget } from '../run-budget';
+import { DEFAULT_MAX_SCHEMA_NODES, SECURE_MAX_TOTAL_SCHEMA_NODES } from '../schema-builder';
 import type { McpOpenAPITool } from '../types';
 
 const tool = (extra: Partial<McpOpenAPITool> = {}): McpOpenAPITool => ({
@@ -23,8 +23,8 @@ const failureOf = (act: () => unknown): Error => {
   throw new Error('nothing was thrown');
 };
 
-/** The text all tools may hold with `secureDefaults`; repeated text takes no memory until it is read */
-const MOST_TEXT = 'x'.repeat(50 * SHORT_DOCUMENT_NODES);
+/** The text all tools may hold with a small `maxTotalSchemaNodes`; repeated text takes no memory until it is read */
+const MOST_TEXT = 'x'.repeat(50 * LEAST_NODES);
 
 describe('what all tools of a run hold', () => {
   it('counts every value of their schemas, and ends the run at the first one too many', () => {
@@ -74,8 +74,8 @@ describe('what all tools of a run hold', () => {
     expect(isRunFailure(failure)).toBe(true);
   });
 
-  it('counts what a tool holds beside its schemas, with a limit no smaller than that of a short document', () => {
-    const names = new Array<string>(SHORT_DOCUMENT_NODES - 10).fill('');
+  it('counts what a tool holds beside its schemas, with a limit that a small maxTotalSchemaNodes leaves as it is', () => {
+    const names = new Array<string>(LEAST_NODES - 10).fill('');
     const extra = { metadata: { path: '/pets', method: 'get', tags: names } } as Partial<McpOpenAPITool>;
     const run = new RunBudget(3);
     // The tool, its name, description, mapper and metadata, two texts and the list: 8, and an input schema
@@ -107,7 +107,7 @@ describe('what all tools of a run hold', () => {
 });
 
 describe('what making the schemas of a run takes', () => {
-  const MOST_WORK = 6 * SHORT_DOCUMENT_NODES;
+  const MOST_WORK = 6 * LEAST_NODES;
 
   it('counts the nodes of a step that fails like those of one that does not', () => {
     const run = new RunBudget(1);
@@ -132,8 +132,8 @@ describe('what making the schemas of a run takes', () => {
     expect(isRunFailure(failure)).toBe(true);
   });
 
-  it('follows a limit above the one of a short document', () => {
-    const run = new RunBudget(2 * SHORT_DOCUMENT_NODES);
+  it('follows a limit above the least one', () => {
+    const run = new RunBudget(2 * LEAST_NODES);
     expect(run.counting({ nodes: 2 * MOST_WORK }, () => 'done')).toBe('done');
     expect(() => run.counting({ nodes: 1 }, () => 'done')).toThrow(/more than 36000000 nodes/);
   });
@@ -233,19 +233,25 @@ describe('the budget of a run', () => {
   });
 
   it.each([undefined, null, Number.NaN, 'many', {}, -5, 0])('reads %p as no limit given', (maxTotalSchemaNodes) => {
-    expect(limitOf({ maxTotalSchemaNodes }, true)).toBe(SHORT_DOCUMENT_NODES);
-    expect(limitOf({ maxTotalSchemaNodes }, false)).toBe(SHORT_DOCUMENT_NODES);
+    expect(limitOf({ maxTotalSchemaNodes }, true)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
+    expect(limitOf({ maxTotalSchemaNodes }, false)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
   });
 
-  it('allows more for long documents, all of them together, and with secureDefaults up to its own value', () => {
+  it('allows more for long documents, all of them together, but not with secureDefaults', () => {
     const long = { openapi: '3.1.0', info: { description: 'x'.repeat(2_000_000) } };
     const one = 6 * documentLength(long);
     expect(one).toBeGreaterThan(SECURE_MAX_TOTAL_SCHEMA_NODES);
     expect(limitOf({}, false, [long])).toBe(one);
     expect(limitOf({}, false, [long, long, small[0]])).toBe(2 * one + 6 * documentLength(small[0]));
     expect(limitOf({}, true, [long])).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
-    const middle = { description: 'x'.repeat(1_000_000) };
-    expect(limitOf({}, true, [middle])).toBe(6 * documentLength(middle));
+  });
+
+  it('allows as many times more as maxSchemaNodes is raised, but not with secureDefaults', () => {
+    const maxSchemaNodes = 4 * DEFAULT_MAX_SCHEMA_NODES;
+    expect(limitOf({ maxSchemaNodes }, false)).toBe(4 * SECURE_MAX_TOTAL_SCHEMA_NODES);
+    expect(limitOf({ maxSchemaNodes }, true)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
+    expect(limitOf({ maxSchemaNodes: Infinity }, false)).toBe(Infinity);
+    expect(limitOf({ maxSchemaNodes: 10 }, false)).toBe(SECURE_MAX_TOTAL_SCHEMA_NODES);
   });
 });
 
