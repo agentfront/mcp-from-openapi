@@ -9518,11 +9518,12 @@ describe('Base URI, $self and references to other documents', () => {
       expect(spy).not.toHaveBeenCalled();
     });
 
-    it('makes 100,000 references to the document local quickly, with a base near the length limit', async () => {
+    it('makes 20,000 references to the document local quickly, with a base near the length limit', async () => {
       const longOwn = `https://example.com/${'p/'.repeat(990)}openapi.json`;
       expect(longOwn.length).toBeLessThanOrEqual(2048);
       const many = entry('#/components/schemas/Pet');
-      (many.components as Record<string, unknown>)['x-many'] = Array.from({ length: 100000 }, () => ({
+      // 40 million characters of equal text, of the 50 million a document may repeat
+      (many.components as Record<string, unknown>)['x-many'] = Array.from({ length: 20000 }, () => ({
         $ref: `${longOwn}#/components/schemas/Pet`,
       }));
       const spy = load();
@@ -9530,7 +9531,7 @@ describe('Base URI, $self and references to other documents', () => {
       const generator = await OpenAPIToolGenerator.fromJSON(many, { documentUri: longOwn });
       expect((await generator.validate()).valid).toBe(true);
       expect(await generator.generateTools()).toHaveLength(1);
-      // A hang backstop only (about 1.5 s instrumented for coverage); the work per distinct reference is counted in
+      // A hang backstop only (about 0.4 s instrumented for coverage); the work per distinct reference is counted in
       // base-uri.spec.ts (`resolutions`)
       expect(Date.now() - started).toBeLessThan(30000);
       expect(spy).not.toHaveBeenCalled();

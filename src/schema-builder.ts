@@ -1,7 +1,6 @@
 import type { JSONSchema } from 'zod/v4/core';
 import { SchemaError, type ParseError } from './errors';
 import {
-  MAX_REPEATED_VALUES,
   assertBoundedExpansion,
   chargeBudget,
   chargeText,
@@ -188,9 +187,6 @@ const TEXT_PER_NODE = 400;
 /** The text a schema may hold whatever its node budget: a small one says how many values it has, not how long they are */
 const MIN_SCHEMA_TEXT = DEFAULT_MAX_SCHEMA_NODES * TEXT_PER_NODE;
 
-/** The characters that shared texts and schemas may repeat in one `SchemaBuilder.clone`, which takes about half a second */
-const MAX_CLONE_TEXT = 50_000_000;
-
 /** The node budget of a function called on its own, without `maxNodes`: about a second of work */
 const DEFAULT_MAX_NODES = 1_000_000;
 
@@ -368,7 +364,7 @@ export class SchemaBuilder {
   static clone(schema: JsonSchema): JsonSchema {
     return withinCallStack('The schema is nested too deeply to copy', () => {
       try {
-        assertBoundedExpansion(schema, MAX_REPEATED_VALUES, MAX_CLONE_TEXT);
+        assertBoundedExpansion(schema);
         // Read for a schema that contains itself: `JSON.stringify` names the parts of one in its error
         jsonLength(schema, (text) => text.length);
       } catch (error: unknown) {
