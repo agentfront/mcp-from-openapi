@@ -380,6 +380,10 @@ function install(dir, baselineSpec, candidateDir, repoPkg) {
     dependencies[name] = devRanges[name] ?? range;
   }
   dependencies['@types/node'] = devRanges['@types/node']; // the declarations import node: built-ins
+  // A dependency given as a file of this repository, until it is published
+  for (const [name, range] of Object.entries(dependencies)) {
+    dependencies[name] = range.replace(/^file:\.\//, `file:${REPO_ROOT}/`);
+  }
   dependencies.baseline = `npm:${baselineSpec}`;
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ private: true, dependencies }, null, 2));
   try {
