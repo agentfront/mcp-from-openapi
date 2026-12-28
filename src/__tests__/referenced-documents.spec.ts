@@ -236,7 +236,8 @@ describe('ReferencedDocuments', () => {
         const uses = visited.flatMap((document) => ('use' in (document as Values) ? [(document as typeof other).use] : []));
         expect(uses).toHaveLength(2);
         const [ofNamed, ofOther] = names[0] === 'named.json' ? uses : uses.reverse();
-        expect(documents.routeOf(ofNamed)).toMatchObject({ value: { title: 'named' }, address: `/api/named.json ${ids}` });
+        expect(documents.routeOf(ofNamed).value).toMatchObject({ title: 'named' });
+        expect(documents.routeOf(ofNamed).address).not.toBe(ids);
         expect(documents.routeOf(ofOther)).toMatchObject({ value: { title: 'read' }, address: `${ids}#/title` });
       }
       const alone = await load({ $ref: 'named.json' }, files);

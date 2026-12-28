@@ -162,6 +162,9 @@ function parseFilter(expression: string): Omit<Filter, 'recursive'> | string {
   return { kind: 'filter', field, op, literal };
 }
 
+/** What reading a list or map takes, in values looked at in one: it is remembered, and gives a list of its own */
+const LOOKS_FOR_CONTAINER = 5;
+
 /** The objects that a filter chooses from: those the steps before it lead to, with the field it compares */
 interface Members {
   /** The steps and the field */
@@ -262,7 +265,7 @@ export class TargetSearch {
     const from = matches.map(({ value }) => value).filter(isContainer);
     const next: Match[] = [];
     for (const node of segment.recursive ? this.withDescendants(from) : from) {
-      this.look(1);
+      this.look(LOOKS_FOR_CONTAINER);
       if (segment.kind === 'child') {
         // Keys that reach Object.prototype are never matched. Literal comparisons (not a shared Set) so static
         // analysis recognizes the prototype-pollution sanitizer (CodeQL js/prototype-polluting-assignment)
@@ -304,7 +307,7 @@ export class TargetSearch {
       met?.add(node);
       found.push(node);
       const values: unknown[] = Array.isArray(node) ? node : Object.values(node);
-      this.look(values.length);
+      this.look(LOOKS_FOR_CONTAINER + values.length);
       for (let index = values.length - 1; index >= 0; index--) {
         const value = values[index];
         if (isContainer(value)) stack.push(value);

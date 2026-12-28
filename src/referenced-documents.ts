@@ -46,6 +46,8 @@ export class MissingTargetError extends Error {}
 /** A document that a reference leads to, or stands in */
 interface ReadDocument {
   readonly address: string;
+  /** How many were there before it */
+  readonly number: number;
   /** Whether it came over the network: its references to local files are refused */
   readonly isRemote: boolean;
   /** `undefined` while it is not read */
@@ -220,7 +222,8 @@ export class ReferencedDocuments {
     if (tokens === undefined) {
       throw new MissingTargetError(`Invalid $ref pointer "${decoded(fragment)}". Pointers must begin with "#/"`);
     }
-    const place = schema === undefined ? address : `${document.address} ${address}`;
+    // The number of the document, not its address: a `Map` finds a key of over 16,383 characters by comparing it with others
+    const place = schema === undefined ? address : `#${document.number} ${address}`;
     return { value, tokens, fragment: decoded(fragment), address: place };
   }
 
@@ -231,7 +234,7 @@ export class ReferencedDocuments {
   }
 
   private add(address: string, isFromNetwork: boolean): ReadDocument {
-    const document: ReadDocument = { address, isRemote: isFromNetwork, schemas: new Map() };
+    const document: ReadDocument = { address, number: this.documents.size, isRemote: isFromNetwork, schemas: new Map() };
     this.documents.set(address, document);
     return document;
   }

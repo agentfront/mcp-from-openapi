@@ -63,12 +63,12 @@ describe('targets of an overlay', () => {
     expect(found(document, '$..a..[?(@.b)]')).toEqual([['a', { b: 1 }]]);
   });
 
-  it('looks at a limited number of values', () => {
+  it('looks at a limited number of values, a list or map as five', () => {
     const document = { list: Array.from({ length: 100 }, (_, id) => ({ id })) };
-    expect(found(document, '$.list[*]', 102)).toHaveLength(100);
-    expect(() => found(document, '$.list[*]', 101)).toThrow(
+    expect(found(document, '$.list[*]', 110)).toHaveLength(100);
+    expect(() => found(document, '$.list[*]', 109)).toThrow(
       new OverlayError(
-        `The actions of the overlay look at more than 101 values of the document together. Name the place of a target ` +
+        `The actions of the overlay look at more than 109 values of the document together. Name the place of a target ` +
           `($.paths['/pets'].get) instead of searching for it with '..' or '*'`,
       ),
     );

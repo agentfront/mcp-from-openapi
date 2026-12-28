@@ -74,10 +74,10 @@ const MAX_REPEATED_DOCUMENT_VALUES = 5_000_000;
 /** The characters it may repeat: 40 for each of those values, where real descriptions have 15 to 25 */
 const MAX_REPEATED_DOCUMENT_TEXT = 200_000_000;
 
-/** The values of a document that the actions of an overlay may look at together, some seconds of work */
+/** The values of a document that the actions of an overlay may look at together, a list or map as five: some seconds of work */
 const MAX_LOOKS = 200_000_000;
 
-/** And as many more for each character of the document as JSON: about two hundred searches of all of it */
+/** And as many more for each character of the document as JSON: about a hundred searches of all of it */
 const LOOKS_PER_CHARACTER = 20;
 
 /** The JSON text a copy of `value` is read from; `what` it is, for the error when there is none */
@@ -122,7 +122,8 @@ function copyText(value: unknown, what: string, maxRepeatedValues: number, maxRe
  * more than 2,000,000 values together is refused: an action can match what an
  * earlier one added, so a few of them can grow a document without end. So is
  * one whose actions look at more than 200,000,000 values of the document
- * together, and 20 more for each of its characters as JSON.
+ * together (a list or map counts as five), and 20 more for each of its
+ * characters as JSON.
  *
  * @throws OverlayError when the overlay is malformed, a target uses syntax outside the supported subset, or the
  * document or an update cannot be copied
