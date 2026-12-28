@@ -854,14 +854,22 @@ describe('SchemaBuilder copies of shared, circular and deeply nested schemas', (
     expect(result.properties.a).not.toBe(result.properties.b);
   });
 
-  it('refuses to clone a schema that contains itself, is nested too deeply, or repeats too much text', () => {
+  it('clones a schema of any depth, or refuses it where JSON of the engine cannot be nested so deeply', () => {
+    let outcome: unknown = 'cloned';
+    try {
+      SchemaBuilder.removeRefs(nested(100_000));
+    } catch (error: unknown) {
+      outcome = error;
+    }
+    const refusal = new SchemaError('The schema is nested too deeply to copy (maximum call stack size exceeded).');
+    expect(['cloned', refusal]).toContainEqual(outcome);
+  });
+
+  it('refuses to clone a schema that contains itself, or repeats too much text', () => {
     const node: any = { type: 'object', properties: {} };
     node.properties.self = node;
     expect(() => SchemaBuilder.clone(node)).toThrow(
       new SchemaError('The schema cannot be copied: A value that holds itself cannot be written as JSON.'),
-    );
-    expect(() => SchemaBuilder.removeRefs(nested(100_000))).toThrow(
-      new SchemaError('The schema is nested too deeply to copy (maximum call stack size exceeded).'),
     );
     const long = { description: 'x'.repeat(20_000_000) };
     expect(() => SchemaBuilder.simplify({ anyOf: [long, long, long, long] } as any)).toThrow(

@@ -661,7 +661,7 @@ function folderPattern(folder: string): string {
   return folder.replace(/[^A-Za-z0-9]/gu, (character) => {
     if (character === '/') return '(?:[/\\\\]|%5C)';
     const escapes = [...encoder.encode(character)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`);
-    return `(?:${character.replace(/[.*+?^${}()|[\]\\]/, '\\$&')}|${escapes.join('')})`;
+    return `(?:${character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|${escapes.join('')})`;
   });
 }
 
