@@ -38,13 +38,41 @@ A document, a server on the network and the caller of a tool are not trusted; th
 | 5. Calling | An input is a value and nothing else: it changes no host, path, header, credential or other parameter, and a request is built in time its size explains. | `src/request-builder.ts`, `src/request-url.ts`, `src/security-resolver.ts` |
 | 6. Text for people | Document and input text reaches a message, a diagnostic, generated code or a prompt bounded and escaped, and no message holds a secret. | `src/errors.ts`, `src/type-signature.ts`, `src/elicitation.ts` |
 
-The table of categories, with the invariant each one protects, is added here once the release that carries their fixes is out (see `SECURITY.md`).
+The categories, with the layer that owns each one and what its tests hold it to:
+
+| Category | Layer | What holds |
+| --- | --- | --- |
+| `ATK-SSRF` | 1 | Only addresses the options allow are contacted. An option of the wrong type is an error, never a wider permission. |
+| `ATK-BODY` | 1 | The answer of a server is bounded in size, memory and time. |
+| `ATK-PATHS` | 1 | Only regular files are read, and no error shows the folders of the host. |
+| `ATK-REFS` | 1 | Following references costs what the documents hold, and a document from the network reads no local file. |
+| `ATK-YAML` | 1 | Reading YAML costs what the size of the text allows, whatever its aliases and brackets. |
+| `ATK-COPY` | 1 | What a copy of an object may repeat has a limit, texts included. |
+| `ATK-OVERLAY` | 1 | What an overlay may search has a limit, and it reads only the properties an object has of its own. |
+| `ATK-VALID` | 2 | Validation stays within its limits and agrees with generation. A document over a limit gets a finding or an error of the library, never a raw exception. |
+| `ATK-SCHEMA` | 3 | Converting or changing a schema costs what the schema holds, whatever shares, contains or nests it. |
+| `ATK-PATTERN` | 3 | Reading a regular expression of a document ends, and costs what its length says. |
+| `ATK-TEXT` | 3 | A text of a document is not repeated in a tool without a limit. |
+| `ATK-TRIM` | 3 | A schema that is made smaller refuses no value the document accepts. |
+| `ATK-BUDGET` | 3 | All tools of one document together stay within one limit, by default. |
+| `ATK-INHERIT` | 3 | What a path gives its operations is read once, however many operations take it. |
+| `ATK-NAMES` | 3 | Names, icons and extension data of a tool reach neither a prototype nor a page as code. |
+| `ATK-FILTER` | 3 | A path filter compares the same path that a request is sent to. |
+| `ATK-SCORE` | 4 | A score keeps no copy of the texts of a document, and says what it did not read. |
+| `ATK-ESTIMATE` | 4 | The size of a tool is estimated without writing the tool out. |
+| `ATK-ARAZZO` | 4 | A workflow document stays within the limits of the library, and is refused with its own error. |
+| `ATK-SERIALIZE` | 5 | Building a request costs what its input and its tool hold. |
+| `ATK-REQUEST` | 5 | An input changes neither the host nor a credential of a request. A document changes neither the host an application sets with `baseUrl` nor a header the client writes. |
+| `ATK-CREDENTIAL` | 5 | A credential that is needed and missing is reported, and one that cannot be sent is refused. |
+| `ATK-MESSAGE` | 6 | An error names the parameter and never its value. |
+| `ATK-ESCAPE` | 6 | Text of a document in a message or a path shows every character it holds, and none that a terminal obeys. |
+| `ATK-CODE` | 6 | Generated TypeScript shows a reader the text it holds. |
 
 ## Rules for changing the library
 
 1. **A fix comes with its test.** Write the test first and watch it fail against the unfixed code, then fix. A test that passes before the fix is not testing the fix.
 2. **Test the layer that owns the property.** A limit in the generator is not a limit in an exported function: assert the property on every entry point that does the work.
-3. **Put the test in its category.** A new class of weakness gets a new `ATK-<CODE>`.
+3. **Put the test in its category.** A new class of weakness gets a new `ATK-<CODE>` and a row in the table above.
 4. **Prefer invariants to exploits.** A test that states what a secure library answers keeps working as a regression test after the particular path is closed.
 5. **Cover the breadth, not the one spelling that was reported:** every version, every format and every entry point the invariant applies to.
 6. **A test that holds an attempt goes to the submodule,** never to `src/`, `e2e/` or `examples/`. Commit there first, then move the submodule entry in the same pull request as the change it tests (`git add security-tests`). Nothing from the submodule is quoted in a public place.
