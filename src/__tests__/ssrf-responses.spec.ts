@@ -120,6 +120,13 @@ describe('the pinned transport settles on every response a server can send', () 
     await expect(safeFetch(`${server.baseUrl}/interim`, { ssrf: INTERNAL_ALLOWED, timeoutMs: 300 })).rejects.toThrow();
   });
 
+  it('fromURL says that a server gave no answer in time', async () => {
+    const options = { refResolution: { allowInternalIPs: true }, timeout: 300 };
+    await expect(OpenAPIToolGenerator.fromURL(`${server.baseUrl}/interim`, options)).rejects.toThrow(
+      'Failed to load OpenAPI spec from URL: no answer within 300 ms (LoadOptions.timeout)',
+    );
+  });
+
   it.each([
     ['/not-there', '404'],
     ['/status-999', 'status 999'],

@@ -43,6 +43,7 @@ Out of the box, the following are blocked:
 | `172.16.0.0/12` | RFC 1918 private range |
 | `192.168.0.0/16` | RFC 1918 private range |
 | `169.254.0.0/16` | Link-local / cloud metadata (AWS, GCP) |
+| `168.63.129.16` | The service Azure gives each virtual machine (WireServer) |
 | `0.0.0.0` | Unspecified address |
 | `metadata.google.internal` | GCP metadata endpoint |
 | `::1` | IPv6 loopback |
@@ -417,7 +418,7 @@ What it can do is make the library fetch public `http` and `https` URLs of its c
 
 ### Residual risk: `file` and a document you pass as text
 
-A document that came over the network reads no local file, whatever `allowedProtocols` holds: one read with `fromURL`, one given an http(s) `documentUri`, and one that a `$ref` led to. An absolute `file:` reference in it fails the load (`Cannot resolve local file "file:///..." from remote schema "https://..."`).
+A document that came over the network reads no local file, whatever `allowedProtocols` holds: one read with `fromURL` (unless you give it a `file:` `documentUri`, which says that it stands in that folder), one given an http(s) `documentUri`, and one that a `$ref` led to. An absolute `file:` reference in it fails the load (`Cannot resolve local file "file:///..." from remote schema "https://..."`).
 
 The library cannot know where the text or the object came from that you pass to `fromYAML` or `fromJSON`. With `file` allowed, **such a document can read local files through an absolute `file:` reference**. The base only decides what a relative reference means, so it does not help: an absolute reference ignores it.
 

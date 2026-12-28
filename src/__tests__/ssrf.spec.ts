@@ -74,6 +74,7 @@ describe('ssrf: isBlockedAddress (IP literal ranges)', () => {
     '172.31.255.255',
     '192.168.1.1',
     '169.254.169.254', // cloud metadata
+    '168.63.129.16', // Azure's service for its virtual machines
     '100.64.0.1', // CGNAT
     '0.0.0.0',
     '192.0.0.1', // 192.0.0.0/24 IETF protocol assignments
@@ -637,6 +638,21 @@ describe('ssrf: safeFetch (fetch-transport path via injected fetchImpl)', () => 
       expect(cancel).toHaveBeenCalledTimes(1);
       const neverAnswers = (() => new Promise(() => undefined)) as typeof fetch;
       await expect(get(null, { timeoutMs: 20, fetchImpl: neverAnswers })).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('is made of bytes: a piece of another type is an error', async () => {
+      const start = (controller: ReadableStreamDefaultController) => {
+        controller.enqueue('{"ok":true}');
+        controller.close();
+      };
+      const body = new ReadableStream({ start });
+      await expect(get(new Response(body))).rejects.toThrow(new TypeError('The body of the response holds a piece that is no Uint8Array'));
+    });
+
+    it('is taken from a fetch that gives no promise too', async () => {
+      const other = { status: 200, text: async () => 'a' };
+      const fetchImpl = (() => other) as unknown as typeof fetch;
+      expect(await get(null, { fetchImpl })).toBe(other);
     });
 
     it('stays as it is if there is none, or it is no web stream', async () => {

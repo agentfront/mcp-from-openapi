@@ -230,7 +230,7 @@ function parseIpv4(host: string): Octets | null {
 
 /** Is this dotted-quad IPv4 in a blocked (non-public) range? */
 function isBlockedIpv4(octets: Octets): boolean {
-  const [a, b, c] = octets;
+  const [a, b, c, d] = octets;
   if (a === 0) return true; // 0.0.0.0/8 "this network" / unspecified
   if (a === 10) return true; // 10.0.0.0/8 private
   if (a === 127) return true; // 127.0.0.0/8 loopback
@@ -240,6 +240,7 @@ function isBlockedIpv4(octets: Octets): boolean {
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true; // Azure's service for its virtual machines
   if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + 255.255.255.255
   return false;
 }
@@ -682,6 +683,10 @@ async function readBody(
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return received.joined();
+      // By name: a `Uint8Array` can be that of another realm
+      if (Object.prototype.toString.call(value) !== '[object Uint8Array]') {
+        throw new TypeError('The body of the response holds a piece that is no Uint8Array');
+      }
       if (!received.add(value)) throw bodyTooLarge(limit, url);
     }
   };
@@ -697,7 +702,8 @@ async function readBody(
 /** Fetch-based transport (injected impl or platform fetch). Cannot pin. A body that is no web stream is not read here. */
 function fetchTransport(fetchImpl: typeof fetch): SsrfTransport {
   return async (url, { headers, signal, maxBytes }) => {
-    const response = await untilAborted(fetchImpl(url, { headers, signal, redirect: 'manual' }), signal);
+    const answer = Promise.resolve(fetchImpl(url, { headers, signal, redirect: 'manual' }));
+    const response = await untilAborted(answer, signal);
     if (typeof response.body?.getReader !== 'function') return response;
     const body = await readBody(response.body, maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES, url, signal);
     const { status, statusText } = response;

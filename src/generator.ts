@@ -537,11 +537,15 @@ const SSRF_REASON_RULES: ReadonlyMap<unknown, RefRule> = new Map<unknown, RefRul
   ['too-large', 'too-large'],
 ]);
 
+/** The error with which a request ends that took too long. By name: Node's own can come from another realm. */
+const isTimeout = (error: unknown): boolean => (Object(error) as { name?: unknown }).name === 'AbortError';
+
 /**
  * Why a request failed, from the error it threw: the code of the system or of TLS when it has one, as its message can
  * name the address that a name leads to, or the names in a certificate. Node.js's own mistakes of use have a message.
  */
-function requestProblem(error: unknown): string {
+function requestProblem(error: unknown, timeoutMs: number): string {
+  if (isTimeout(error)) return `no answer within ${timeoutMs} ms (LoadOptions.timeout)`;
   const { code, message } = Object(error) as { code?: unknown; message?: unknown };
   return typeof code === 'string' && !/^ERR_(?!TLS_|SSL_)/.test(code)
     ? `the request failed (${messageText(code, 64)})`
@@ -550,18 +554,13 @@ function requestProblem(error: unknown): string {
 
 /** Why fetching a reference failed, from the error the fetch threw. */
 function fetchFailure(error: unknown, timeoutMs: number): RefRefusal {
-  // By name and fields: Node's own errors can come from another realm, where `instanceof Error` is false
-  const { name } = Object(error) as { name?: unknown };
   if (error instanceof SsrfError) {
     // Every reason the guard gives for an allowed URL has a rule; the others cannot happen here
     const rule = SSRF_REASON_RULES.get(error.context?.['reason']);
     /* c8 ignore next */
     return { rule: rule ?? 'fetch-failed', reason: messageText(error.message, REF_TEXT_MAX_LENGTH) };
   }
-  if (name === 'AbortError') {
-    return { rule: 'timeout', reason: `no answer within ${timeoutMs} ms (LoadOptions.timeout)` };
-  }
-  return { rule: 'fetch-failed', reason: requestProblem(error) };
+  return { rule: isTimeout(error) ? 'timeout' : 'fetch-failed', reason: requestProblem(error, timeoutMs) };
 }
 
 /** Escapes of characters in a file path that `decodeURI` keeps */
@@ -1629,6 +1628,7 @@ export class OpenAPIToolGenerator {
    */
   static async fromURL(url: string, rawOptions: LoadOptions = {}): Promise<OpenAPIToolGenerator> {
     const options = applySecureDefaults(rawOptions);
+    const timeoutMs = options.timeout ?? 30000;
     try {
       // A bad option fails before anything is fetched
       if (options.documentUri !== undefined) parseDocumentUri(options.documentUri);
@@ -1637,13 +1637,13 @@ export class OpenAPIToolGenerator {
       // instead of letting the HTTP client follow 3xx blindly. See ssrf.ts.
       const { response, url: finalUrl } = await safeFetchWithFinalUrl(url, {
         headers: options.headers,
-        timeoutMs: options.timeout ?? 30000,
+        timeoutMs,
         followRedirects: options.followRedirects ?? true,
         ssrf: normalizeSsrfOptions(options.refResolution),
       }).catch((error: unknown) => {
         if (error instanceof LoadError) throw error;
         const context = { url: shownUrl(url), originalError: error };
-        throw new LoadError(`Failed to load OpenAPI spec from URL: ${requestProblem(error)}`, context);
+        throw new LoadError(`Failed to load OpenAPI spec from URL: ${requestProblem(error, timeoutMs)}`, context);
       });
 
       if (!response.ok) {
