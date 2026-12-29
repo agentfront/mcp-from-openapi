@@ -18,6 +18,7 @@ import { MAX_HOST_NAME, fragmentPointerTokens, namesLongHost, scopesIds } from '
 import { MAX_REPEATED_VALUES } from './json-copy';
 import { at, rootPlace, type Place } from './places';
 import { ReferenceLimitError } from './reference-limits';
+import { currentDirectory, isWindows } from './runtime';
 import { parseYamlText, type YamlTotals } from './yaml-document';
 
 /** What a document is read for */
@@ -123,14 +124,14 @@ export function resolveAddress(base: string, reference: string): string {
 
 /** A local path as an address, with every character escaped that is no part of a path there */
 const addressOfPath = (path: string): string => {
-  const slashed = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  const slashed = isWindows() ? path.replace(/\\/g, '/') : path;
   return encodeURI(slashed).replace(/\?/g, '%3F').replace(/#/g, '%23');
 };
 
 /** The address of the document that is dereferenced: a URL, or the local path `root`, or the working directory */
 export function entryAddress(root = ''): string {
   if (/^\w{2,}:\/\//.test(root)) return resolveAddress('', root);
-  const directory = addressOfPath(process.cwd()).replace(/\/$/, '');
+  const directory = addressOfPath(currentDirectory()).replace(/\/$/, '');
   return resolveAddress(`${directory}/`, addressOfPath(root));
 }
 

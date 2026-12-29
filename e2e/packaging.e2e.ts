@@ -12,6 +12,8 @@
  * - `mcp-from-openapi/request` builds the requests of the main entry, in a
  *   bundle for the browser platform that is made without settings and runs
  *   without Node, and its types resolve in every module resolution.
+ * - The main entry generates tools in a browser too, also from a document
+ *   in several files. Its bundle leaves the Node modules out.
  *
  * Requires `yarn build` first — fails loudly otherwise.
  */
@@ -155,6 +157,12 @@ const [entry, outfile] = process.argv.slice(1);
 buildSync({ entryPoints: [entry], outfile, bundle: true, platform: 'browser', format: 'iife', globalName: 'bundle', logLevel: 'error' });
 `;
 
+/** The same for the main entry, which imports Node modules when it needs them: they are left out */
+const MAIN_BUNDLE_SCRIPT = BUNDLE_SCRIPT.replace(
+  `platform: 'browser',`,
+  `platform: 'browser', external: ['node:*', 'fs', 'path', 'url'],`,
+);
+
 /** The globals of a browser or a worker this library uses; no `process`, `require` or `Buffer` */
 const webGlobals = () => ({
   Blob,
@@ -164,6 +172,61 @@ const webGlobals = () => ({
   URL,
   URLSearchParams,
   crypto: globalThis.crypto,
+});
+
+describe('packaging: the main entry point in a browser', () => {
+  const pets = {
+    openapi: '3.1.0',
+    info: { title: 'Pets', version: '1.0.0' },
+    servers: [{ url: 'https://api.example.com' }],
+    paths: {
+      '/pets': {
+        post: {
+          operationId: 'addPet',
+          requestBody: { content: { 'application/json': { schema: { $ref: 'https://docs.example.com/pet.json#/Pet' } } } },
+          responses: { 204: { description: 'Added' } },
+        },
+      },
+    },
+  };
+  const files: Record<string, unknown> = {
+    'https://docs.example.com/pets.json': JSON.parse(JSON.stringify(pets).replace('https://docs.example.com/pet.json', 'pet.json')),
+    'https://docs.example.com/pet.json': { Pet: { type: 'object', properties: { name: { type: 'string' } } } },
+  };
+
+  it.each([
+    ['fromURL', `'https://docs.example.com/pets.json'`],
+    ['fromJSON', JSON.stringify(pets)],
+  ])('%s reads a document in several files', async (method, source) => {
+    const bundled = mkdtempSync(join(tmpdir(), 'mcp-e2e-browser-'));
+    try {
+      const outfile = join(bundled, 'bundle.js');
+      execFileSync(process.execPath, ['-e', MAIN_BUNDLE_SCRIPT, esmPath, outfile], { cwd: repoRoot, encoding: 'utf8' });
+      const context = createContext({
+        ...webGlobals(),
+        AbortController,
+        AbortSignal,
+        Headers,
+        Response,
+        clearTimeout,
+        queueMicrotask,
+        setTimeout,
+        fetch: async (url: string) => new Response(JSON.stringify(files[url])),
+      });
+      runInContext(readFileSync(outfile, 'utf8'), context);
+      expect(runInContext('[typeof process, typeof Buffer].join()', context)).toBe('undefined,undefined');
+
+      const tools = await (runInContext(
+        `bundle.OpenAPIToolGenerator.${method}(${source}).then((generator) => generator.generateTools()).then(JSON.stringify)`,
+        context,
+      ) as Promise<string>);
+      expect(JSON.parse(tools)).toMatchObject([
+        { name: 'addPet', inputSchema: { properties: { name: { type: 'string' } } } },
+      ]);
+    } finally {
+      rmSync(bundled, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('packaging: the request entry point', () => {
