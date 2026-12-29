@@ -830,24 +830,37 @@ describe('ssrf: makePinnedLookup (connection pin)', () => {
     { address: '2606:4700::1', family: 6 },
   ];
 
-  it('returns all pinned addresses when options.all is set', () => {
+  const answered = () => new Promise((resolve) => process.nextTick(resolve));
+
+  it('answers later, as dns.lookup does', async () => {
     const cb = jest.fn();
     makePinnedLookup(pinned)('ignored.example', { all: true }, cb);
+    expect(cb).not.toHaveBeenCalled();
+    await answered();
+    expect(cb).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns all pinned addresses when options.all is set', async () => {
+    const cb = jest.fn();
+    makePinnedLookup(pinned)('ignored.example', { all: true }, cb);
+    await answered();
     expect(cb).toHaveBeenCalledWith(null, [
       { address: '93.184.216.34', family: 4 },
       { address: '2606:4700::1', family: 6 },
     ]);
   });
 
-  it('returns the first pinned address when all is not set', () => {
+  it('returns the first pinned address when all is not set', async () => {
     const cb = jest.fn();
     makePinnedLookup(pinned)('ignored.example', {}, cb);
+    await answered();
     expect(cb).toHaveBeenCalledWith(null, '93.184.216.34', 4);
   });
 
-  it('supports the (hostname, callback) two-arg form', () => {
+  it('supports the (hostname, callback) two-arg form', async () => {
     const cb = jest.fn();
     makePinnedLookup(pinned)('ignored.example', cb);
+    await answered();
     expect(cb).toHaveBeenCalledWith(null, '93.184.216.34', 4);
   });
 });
