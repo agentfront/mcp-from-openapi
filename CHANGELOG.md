@@ -1,3 +1,12 @@
+## [2.13.1] - 2026-12-29
+
+### Changed
+- Generate OpenAPI tools directly in browser environments.
+
+### Fixed
+- References to other URLs are read directly in browser environments.
+- Pinned DNS lookup answers asynchronously, like `dns.lookup`.
+
 ## [2.13.0] - 2026-12-28
 
 ### Changed
