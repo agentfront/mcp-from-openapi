@@ -1,3 +1,8 @@
+## [2.13.2] - 2026-12-29
+
+### Fixed
+- Fix a document reading issue from a URL on Cloudflare Workers.
+
 ## [2.13.1] - 2026-12-29
 
 ### Fixed
