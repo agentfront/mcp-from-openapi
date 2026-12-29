@@ -548,7 +548,7 @@ export function pickHttpModule(
  * A `node:net` lookup that always returns the pre-validated addresses, ignoring
  * the queried hostname — pinning the socket to the exact IP {@link assertUrlSafe}
  * validated so the connection cannot be re-resolved to a different (internal)
- * address. Exported for tests.
+ * address. Answers later, as `dns.lookup` does. Exported for tests.
  */
 export function makePinnedLookup(pinned: ResolvedAddress[]) {
   return (_hostname: string, options: unknown, callback?: unknown): void => {
@@ -559,12 +559,13 @@ export function makePinnedLookup(pinned: ResolvedAddress[]) {
     ) => void;
     const wantsAll = typeof options === 'object' && options !== null && (options as { all?: boolean }).all === true;
     if (wantsAll) {
-      done(
+      process.nextTick(
+        done,
         null,
         pinned.map(({ address, family }) => ({ address, family })),
       );
     } else {
-      done(null, pinned[0].address, pinned[0].family);
+      process.nextTick(done, null, pinned[0].address, pinned[0].family);
     }
   };
 }
