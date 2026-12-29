@@ -172,7 +172,9 @@ Every network fetch -- the spec URL in `fromURL` and each external `$ref` -- the
 
 If your spec host redirects to a different origin that also needs credentials, load the final URL directly, or pass `followRedirects: false` to stop at the redirect.
 
-Connection pinning needs Node's `node:http`/`node:https`. On runtimes without them (Web/edge), and whenever you pass a custom `fetchImpl` to `safeFetch`, only the pre-fetch checks apply, and the limits on the size (`maxResponseBytes`) and the time (`timeoutMs`) of each response, its body included. For untrusted input there, combine `allowedHosts` with network egress controls.
+On Cloudflare Workers, a user name and password in the URL are not sent. Pass them as an `Authorization` header in `headers` instead.
+
+Connection pinning needs Node's `node:http`/`node:https`. On runtimes without them (Web/edge), on Cloudflare Workers, and whenever you pass a custom `fetchImpl` to `safeFetch`, only the pre-fetch checks apply, and the limits on the size (`maxResponseBytes`) and the time (`timeoutMs`) of each response, its body included. On Workers with `nodejs_compat`, the pre-fetch checks include the addresses a host name resolves to. For untrusted input on any of these, combine `allowedHosts` with network egress controls.
 
 ---
 
