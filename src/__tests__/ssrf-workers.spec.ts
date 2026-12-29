@@ -4,6 +4,7 @@ import https from 'node:https';
 import { SsrfError } from '../errors';
 import { OpenAPIToolGenerator } from '../generator';
 import type { LoadOptions } from '../types';
+import { createLoopbackServer, type LoopbackServer } from './helpers/loopback';
 import { withUserAgent } from './helpers/user-agent';
 
 const PETS = 'https://docs.example.com/pets.json';
@@ -84,14 +85,25 @@ describe('fromURL on Cloudflare Workers', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('follows a redirect, and leaves the headers out at another host', async () => {
-    answers[PETS] = redirectTo('https://files.example.com/pets.json');
-    answers['https://files.example.com/pets.json'] = json({ ...pets, paths: {} });
-    await load(PETS, { headers: { Authorization: 'Bearer docs' } });
-    expect(fetchSpy.mock.calls.map(([url, init]) => [url, init?.redirect, init?.headers])).toEqual([
-      [PETS, 'manual', { Authorization: 'Bearer docs' }],
-      ['https://files.example.com/pets.json', 'manual', undefined],
-    ]);
+  it('follows a redirect over the network, and leaves the headers out at another origin', async () => {
+    fetchSpy.mockRestore();
+    const files = createLoopbackServer(() => (req, res) => res.end(JSON.stringify(req.url === '/pets.json' ? pets : pet)));
+    const base = await files.listen();
+    const docs = createLoopbackServer(() => (_req, res) => res.writeHead(302, { location: `${base}/pets.json` }).end());
+    try {
+      const options = { headers: { 'X-Key': 'docs' }, refResolution: { allowInternalIPs: true } };
+      expect(await load(`${await docs.listen()}/moved.json`, options)).toMatchObject([
+        { name: 'addPet', inputSchema: { properties: { name: { type: 'string' } } } },
+      ]);
+      const seen = (server: LoopbackServer) => server.requests.map(({ url, headers }) => [url, headers['x-key']]);
+      expect(seen(docs)).toEqual([['/moved.json', 'docs']]);
+      expect(seen(files)).toEqual([
+        ['/pets.json', undefined],
+        ['/pet.json', undefined],
+      ]);
+    } finally {
+      await Promise.all([docs.close(), files.close()]);
+    }
   });
 
   it.each([
