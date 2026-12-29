@@ -34,7 +34,15 @@ Send the request with `redirect: "manual"`, as above. A redirect can lead to any
 
 ### In a browser or a worker
 
-The generator reads files and resolves host names, so a bundle of `mcp-from-openapi` for a browser needs settings for the Node modules it imports. A program that already has the tools does not need the generator. Import from `mcp-from-openapi/request`, which imports no Node module:
+The generator reads files and resolves host names, so a bundle of `mcp-from-openapi` for a browser needs settings for the Node modules it imports. Leave them out, with esbuild for example:
+
+```bash
+esbuild app.js --bundle --platform=browser '--external:node:*' --external:fs --external:path --external:url
+```
+
+The generator then reads a document, and the URLs its references lead to, with `fetch`. It reads no local files there, and it cannot check which address a host name leads to (see [SSRF prevention](./ssrf-prevention.md)).
+
+A program that already has the tools does not need the generator. Import from `mcp-from-openapi/request`, which imports no Node module:
 
 ```typescript
 import { buildHttpRequest, toSdkTool, RequestBuildError } from "mcp-from-openapi/request";
