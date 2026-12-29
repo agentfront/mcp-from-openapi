@@ -41,7 +41,9 @@
  * imports `node:http`/`node:https`. On runtimes without them (Web/edge) the
  * literal-address checks still apply and the fetch falls back to the platform
  * `fetch` (best-effort, without connection pinning) — combine with an
- * `allowedHosts` allow-list and network egress controls there.
+ * `allowedHosts` allow-list and network egress controls there. Workers has
+ * `node:http`, but without `lookup`, so `fetch` reads there too; where it has
+ * `node:dns`, names are resolved and checked as on Node.
  *
  * Fails closed: a genuine resolver error rejects the URL rather than proceeding
  * unvalidated; only a runtime that has no resolver at all (edge) skips the DNS
@@ -52,6 +54,7 @@ import { describeValue } from 'openapi-spec';
 import type { LoadOptions, RefResolutionOptions } from './types';
 import { shownUrl } from './base-uri';
 import { LoadError, SsrfError } from './errors';
+import { isWorkersRuntime } from './runtime';
 
 /** The subset of {@link RefResolutionOptions} relevant to address blocking. */
 export interface ResolvedSsrfOptions {
@@ -524,8 +527,9 @@ type SsrfTransport = (
   request: { headers?: Record<string, string>; signal: AbortSignal; pinned: ResolvedAddress[]; maxBytes?: number },
 ) => Promise<Response>;
 
-/** Load the Node HTTP transport modules, or `null` on runtimes without them. */
+/** Load the Node HTTP transport modules, or `null` on runtimes without them and on Workers, where they cannot pin. */
 async function loadNodeHttpModules(): Promise<NodeHttpModules | null> {
+  if (isWorkersRuntime()) return null;
   try {
     const [http, https] = await Promise.all([import('node:http'), import('node:https')]);
     return { http, https };
@@ -716,7 +720,6 @@ async function selectTransport(opts: SafeFetchOptions, url: string): Promise<Ssr
     return fetchTransport(opts.fetchImpl);
   }
   const modules = await loadNodeHttpModules();
-  /* c8 ignore start -- non-Node fallback: unreachable in the Node test runtime */
   if (!modules) {
     const platformFetch = globalThis.fetch as typeof fetch | undefined;
     if (typeof platformFetch === 'function') {
@@ -727,7 +730,6 @@ async function selectTransport(opts: SafeFetchOptions, url: string): Promise<Ssr
       reason: 'no-transport',
     });
   }
-  /* c8 ignore stop */
   return nodePinnedTransport(modules);
 }
 

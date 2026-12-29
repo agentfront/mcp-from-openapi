@@ -70,7 +70,7 @@ Now you know exactly how to build the HTTP request.
 - **Multiple Input Sources** -- Load from URL, file, YAML string, or JSON object; multi-file specs resolve relative `$ref`s against where the document was loaded from (URL, file or `documentUri`)
 - **Rich Metadata** -- Authentication, servers, tags, deprecation, external docs, `x-frontmcp` extension
 - **Production Ready** -- Full TypeScript support, validation, structured errors, 100% test coverage (enforced)
-- **Runtime Agnostic** -- Works on Node and V8 isolates (Cloudflare Workers) alike
+- **Runtime Agnostic** -- Works on Node and V8 isolates (Cloudflare Workers) alike. On Workers, documents are read with `fetch`: with `nodejs_compat`, the addresses of a host name are checked before the request, but the connection [is not pinned to them](https://github.com/agentfront/mcp-from-openapi/blob/main/docs/ssrf-prevention.md)
 
 ## Installation
 
