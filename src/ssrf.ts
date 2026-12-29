@@ -559,13 +559,10 @@ export function makePinnedLookup(pinned: ResolvedAddress[]) {
     ) => void;
     const wantsAll = typeof options === 'object' && options !== null && (options as { all?: boolean }).all === true;
     if (wantsAll) {
-      process.nextTick(
-        done,
-        null,
-        pinned.map(({ address, family }) => ({ address, family })),
-      );
+      const addresses = pinned.map(({ address, family }) => ({ address, family }));
+      queueMicrotask(() => done(null, addresses));
     } else {
-      process.nextTick(done, null, pinned[0].address, pinned[0].family);
+      queueMicrotask(() => done(null, pinned[0].address, pinned[0].family));
     }
   };
 }

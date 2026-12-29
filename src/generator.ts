@@ -198,6 +198,7 @@ import { dropSchemaNames, holdsSchemaNames } from './schema-names';
 import { namedReferences, schemaTargets } from './schema-resources';
 import { classifyMediaType } from './media-type';
 import { once } from './once';
+import { byteLength, currentDirectory, isWindows } from './runtime';
 import {
   fieldTypeDiagnostic,
   pathEntries,
@@ -649,7 +650,7 @@ const MAX_HIDDEN_STRETCHES = 16;
 
 /** The working directory with `/` between and behind its folders */
 function workingDirectory(): string {
-  return `${process.cwd().replace(/\\/g, '/').replace(/\/$/, '')}/`;
+  return `${currentDirectory().replace(/\\/g, '/').replace(/\/$/, '')}/`;
 }
 
 /**
@@ -670,7 +671,7 @@ function hideWorkingDirectory(text: string): string {
   const directory = workingDirectory();
   if (directory === '/') return text;
   // The parser of URLs writes the letter of a drive small
-  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  const flags = isWindows() ? 'gi' : 'g';
   return text.replace(new RegExp(folderPattern(directory), flags), () => WORKING_DIRECTORY);
 }
 
@@ -2055,9 +2056,9 @@ export class OpenAPIToolGenerator {
         const refusal = reads.admit();
         if (refusal) return refuse(request, refusal);
         const content = await (isFile ? readLocalFile(request.url) : fetchDocument(request));
-        if (typeof content !== 'string' && !Buffer.isBuffer(content)) return refuse(request, content);
+        if (typeof content !== 'string' && !ArrayBuffer.isView(content)) return refuse(request, content);
         // A file is read as bytes; a fetched document as text, counted in the UTF-8 bytes it was sent as
-        const overLimit = reads.account(Buffer.byteLength(content));
+        const overLimit = reads.account(byteLength(content));
         return overLimit ? refuse(request, overLimit) : content;
       });
   }
