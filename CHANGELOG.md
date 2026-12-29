@@ -1,3 +1,8 @@
+## [2.13.2] - 2026-12-29
+
+### Fixed
+- **A document is read from a URL on Cloudflare Workers too** (#193). In a Worker built with Wrangler, loading one failed with `The options.lookup option is not implemented`, or with `https.request is not implemented yet` at an older compatibility date. It is read with `fetch` now, and so are the URLs its references lead to. `docs/ssrf-prevention.md` says what differs from Node there.
+
 ## [2.13.1] - 2026-12-29
 
 ### Fixed
