@@ -1,11 +1,8 @@
 ## [2.13.1] - 2026-12-29
 
-### Changed
-- Generate OpenAPI tools directly in browser environments.
-
 ### Fixed
-- References to other URLs are read directly in browser environments.
-- Pinned DNS lookup answers asynchronously, like `dns.lookup`.
+- **References to other URLs are read in a browser too** (#189). Loading a document in several files failed there with `process is not defined`. It is read with `fetch` now. `docs/request-builder.md` says how to bundle the library for a browser.
+- **The lookup of a checked address answers later, as `dns.lookup` does** (#186). When a document is loaded from a URL in Node, the library gives the connection the addresses that it checked. That lookup now calls back after its call has returned. The addresses and the checks are the same.
 
 ## [2.13.0] - 2026-12-28
 
